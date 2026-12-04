@@ -14,22 +14,35 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.example.MainActivity
 import com.example.R
+import com.example.chat.YouTubeLiveChatAutoResolver
 import com.example.data.model.OverlayCorner
 import com.example.data.model.OverlayIconShape
 import com.example.data.model.StreamLifecycleState
+import com.example.dualphone.DualPhoneEngine
 import com.example.streaming.StreamNotificationManager
 import com.example.streaming.StreamStateManager
 import com.example.streaming.ZroStreamCoordinator
@@ -43,17 +56,23 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.hypot
 
 /**
- * Lightweight, memory-efficient floating live-control button rendered over games via SYSTEM_ALERT_WINDOW.
+ * Lightweight, memory-efficient floating live-control bubble & studio mini-panel rendered over games
+ * via SYSTEM_ALERT_WINDOW.
+ *
  * Features:
- * - Default Zro Live logo or user-uploaded custom channel logo image
- * - Customizable Shape (Circle, Square, Rectangle) and Size (Compact, Standard, Large, Custom Size)
- * - Closing the floating icon docks it neatly to a small screen-edge Zro Live icon (edge-hide) instead of killing it
- * - Tapping the edge-docked icon immediately restores the floating icon & opens floating controls
- * - Settings ON/OFF disables completely; Settings Restore brings it back from edge-hide cleanly
+ * - Default Zro Live logo or user-uploaded custom channel logo image, custom shapes & sizes
+ * - Drag-to-Dismiss Cancel (X) target at bottom-center with crimson highlight + haptic feedback
+ * - Tap Studio Panel (#0B0D10 / #14171D) with draggable header, transparency/height toggles,
+ *   Live Screen Preview, Auto YouTube Live Chat (zero Client ID / zero manual link), Scene Controls,
+ *   and always-reachable Mic Mute & Stop/Start Live footer buttons
+ * - Optional Edge-Hide docking so closing via button tucks neatly to the screen edge
  */
 class FloatingOverlayService : Service() {
+
+    private enum class PanelTab { PREVIEW, CHAT, CONTROLS }
 
     companion object {
         const val ACTION_SHOW = "com.example.zro.OVERLAY_SHOW"
@@ -71,12 +90,41 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+
+        const val CANCEL_TARGET_DIAMETER_DP = 64
+        const val CANCEL_TARGET_BOTTOM_MARGIN_DP = 48
+        const val CANCEL_HIT_RADIUS_DP = 68
+
+        /**
+         * Pure hit-test determining whether the user's dragged finger is hovering inside
+         * the bottom-center circular Cancel (X) drop zone.
+         */
+        fun isWithinCancelDropTarget(
+            touchRawX: Float,
+            touchRawY: Float,
+            screenWidthPx: Int,
+            screenHeightPx: Int,
+            density: Float
+        ): Boolean {
+            if (screenWidthPx <= 0 || screenHeightPx <= 0 || density <= 0f) return false
+            val targetCenterX = screenWidthPx * 0.5f
+            val targetCenterY = screenHeightPx - ((CANCEL_TARGET_BOTTOM_MARGIN_DP + CANCEL_TARGET_DIAMETER_DP * 0.5f) * density)
+            val hitRadiusPx = CANCEL_HIT_RADIUS_DP * density
+            return hypot(touchRawX - targetCenterX, touchRawY - targetCenterY) <= hitRadiusPx
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var windowManager: WindowManager? = null
     private var rootContainer: LinearLayout? = null
     private var layoutParams: WindowManager.LayoutParams? = null
+
+    // Bottom-center circular Cancel (X) drag-to-dismiss target window
+    private var cancelTargetContainer: FrameLayout? = null
+    private var cancelTargetCircle: TextView? = null
+    private var cancelTargetParams: WindowManager.LayoutParams? = null
+    private var isCancelTargetShown = false
+    private var isHoveringCancelTarget = false
 
     private var activeBadgeHolder: LinearLayout? = null
     private var logoFrame: FrameLayout? = null
@@ -91,8 +139,27 @@ class FloatingOverlayService : Service() {
     private var edgeDockDotView: View? = null
 
     private var drawerPanel: LinearLayout? = null
+    private var drawerHeaderBar: LinearLayout? = null
     private var drawerStatusText: TextView? = null
     private var drawerMetaText: TextView? = null
+    private var drawerOpacityBtn: TextView? = null
+    private var drawerHeightBtn: TextView? = null
+
+    private var tabPreviewBtn: TextView? = null
+    private var tabChatBtn: TextView? = null
+    private var tabControlsBtn: TextView? = null
+
+    private var previewTabContainer: LinearLayout? = null
+    private var previewImageView: ImageView? = null
+    private var previewHintText: TextView? = null
+
+    private var chatTabContainer: LinearLayout? = null
+    private var chatStatusText: TextView? = null
+    private var chatWebView: WebView? = null
+    private var chatWebLoaded = false
+    private var lastLoadedChatVideoId: String? = null
+
+    private var controlsTabContainer: LinearLayout? = null
     private var drawerStreamBtn: TextView? = null
     private var drawerPauseBtn: TextView? = null
     private var drawerBitrateRow: LinearLayout? = null
@@ -101,6 +168,11 @@ class FloatingOverlayService : Service() {
     private var drawerGameBtn: TextView? = null
     private var drawerTeamBtn: TextView? = null
     private val sceneButtons = mutableMapOf<SceneSlot, TextView>()
+
+    private var activeTab: PanelTab = PanelTab.PREVIEW
+    private var panelAlphaSteps = floatArrayOf(0.96f, 0.78f, 0.60f)
+    private var panelAlphaStepIdx = 0
+    private var panelTallMode = false
 
     private var isExpanded = false
     private var isEdgeHidden = false
@@ -194,7 +266,7 @@ class FloatingOverlayService : Service() {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
                 setColor(Color.parseColor("#3B82F6"))
-                setStroke(dp(1), Color.parseColor("#FF0B0F17"))
+                setStroke(dp(1), Color.parseColor("#FF0B0D10"))
             }
         }
         badgeDotView = dot
@@ -214,7 +286,7 @@ class FloatingOverlayService : Service() {
             visibility = View.GONE
             setPadding(dp(6), dp(2), dp(6), dp(2))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#DD0B0F17"))
+                setColor(Color.parseColor("#E60B0D10"))
                 cornerRadius = dp(999).toFloat()
                 setStroke(dp(1), Color.parseColor("#552563EB"))
             }
@@ -247,13 +319,13 @@ class FloatingOverlayService : Service() {
         badgeHolder.addView(miniStrip)
         root.addView(badgeHolder)
 
-        // 2. Compact Edge-Docked Hidden Zro Live Icon (shown when user taps Close)
+        // 2. Compact Edge-Docked Hidden Zro Live Icon (shown when user taps Edge-Hide)
         val edgeDock = FrameLayout(this).apply {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(dp(34), dp(46))
             setPadding(dp(4), dp(6), dp(4), dp(6))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#CC0D1119"))
+                setColor(Color.parseColor("#CC0B0D10"))
                 cornerRadius = dp(12).toFloat()
                 setStroke(dp(1), Color.parseColor("#992563EB"))
             }
@@ -291,80 +363,242 @@ class FloatingOverlayService : Service() {
         )
         root.addView(edgeDock)
 
-        // 3. Expandable compact studio control drawer
+        // 3. Compact Draggable Dark-Matte Studio Panel (#0B0D10 / #14171D)
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setPadding(dp(10), dp(10), dp(10), dp(10))
+            setPadding(dp(10), dp(8), dp(10), dp(10))
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#F50B0F17"))
+                setColor(Color.parseColor("#F40B0D10"))
                 cornerRadius = dp(14).toFloat()
-                setStroke(dp(1), Color.parseColor("#662563EB"))
+                setStroke(dp(1), Color.parseColor("#443B82F6"))
             }
         }
-        val panelParams = LinearLayout.LayoutParams(dp(244), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+        val panelParams = LinearLayout.LayoutParams(dp(276), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(6)
         }
 
+        // Draggable Panel Header: Status + Opacity + Size + Collapse
+        val headerBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(4), dp(2), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        drawerHeaderBar = headerBar
+
+        val statusCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
         val statusTv = TextView(this).apply {
             text = "STANDBY • Ready"
             setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
         }
         drawerStatusText = statusTv
-        panel.addView(statusTv)
+        statusCol.addView(statusTv)
 
         val metaTv = TextView(this).apply {
             text = "Temp: -- • Screen 1"
             setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             typeface = Typeface.MONOSPACE
-            setPadding(0, dp(2), 0, dp(8))
+            maxLines = 1
         }
         drawerMetaText = metaTv
-        panel.addView(metaTv)
+        statusCol.addView(metaTv)
+        headerBar.addView(statusCol)
 
-        // Primary Row: Start/Stop + Pause/Resume
-        val primaryRow = LinearLayout(this).apply {
+        val opacityBtn = createMicroPill("100%") {
+            panelAlphaStepIdx = (panelAlphaStepIdx + 1) % panelAlphaSteps.size
+            val nextAlpha = panelAlphaSteps[panelAlphaStepIdx]
+            drawerPanel?.alpha = nextAlpha
+            drawerOpacityBtn?.text = "${(nextAlpha * 100).toInt()}%"
+        }
+        drawerOpacityBtn = opacityBtn
+        headerBar.addView(opacityBtn)
+
+        val heightBtn = createMicroPill("↕") {
+            panelTallMode = !panelTallMode
+            updateDynamicContentHeights()
+        }
+        drawerHeightBtn = heightBtn
+        headerBar.addView(heightBtn)
+
+        val collapseX = createMicroPill("✕") {
+            toggleDrawer(false)
+        }
+        headerBar.addView(collapseX)
+        panel.addView(headerBar)
+
+        // Tab Switcher Row: Preview | Live Chat | Controls
+        val tabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF14171D"))
+                cornerRadius = dp(10).toFloat()
+            }
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
+            ).apply { bottomMargin = dp(8) }
         }
-        val streamBtn = createCompactTile("Start Live", "#2563EB") {
-            val state = ZroStreamCoordinator.telemetry.value.state
-            if (state.isActive) {
-                ZroStreamCoordinator.requestStopStream(this)
-            } else {
-                ZroStreamCoordinator.requestStartLiveFromOverlay()
-                openAppDestination(ZroStreamCoordinator.DeepLinkTarget.LIVE_CONTROLS)
-            }
-            toggleDrawer(false)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply {
-                marginEnd = dp(4)
-            }
-        }
-        drawerStreamBtn = streamBtn
+        val previewTab = createTabChip("Preview") { selectPanelTab(PanelTab.PREVIEW) }
+        val chatTab = createTabChip("Live Chat") { selectPanelTab(PanelTab.CHAT) }
+        val controlsTab = createTabChip("Controls") { selectPanelTab(PanelTab.CONTROLS) }
+        tabPreviewBtn = previewTab
+        tabChatBtn = chatTab
+        tabControlsBtn = controlsTab
+        tabRow.addView(previewTab)
+        tabRow.addView(chatTab)
+        tabRow.addView(controlsTab)
+        panel.addView(tabRow)
 
-        val pauseBtn = createCompactTile("Pause", "#B45309") {
+        // --- TAB 1: LIVE SCREEN PREVIEW ---
+        val previewSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val previewCard = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(144)
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF14171D"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                }
+            }
+        }
+        val previewImg = ImageView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "Live stream screen preview"
+        }
+        previewImageView = previewImg
+        previewCard.addView(previewImg)
+
+        val hintTv = TextView(this).apply {
+            text = "Live Screen Preview appears here while capturing or streaming"
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        previewHintText = hintTv
+        previewCard.addView(hintTv)
+        previewSection.addView(previewCard)
+        previewTabContainer = previewSection
+        panel.addView(previewSection)
+
+        // --- TAB 2: AUTO YOUTUBE LIVE CHAT (ZERO CLIENT ID / ZERO MANUAL LINK) ---
+        val chatSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+        val chatToolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(4) }
+        }
+        val chatStatusTv = TextView(this).apply {
+            text = "Auto-detecting YouTube Live Chat…"
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        chatStatusText = chatStatusTv
+        chatToolbar.addView(chatStatusTv)
+
+        val refreshChatBtn = createMicroPill("Reload") {
+            loadOrDiscoverLiveChat(forceReload = true)
+        }
+        val signInChatBtn = createMicroPill("Sign In") {
+            ensureChatWebView()?.loadUrl(YouTubeLiveChatAutoResolver.YOUTUBE_SIGNIN_URL)
+            chatStatusText?.text = "Sign in to auto-load your Live Chat"
+        }
+        chatToolbar.addView(refreshChatBtn)
+        chatToolbar.addView(signInChatBtn)
+        chatSection.addView(chatToolbar)
+
+        val chatWebHost = FrameLayout(this).apply {
+            id = View.generateViewId()
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dp(196)
+            )
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF14171D"))
+                cornerRadius = dp(10).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            clipToOutline = true
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, dp(10).toFloat())
+                }
+            }
+        }
+        chatSection.addView(chatWebHost)
+        chatTabContainer = chatSection
+        panel.addView(chatSection)
+
+        // --- TAB 3: STUDIO CONTROLS (Pause, Bitrate, Scene 1-4, Game/Team, Studio, Edge-Hide) ---
+        val controlsSection = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(8) }
+        }
+
+        // Pause/Resume + Live Bitrate Quick Adjustment Row
+        val pauseBtn = createCompactTile("Pause Stream", "#B45309") {
             if (ZroStreamCoordinator.telemetry.value.state.isActive) {
                 ZroStreamCoordinator.requestPauseResumeStream(this)
                 refreshControlsText()
             }
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(4)
-            }
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
         }
         drawerPauseBtn = pauseBtn
-        primaryRow.addView(streamBtn)
-        primaryRow.addView(pauseBtn)
-        panel.addView(primaryRow)
+        controlsSection.addView(pauseBtn)
 
-        // Live Bitrate Quick Adjustment Row (visible while streaming)
         val brRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -374,7 +608,7 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
         }
-        val brMinus = createCompactTile("-500", "#1E293B") {
+        val brMinus = createCompactTile("-500", "#14171D") {
             val current = ZroStreamCoordinator.telemetry.value.selectedBitrateKbps
                 .takeIf { it > 0 } ?: ZroStreamCoordinator.currentStreamSettings.bitrateKbps
             ZroStreamCoordinator.requestUpdateLiveBitrate(this, (current - 500).coerceAtLeast(1000))
@@ -390,10 +624,10 @@ class FloatingOverlayService : Service() {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f)
         }
         drawerBitrateLabel = brLabel
-        val brPlus = createCompactTile("+500", "#1E293B") {
+        val brPlus = createCompactTile("+500", "#14171D") {
             val current = ZroStreamCoordinator.telemetry.value.selectedBitrateKbps
                 .takeIf { it > 0 } ?: ZroStreamCoordinator.currentStreamSettings.bitrateKbps
-            ZroStreamCoordinator.requestUpdateLiveBitrate(this, (current + 500).coerceAtMost(12000))
+            ZroStreamCoordinator.requestUpdateLiveBitrate(this, (current + 500).coerceAtMost(24000))
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.85f).apply { marginStart = dp(4) }
         }
@@ -401,9 +635,8 @@ class FloatingOverlayService : Service() {
         brRow.addView(brLabel)
         brRow.addView(brPlus)
         drawerBitrateRow = brRow
-        panel.addView(brRow)
+        controlsSection.addView(brRow)
 
-        // Screen 1 / Screen 2 / Screen 3 / Screen 4 Switcher Label
         val sceneHeader = TextView(this).apply {
             text = "SWITCH SCREEN"
             setTextColor(Color.parseColor("#64748B"))
@@ -411,7 +644,7 @@ class FloatingOverlayService : Service() {
             typeface = Typeface.MONOSPACE
             setPadding(0, dp(2), 0, dp(4))
         }
-        panel.addView(sceneHeader)
+        controlsSection.addView(sceneHeader)
 
         sceneButtons.clear()
         val sceneRow1 = LinearLayout(this).apply {
@@ -421,11 +654,9 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(4) }
         }
-        val s1Btn = createSceneTile(SceneSlot.GAMEPLAY_LIVE, "Screen 1 • Live", marginEndDp = 4)
-        val s2Btn = createSceneTile(SceneSlot.SHORTS_VERTICAL, "Screen 2 • Start", marginStartDp = 4)
-        sceneRow1.addView(s1Btn)
-        sceneRow1.addView(s2Btn)
-        panel.addView(sceneRow1)
+        sceneRow1.addView(createSceneTile(SceneSlot.GAMEPLAY_LIVE, "Screen 1 • Live", marginEndDp = 4))
+        sceneRow1.addView(createSceneTile(SceneSlot.SHORTS_VERTICAL, "Screen 2 • Start", marginStartDp = 4))
+        controlsSection.addView(sceneRow1)
 
         val sceneRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -434,77 +665,88 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
         }
-        val s3Btn = createSceneTile(SceneSlot.BRB_BREAK, "Screen 3 • BRB", marginEndDp = 4)
-        val s4Btn = createSceneTile(SceneSlot.ENDING_THANKS, "Screen 4 • End", marginStartDp = 4)
-        sceneRow2.addView(s3Btn)
-        sceneRow2.addView(s4Btn)
-        panel.addView(sceneRow2)
+        sceneRow2.addView(createSceneTile(SceneSlot.BRB_BREAK, "Screen 3 • BRB", marginEndDp = 4))
+        sceneRow2.addView(createSceneTile(SceneSlot.ENDING_THANKS, "Screen 4 • End", marginStartDp = 4))
+        controlsSection.addView(sceneRow2)
 
-        // Compact Audio Quick Row
-        val audioRow = LinearLayout(this).apply {
+        val audioExtraRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
         }
-        val micBtn = createCompactTile("Mic", "#1E293B") {
-            ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_MIC)
+        val gameBtn = createCompactTile("Game ON", "#14171D") {
+            ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_GAME)
             refreshControlsText()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) }
         }
-        val gameBtn = createCompactTile("Game", "#1E293B") {
-            ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_GAME)
-            refreshControlsText()
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(2)
-                marginEnd = dp(2)
-            }
-        }
-        val teamBtn = createCompactTile("Team", "#1E293B") {
+        val teamBtn = createCompactTile("Team ON", "#14171D") {
             ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_TEAM)
             refreshControlsText()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(3) }
         }
-        drawerMicBtn = micBtn
         drawerGameBtn = gameBtn
         drawerTeamBtn = teamBtn
-        audioRow.addView(micBtn)
-        audioRow.addView(gameBtn)
-        audioRow.addView(teamBtn)
-        panel.addView(audioRow)
+        audioExtraRow.addView(gameBtn)
+        audioExtraRow.addView(teamBtn)
+        controlsSection.addView(audioExtraRow)
 
-        // Footer Row: Studio / Collapse / Close (Edge-Hide)
-        val bottomRow = LinearLayout(this).apply {
+        val utilRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        val studioBtn = createCompactTile("Studio", "#312E81") {
+        val studioBtn = createCompactTile("Open Studio", "#312E81") {
             openAppDestination(ZroStreamCoordinator.DeepLinkTarget.LIVE_CONTROLS)
             toggleDrawer(false)
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) }
         }
-        val hideBtn = createCompactTile("Collapse", "#1E293B") {
-            toggleDrawer(false)
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = dp(2)
-                marginEnd = dp(2)
-            }
-        }
-        // Close minimizes into compact screen-edge Zro Live icon instead of permanently disappearing
-        val closeBtn = createCompactTile("Close", "#7F1D1D") {
+        val edgeHideBtn = createCompactTile("Dock Edge", "#1E293B") {
             minimizeToEdgeDock()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(3) }
         }
-        bottomRow.addView(studioBtn)
-        bottomRow.addView(hideBtn)
-        bottomRow.addView(closeBtn)
-        panel.addView(bottomRow)
+        utilRow.addView(studioBtn)
+        utilRow.addView(edgeHideBtn)
+        controlsSection.addView(utilRow)
+
+        controlsTabContainer = controlsSection
+        panel.addView(controlsSection)
+
+        // --- ALWAYS-ACCESSIBLE HARDWARE-STYLE FOOTER: MIC MUTE + STOP / START LIVE ---
+        val footerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        val micBtn = createCompactTile("Mic ON", "#14171D") {
+            ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_MIC)
+            refreshControlsText()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
+        }
+        drawerMicBtn = micBtn
+
+        val streamBtn = createCompactTile("Start Live", "#2563EB") {
+            val state = ZroStreamCoordinator.telemetry.value.state
+            if (state.isActive) {
+                ZroStreamCoordinator.requestStopStream(this)
+            } else {
+                ZroStreamCoordinator.requestStartLiveFromOverlay()
+                openAppDestination(ZroStreamCoordinator.DeepLinkTarget.LIVE_CONTROLS)
+            }
+            toggleDrawer(false)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f).apply { marginStart = dp(4) }
+        }
+        drawerStreamBtn = streamBtn
+        footerRow.addView(micBtn)
+        footerRow.addView(streamBtn)
+        panel.addView(footerRow)
 
         drawerPanel = panel
         root.addView(panel, panelParams)
@@ -532,8 +774,9 @@ class FloatingOverlayService : Service() {
             y = initY
         }
 
-        attachDragAndTapHandler(badgeHolder, lp, wm, root, isEdgeDock = false)
-        attachDragAndTapHandler(edgeDock, lp, wm, root, isEdgeDock = true)
+        attachDragAndTapHandler(badgeHolder, lp, wm, root, isEdgeDock = false, enableCancelTarget = true)
+        attachDragAndTapHandler(edgeDock, lp, wm, root, isEdgeDock = true, enableCancelTarget = true)
+        attachHeaderDragHandler(headerBar, lp, wm, root)
 
         runCatching {
             wm.addView(root, lp)
@@ -543,6 +786,8 @@ class FloatingOverlayService : Service() {
             ZroStreamCoordinator.setOverlayVisible(true)
             ZroStreamCoordinator.setOverlayEdgeHidden(false)
         }
+
+        selectPanelTab(PanelTab.PREVIEW)
 
         scope.launch {
             ZroStreamCoordinator.telemetry.collectLatest {
@@ -563,6 +808,331 @@ class FloatingOverlayService : Service() {
             ZroStreamCoordinator.deviceTemperatureLabel.collectLatest {
                 refreshControlsText()
             }
+        }
+        scope.launch {
+            ZroStreamCoordinator.localCapturedFrame.collectLatest { bmp ->
+                updateLivePreviewBitmap(bmp)
+            }
+        }
+        scope.launch {
+            DualPhoneEngine.shared.mirroredFrame.collectLatest { bmp ->
+                if (ZroStreamCoordinator.localCapturedFrame.value == null) {
+                    updateLivePreviewBitmap(bmp)
+                }
+            }
+        }
+        scope.launch {
+            ZroStreamCoordinator.detectedLiveVideoId.collectLatest { videoId ->
+                if (videoId.isNotBlank() && isExpanded && activeTab == PanelTab.CHAT && videoId != lastLoadedChatVideoId) {
+                    loadOrDiscoverLiveChat(forceReload = false)
+                }
+            }
+        }
+    }
+
+    // --- BOTTOM-CENTER CANCEL (X) DROP TARGET FOR DRAG-TO-DISMISS ---
+
+    private fun showCancelDropTarget() {
+        val wm = windowManager ?: return
+        if (isCancelTargetShown) return
+
+        val container = cancelTargetContainer ?: FrameLayout(this).apply {
+            val circle = TextView(this@FloatingOverlayService).apply {
+                text = "✕"
+                setTextColor(Color.WHITE)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    dp(CANCEL_TARGET_DIAMETER_DP),
+                    dp(CANCEL_TARGET_DIAMETER_DP),
+                    Gravity.CENTER
+                )
+                background = buildCancelCircleDrawable(highlighted = false)
+                contentDescription = "Drop here to close floating icon"
+            }
+            cancelTargetCircle = circle
+            addView(circle)
+            setPadding(dp(10), dp(10), dp(10), dp(10))
+        }.also { cancelTargetContainer = it }
+
+        val typeFlag = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        val lp = cancelTargetParams ?: WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            typeFlag,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(CANCEL_TARGET_BOTTOM_MARGIN_DP)
+        }.also { cancelTargetParams = it }
+
+        isHoveringCancelTarget = false
+        cancelTargetCircle?.scaleX = 1f
+        cancelTargetCircle?.scaleY = 1f
+        cancelTargetCircle?.background = buildCancelCircleDrawable(highlighted = false)
+
+        runCatching {
+            wm.addView(container, lp)
+            isCancelTargetShown = true
+        }
+    }
+
+    private fun updateCancelDropHover(touchRawX: Float, touchRawY: Float, sourceView: View) {
+        val dm = resources.displayMetrics
+        val hovering = isWithinCancelDropTarget(
+            touchRawX = touchRawX,
+            touchRawY = touchRawY,
+            screenWidthPx = dm.widthPixels,
+            screenHeightPx = dm.heightPixels,
+            density = dm.density
+        )
+        if (hovering != isHoveringCancelTarget) {
+            isHoveringCancelTarget = hovering
+            cancelTargetCircle?.background = buildCancelCircleDrawable(highlighted = hovering)
+            cancelTargetCircle?.animate()
+                ?.scaleX(if (hovering) 1.16f else 1f)
+                ?.scaleY(if (hovering) 1.16f else 1f)
+                ?.setDuration(110L)
+                ?.start()
+            if (hovering) {
+                triggerSubtleHaptic(sourceView)
+            }
+        }
+    }
+
+    private fun hideCancelDropTarget() {
+        if (!isCancelTargetShown) return
+        val wm = windowManager
+        val container = cancelTargetContainer
+        isCancelTargetShown = false
+        isHoveringCancelTarget = false
+        if (wm != null && container != null) {
+            runCatching { wm.removeView(container) }
+        }
+    }
+
+    private fun buildCancelCircleDrawable(highlighted: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.parseColor(if (highlighted) "#EEEF4444" else "#DD14171D"))
+            setStroke(dp(2), Color.parseColor(if (highlighted) "#FFFFFFFF" else "#99FFFFFF"))
+        }
+
+    private fun triggerSubtleHaptic(view: View) {
+        val handled = runCatching {
+            view.performHapticFeedback(
+                HapticFeedbackConstants.LONG_PRESS,
+                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
+            )
+        }.getOrDefault(false)
+        if (!handled) {
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator?.vibrate(
+                        VibrationEffect.createOneShot(20L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    )
+                } else {
+                    @Suppress("DEPRECATION")
+                    val vib = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        vib?.vibrate(VibrationEffect.createOneShot(20L, VibrationEffect.DEFAULT_AMPLITUDE))
+                    }
+                }
+            }
+        }
+    }
+
+    private fun dismissOverlayByUserCancel(sourceView: View) {
+        triggerSubtleHaptic(sourceView)
+        hideCancelDropTarget()
+        ZroStreamCoordinator.notifyOverlayDismissedByUser()
+        removeOverlay()
+        stopSelf()
+    }
+
+    // --- PANEL TABS, LIVE PREVIEW & AUTO LIVE CHAT (NO CLIENT ID) ---
+
+    private fun selectPanelTab(tab: PanelTab) {
+        activeTab = tab
+        previewTabContainer?.visibility = if (tab == PanelTab.PREVIEW) View.VISIBLE else View.GONE
+        chatTabContainer?.visibility = if (tab == PanelTab.CHAT) View.VISIBLE else View.GONE
+        controlsTabContainer?.visibility = if (tab == PanelTab.CONTROLS) View.VISIBLE else View.GONE
+
+        styleTabChip(tabPreviewBtn, tab == PanelTab.PREVIEW)
+        styleTabChip(tabChatBtn, tab == PanelTab.CHAT)
+        styleTabChip(tabControlsBtn, tab == PanelTab.CONTROLS)
+
+        // Activate lightweight GL preview thumbnail ONLY while Preview tab is open and visible
+        ZroStreamCoordinator.setFloatingPreviewActive(isExpanded && tab == PanelTab.PREVIEW)
+
+        if (isExpanded && tab == PanelTab.PREVIEW) {
+            val latest = ZroStreamCoordinator.localCapturedFrame.value
+                ?: DualPhoneEngine.shared.mirroredFrame.value
+            updateLivePreviewBitmap(latest)
+        }
+        if (isExpanded && tab == PanelTab.CHAT) {
+            loadOrDiscoverLiveChat(forceReload = false)
+        }
+    }
+
+    private fun updateDynamicContentHeights() {
+        val previewCard = previewTabContainer?.getChildAt(0)
+        if (previewCard != null) {
+            previewCard.layoutParams = (previewCard.layoutParams as LinearLayout.LayoutParams).apply {
+                height = dp(if (panelTallMode) 176 else 144)
+            }
+            previewCard.requestLayout()
+        }
+        val chatHost = chatTabContainer?.getChildAt(1)
+        if (chatHost != null) {
+            chatHost.layoutParams = (chatHost.layoutParams as LinearLayout.LayoutParams).apply {
+                height = dp(if (panelTallMode) 280 else 196)
+            }
+            chatHost.requestLayout()
+        }
+    }
+
+    private fun updateLivePreviewBitmap(bmp: Bitmap?) {
+        val iv = previewImageView ?: return
+        if (bmp != null && !bmp.isRecycled) {
+            iv.setImageBitmap(bmp)
+            previewHintText?.visibility = View.GONE
+        } else {
+            iv.setImageDrawable(null)
+            previewHintText?.visibility = View.VISIBLE
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun ensureChatWebView(): WebView? {
+        chatWebView?.let { return it }
+        val host = chatTabContainer?.getChildAt(1) as? FrameLayout ?: return null
+        return runCatching {
+            val wv = WebView(this).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+                setBackgroundColor(Color.parseColor("#FF0B0D10"))
+                overScrollMode = View.OVER_SCROLL_NEVER
+                settings.apply {
+                    javaScriptEnabled = true
+                    domStorageEnabled = true
+                    databaseEnabled = true
+                    mediaPlaybackRequiresUserGesture = false
+                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                    userAgentString = userAgentString.replace("; wv", "")
+                }
+                val webViewInstance = this
+                CookieManager.getInstance().apply {
+                    setAcceptCookie(true)
+                    setAcceptThirdPartyCookies(webViewInstance, true)
+                }
+                webChromeClient = WebChromeClient()
+                webViewClient = object : WebViewClient() {
+                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                        val url = request?.url?.toString().orEmpty()
+                        maybeSwitchToPopoutChat(view, url)
+                        return false
+                    }
+
+                    override fun onPageFinished(view: WebView?, url: String?) {
+                        super.onPageFinished(view, url)
+                        val currentUrl = url.orEmpty()
+                        if (currentUrl.contains("youtube.com/live_chat", ignoreCase = true)) {
+                            val id = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(currentUrl)
+                            if (id != null) {
+                                lastLoadedChatVideoId = id
+                                ZroStreamCoordinator.updateDetectedLiveVideoId(id)
+                                chatStatusText?.text = "Live Chat connected"
+                            }
+                            return
+                        }
+                        if (maybeSwitchToPopoutChat(view, currentUrl)) return
+
+                        // Run zero-Client-ID JS probe on signed-in YouTube page to auto-extract active live videoId
+                        if (currentUrl.contains("youtube.com", ignoreCase = true)) {
+                            view?.evaluateJavascript(YouTubeLiveChatAutoResolver.AUTO_DETECT_VIDEO_ID_JS) { raw ->
+                                val cleaned = raw?.trim()?.trim('"')?.replace("\\/", "/").orEmpty()
+                                val detectedId = YouTubeLiveChatAutoResolver.extractVideoIdFromWebPayload(cleaned)
+                                if (detectedId != null) {
+                                    ZroStreamCoordinator.updateDetectedLiveVideoId(detectedId)
+                                    val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(detectedId)
+                                    if (popout != null && detectedId != lastLoadedChatVideoId) {
+                                        lastLoadedChatVideoId = detectedId
+                                        chatStatusText?.text = "Live Chat connected"
+                                        view.loadUrl(popout)
+                                    }
+                                } else if (currentUrl.contains("accounts.google.com", ignoreCase = true)) {
+                                    chatStatusText?.text = "Sign in to YouTube to load Live Chat"
+                                } else {
+                                    chatStatusText?.text = "Waiting for active YouTube Live…"
+                                }
+                            }
+                        }
+                    }
+
+                    override fun onReceivedError(
+                        view: WebView?,
+                        request: WebResourceRequest?,
+                        error: WebResourceError?
+                    ) {
+                        if (request?.isForMainFrame != true) return
+                        chatStatusText?.text = "Live Chat offline — tap Reload"
+                    }
+                }
+            }
+            host.removeAllViews()
+            host.addView(wv)
+            chatWebView = wv
+            wv
+        }.getOrNull()
+    }
+
+    private fun maybeSwitchToPopoutChat(webView: WebView?, url: String): Boolean {
+        if (url.contains("youtube.com/live_chat", ignoreCase = true)) return false
+        val detectedId = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(url) ?: return false
+        ZroStreamCoordinator.updateDetectedLiveVideoId(detectedId)
+        val popoutUrl = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(detectedId) ?: return false
+        if (detectedId != lastLoadedChatVideoId) {
+            lastLoadedChatVideoId = detectedId
+            chatStatusText?.text = "Live Chat connected"
+            webView?.post { webView.loadUrl(popoutUrl) }
+            return true
+        }
+        return false
+    }
+
+    private fun loadOrDiscoverLiveChat(forceReload: Boolean) {
+        val wv = ensureChatWebView() ?: return
+        val knownId = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(
+            ZroStreamCoordinator.detectedLiveVideoId.value.ifBlank {
+                ZroStreamCoordinator.currentStreamSettings.youtubeVideoId
+            }
+        )
+        if (knownId != null) {
+            if (!forceReload && chatWebLoaded && lastLoadedChatVideoId == knownId) return
+            val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(knownId) ?: return
+            lastLoadedChatVideoId = knownId
+            chatWebLoaded = true
+            chatStatusText?.text = "Live Chat connected"
+            wv.loadUrl(popout)
+        } else {
+            if (!forceReload && chatWebLoaded) return
+            chatWebLoaded = true
+            chatStatusText?.text = "Auto-detecting active YouTube Live…"
+            wv.loadUrl(YouTubeLiveChatAutoResolver.AUTO_DISCOVERY_LIVE_URL)
         }
     }
 
@@ -589,12 +1159,12 @@ class FloatingOverlayService : Service() {
         }
         isExpanded = false
         isEdgeHidden = true
+        ZroStreamCoordinator.setFloatingPreviewActive(false)
         drawerPanel?.visibility = View.GONE
         activeBadgeHolder?.visibility = View.GONE
         edgeDockContainer?.visibility = View.VISIBLE
         root.alpha = 0.72f
 
-        // Snap cleanly to the nearest screen edge (x = 0)
         lp.x = 0
         runCatching { wm.updateViewLayout(root, lp) }
         ZroStreamCoordinator.setOverlayEdgeHidden(true)
@@ -603,7 +1173,7 @@ class FloatingOverlayService : Service() {
 
     /**
      * Restores the floating icon from its edge-docked hidden state back to full clarity
-     * and optionally opens the floating control drawer immediately.
+     * and optionally opens the floating control panel immediately.
      */
     private fun restoreFromEdgeDock(openControls: Boolean, resetToDefaultCorner: Boolean = false) {
         val lp = layoutParams ?: return
@@ -629,6 +1199,7 @@ class FloatingOverlayService : Service() {
         }
         isExpanded = openControls
         drawerPanel?.visibility = if (openControls) View.VISIBLE else View.GONE
+        ZroStreamCoordinator.setFloatingPreviewActive(openControls && activeTab == PanelTab.PREVIEW)
         runCatching { wm.updateViewLayout(root, lp) }
         ZroStreamCoordinator.setOverlayEdgeHidden(false)
         refreshControlsText()
@@ -640,7 +1211,7 @@ class FloatingOverlayService : Service() {
         marginStartDp: Int = 0,
         marginEndDp: Int = 0
     ): TextView {
-        val tv = createCompactTile(label, "#1E293B") {
+        val tv = createCompactTile(label, "#14171D") {
             ZroStreamCoordinator.requestSwitchScene(this, slot)
             refreshControlsText()
         }.apply {
@@ -654,12 +1225,51 @@ class FloatingOverlayService : Service() {
     }
 
     @SuppressLint("ClickableViewAccessibility")
+    private fun attachHeaderDragHandler(
+        headerView: View,
+        lp: WindowManager.LayoutParams,
+        wm: WindowManager,
+        root: View
+    ) {
+        var downX = 0f
+        var downY = 0f
+        var startX = 0
+        var startY = 0
+
+        headerView.setOnTouchListener { _, event ->
+            when (event.action) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = event.rawX
+                    downY = event.rawY
+                    startX = lp.x
+                    startY = lp.y
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = (event.rawX - downX).toInt()
+                    val dy = (event.rawY - downY).toInt()
+                    val isEnd = (lp.gravity and Gravity.END) == Gravity.END
+                    val isBottom = (lp.gravity and Gravity.BOTTOM) == Gravity.BOTTOM
+                    lp.x = if (isEnd) startX - dx else startX + dx
+                    lp.y = if (isBottom) startY - dy else startY + dy
+                    lastNonHiddenX = lp.x
+                    lastNonHiddenY = lp.y
+                    runCatching { wm.updateViewLayout(root, lp) }
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
     private fun attachDragAndTapHandler(
         targetView: View,
         lp: WindowManager.LayoutParams,
         wm: WindowManager,
         root: View,
-        isEdgeDock: Boolean
+        isEdgeDock: Boolean,
+        enableCancelTarget: Boolean
     ) {
         var downX = 0f
         var downY = 0f
@@ -680,13 +1290,17 @@ class FloatingOverlayService : Service() {
                 MotionEvent.ACTION_MOVE -> {
                     val dx = (event.rawX - downX).toInt()
                     val dy = (event.rawY - downY).toInt()
-                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) {
+                    if (!dragged && (abs(dx) > dp(6) || abs(dy) > dp(6))) {
                         dragged = true
+                        if (enableCancelTarget) {
+                            showCancelDropTarget()
+                        }
+                    }
+                    if (dragged) {
                         val isEnd = (lp.gravity and Gravity.END) == Gravity.END
                         val isBottom = (lp.gravity and Gravity.BOTTOM) == Gravity.BOTTOM
                         if (isEdgeDock) {
-                            // Keep docked to edge horizontally while allowing vertical repositioning
-                            lp.x = 0
+                            lp.x = if (isEnd) startX - dx else startX + dx
                             lp.y = if (isBottom) startY - dy else startY + dy
                         } else {
                             lp.x = if (isEnd) startX - dx else startX + dx
@@ -695,18 +1309,33 @@ class FloatingOverlayService : Service() {
                             lastNonHiddenY = lp.y
                         }
                         runCatching { wm.updateViewLayout(root, lp) }
+                        if (enableCancelTarget) {
+                            updateCancelDropHover(event.rawX, event.rawY, v)
+                        }
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!dragged) {
+                    val droppedOnCancel = dragged && enableCancelTarget && isHoveringCancelTarget
+                    hideCancelDropTarget()
+                    if (droppedOnCancel) {
+                        dismissOverlayByUserCancel(v)
+                    } else if (!dragged) {
                         v.performClick()
                         if (isEdgeDock) {
                             restoreFromEdgeDock(openControls = true)
                         } else {
                             toggleDrawer(!isExpanded)
                         }
+                    } else if (isEdgeDock) {
+                        // Snap edge dock cleanly back to screen edge if not cancelled
+                        lp.x = 0
+                        runCatching { wm.updateViewLayout(root, lp) }
                     }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    hideCancelDropTarget()
                     true
                 }
                 else -> false
@@ -721,6 +1350,17 @@ class FloatingOverlayService : Service() {
         }
         isExpanded = expand
         drawerPanel?.visibility = if (expand) View.VISIBLE else View.GONE
+        ZroStreamCoordinator.setFloatingPreviewActive(expand && activeTab == PanelTab.PREVIEW)
+        if (expand) {
+            if (activeTab == PanelTab.PREVIEW) {
+                updateLivePreviewBitmap(
+                    ZroStreamCoordinator.localCapturedFrame.value
+                        ?: DualPhoneEngine.shared.mirroredFrame.value
+                )
+            } else if (activeTab == PanelTab.CHAT) {
+                loadOrDiscoverLiveChat(forceReload = false)
+            }
+        }
         refreshControlsText()
     }
 
@@ -746,7 +1386,7 @@ class FloatingOverlayService : Service() {
             flp.height = heightPx
             frame.layoutParams = flp
             frame.background = GradientDrawable().apply {
-                setColor(Color.parseColor("#EC0D1119"))
+                setColor(Color.parseColor("#EC0B0D10"))
                 cornerRadius = cornerPx
                 setStroke(dp(2), Color.parseColor("#CC3B82F6"))
             }
@@ -779,7 +1419,6 @@ class FloatingOverlayService : Service() {
             edgeDockLogoImage?.setImageResource(R.drawable.img_zro_logo_fg)
         }
 
-        // Update corner gravity if user changed default corner while not actively dragged
         val lp = layoutParams
         val wm = windowManager
         if (lp != null && wm != null && !isEdgeHidden) {
@@ -860,14 +1499,14 @@ class FloatingOverlayService : Service() {
         )
 
         drawerStatusText?.text = when {
-            tel.privacyShieldActive && isLive -> "PRIVACY SHIELD • $timerStr"
+            tel.privacyShieldActive && isLive -> "PRIVACY • $timerStr"
             isLive -> "LIVE • $timerStr"
             tel.state == StreamLifecycleState.SENDING_VIDEO -> "SENDING VIDEO…"
-            tel.state == StreamLifecycleState.CONNECTED -> "CONNECTED TO SERVER…"
+            tel.state == StreamLifecycleState.CONNECTED -> "CONNECTED…"
             tel.state == StreamLifecycleState.CONNECTING -> "CONNECTING…"
             isPaused -> "PAUSED • $timerStr"
             tel.state == StreamLifecycleState.RECONNECTING -> "RECONNECTING…"
-            tel.state == StreamLifecycleState.ERROR -> "ERROR • Check Live Setup"
+            tel.state == StreamLifecycleState.ERROR -> "ERROR • Check Setup"
             tel.capturePreviewActive -> "PREVIEW • Ready"
             else -> "${tel.state.displayLabel} • ${tel.resolutionLabel} ${tel.targetFps}fps"
         }
@@ -880,13 +1519,13 @@ class FloatingOverlayService : Service() {
             "Temp: $tempLabel • ${workspace.activeScene.name}"
         }
 
-        drawerStreamBtn?.text = if (isActive) "Stop ($timerStr)" else "Start Live"
+        drawerStreamBtn?.text = if (isActive) "Stop Live ($timerStr)" else "Start Live"
         (drawerStreamBtn?.background as? GradientDrawable)?.setColor(
             Color.parseColor(if (isActive) "#DC2626" else "#2563EB")
         )
 
         drawerPauseBtn?.visibility = if (isActive) View.VISIBLE else View.GONE
-        drawerPauseBtn?.text = if (isPaused) "Resume" else "Pause"
+        drawerPauseBtn?.text = if (isPaused) "Resume Stream" else "Pause Stream"
         (drawerPauseBtn?.background as? GradientDrawable)?.setColor(
             Color.parseColor(if (isPaused) "#059669" else "#B45309")
         )
@@ -894,20 +1533,62 @@ class FloatingOverlayService : Service() {
         drawerBitrateRow?.visibility = if (isActive) View.VISIBLE else View.GONE
         drawerBitrateLabel?.text = "Target $targetMbps M"
 
-        // Highlight currently active Screen 1–4
         sceneButtons.forEach { (slot, btn) ->
             val selected = workspace.activeSceneSlot == slot
             (btn.background as? GradientDrawable)?.setColor(
-                Color.parseColor(if (selected) "#2563EB" else "#1E293B")
+                Color.parseColor(if (selected) "#2563EB" else "#14171D")
             )
         }
 
-        drawerMicBtn?.text = if (audio.micEnabled) "Mic ON" else "Mic OFF"
+        drawerMicBtn?.text = if (audio.micEnabled) "Mic ON" else "Mic MUTED"
         (drawerMicBtn?.background as? GradientDrawable)?.setColor(
-            Color.parseColor(if (audio.micEnabled) "#1E293B" else "#7F1D1D")
+            Color.parseColor(if (audio.micEnabled) "#14171D" else "#7F1D1D")
         )
         drawerGameBtn?.text = if (audio.gameAudioEnabled) "Game ON" else "Game OFF"
         drawerTeamBtn?.text = if (audio.teamVoiceEnabled) "Team ON" else "Team OFF"
+    }
+
+    private fun createTabChip(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun styleTabChip(tv: TextView?, selected: Boolean) {
+        if (tv == null) return
+        tv.setTextColor(Color.parseColor(if (selected) "#FFFFFFFF" else "#FF94A3B8"))
+        tv.background = GradientDrawable().apply {
+            setColor(Color.parseColor(if (selected) "#FF2563EB" else "#00000000"))
+            cornerRadius = dp(8).toFloat()
+        }
+    }
+
+    private fun createMicroPill(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            setTextColor(Color.parseColor("#FFE2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(7), dp(4), dp(7), dp(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginStart = dp(4) }
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF14171D"))
+                cornerRadius = dp(7).toFloat()
+                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
+            }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun createCompactTile(label: String, bgHex: String, onClick: () -> Unit): TextView {
@@ -921,6 +1602,7 @@ class FloatingOverlayService : Service() {
             background = GradientDrawable().apply {
                 setColor(Color.parseColor(bgHex))
                 cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
             }
             setOnClickListener { onClick() }
         }
@@ -936,6 +1618,21 @@ class FloatingOverlayService : Service() {
     }
 
     private fun removeOverlay() {
+        hideCancelDropTarget()
+        ZroStreamCoordinator.setFloatingPreviewActive(false)
+        chatWebView?.let { wv ->
+            runCatching {
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.clearHistory()
+                wv.removeAllViews()
+                wv.destroy()
+            }
+        }
+        chatWebView = null
+        chatWebLoaded = false
+        lastLoadedChatVideoId = null
+
         rootContainer?.let { view ->
             runCatching { windowManager?.removeView(view) }
         }

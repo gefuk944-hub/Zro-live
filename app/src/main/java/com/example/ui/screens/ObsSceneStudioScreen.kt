@@ -1140,8 +1140,10 @@ fun ObsSceneStudioScreen(
                                     ) {
                                         onUpdateLayerProps(selectedLayer.id) { it.copy(scaleMode = nextScale) }
                                     }
-                                    SmallActionButton("Delete", Icons.Rounded.DeleteOutline) {
-                                        onDeleteLayer(selectedLayer.id)
+                                    if (!selectedLayer.isProtectedScreenCapture) {
+                                        SmallActionButton("Delete", Icons.Rounded.DeleteOutline) {
+                                            onDeleteLayer(selectedLayer.id)
+                                        }
                                     }
                                 }
                                 Spacer(modifier = Modifier.height(4.dp))
@@ -1369,14 +1371,16 @@ fun ObsSceneStudioScreen(
                                     ) {
                                         Icon(Icons.Rounded.ContentCopy, contentDescription = "Duplicate", tint = Color.White, modifier = Modifier.size(13.dp))
                                     }
-                                    Box(
-                                        modifier = Modifier
-                                            .size(26.dp, 22.dp)
-                                            .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(5.dp))
-                                            .clickable { onDeleteLayer(layer.id) },
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = ZroLiveRed, modifier = Modifier.size(13.dp))
+                                    if (!layer.isProtectedScreenCapture) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp, 22.dp)
+                                                .background(MaterialTheme.colorScheme.surfaceContainerHigh, RoundedCornerShape(5.dp))
+                                                .clickable { onDeleteLayer(layer.id) },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = ZroLiveRed, modifier = Modifier.size(13.dp))
+                                        }
                                     }
                                 }
                             }

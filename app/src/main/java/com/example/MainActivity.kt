@@ -159,6 +159,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // Paint dark obsidian immediately on window decor to prevent any white frame on startup
         window.setBackgroundDrawableResource(R.color.zro_obsidian)
+        // Sync UI & studio preview to the device's highest native refresh rate (120Hz / 90Hz / 60Hz)
+        com.example.streaming.DisplayRefreshRateSync.applyHighestDisplayRefreshRate(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
@@ -167,6 +169,11 @@ class MainActivity : ComponentActivity() {
         setContent {
             ZroAppRoot()
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        com.example.streaming.DisplayRefreshRateSync.applyHighestDisplayRefreshRate(this)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -922,6 +929,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             workspace = studioWorkspace,
                             onBack = popBack,
                             onUpdateStreamSettings = { viewModel.updateStreamSettings(it) },
+                            onUpdateAudioSettings = { viewModel.updateAudioSettings(it) },
                             onPickThumbnail = {
                                 thumbnailPicker.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)

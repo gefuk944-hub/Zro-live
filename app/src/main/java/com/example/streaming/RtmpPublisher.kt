@@ -427,7 +427,7 @@ class RtmpPublisher {
     private var publishedStreamId = 1
     private var avcHeaderSent = false
     private var aacHeaderSent = false
-    private var firstKeyframeSent = false
+    @Volatile private var firstKeyframeSent = false
     private var lastVideoTsMs = 0
     private var lastAudioTsMs = 0
     private var cachedSps: ByteArray? = null
@@ -487,6 +487,13 @@ class RtmpPublisher {
 
     val queueDroppedPFrames: Long
         get() = sendQueue.droppedPFramesCount
+
+    val hasSentFirstKeyframe: Boolean
+        get() = firstKeyframeSent
+
+    /** True when the RTMP send queue is >= 65% full so compositor can drop non-essential pre-encode frames. */
+    val isQueueCongested: Boolean
+        get() = sendQueue.size >= (MAX_SEND_QUEUE_FRAMES * 2 / 3)
 
     /**
      * Returns the peak RTMP socket write latency (ms) observed since the previous call

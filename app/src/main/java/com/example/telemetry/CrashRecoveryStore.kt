@@ -109,6 +109,7 @@ data class SavedLiveConfigProfile(
     val resolutionName: String = "P720",
     val fps: Int = 30,
     val bitrateKbps: Int = 4500,
+    val audioBitrateKbps: Int = 128,
     val sceneSlotName: String = "GAMEPLAY_LIVE",
     val savedAtEpochMs: Long = System.currentTimeMillis(),
     val updatedAtEpochMs: Long = savedAtEpochMs
@@ -124,6 +125,7 @@ data class SavedLiveConfigProfile(
         put("resolutionName", resolutionName)
         put("fps", fps)
         put("bitrateKbps", bitrateKbps)
+        put("audioBitrateKbps", audioBitrateKbps.coerceIn(64, 360))
         put("sceneSlotName", sceneSlotName)
         put("savedAtEpochMs", savedAtEpochMs)
         put("updatedAtEpochMs", updatedAtEpochMs)
@@ -151,7 +153,8 @@ data class SavedLiveConfigProfile(
                                 visibilityName = o.optString("visibilityName", "PUBLIC"),
                                 resolutionName = o.optString("resolutionName", "P720"),
                                 fps = o.optInt("fps", 30).coerceIn(15, 60),
-                                bitrateKbps = o.optInt("bitrateKbps", 4500).coerceIn(1000, 15000),
+                                bitrateKbps = o.optInt("bitrateKbps", 4500).coerceIn(1000, 40000),
+                                audioBitrateKbps = o.optInt("audioBitrateKbps", 128).coerceIn(64, 360),
                                 sceneSlotName = o.optString("sceneSlotName", "GAMEPLAY_LIVE"),
                                 savedAtEpochMs = savedAt,
                                 updatedAtEpochMs = o.optLong("updatedAtEpochMs", savedAt)

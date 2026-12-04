@@ -122,15 +122,14 @@ class StreamingForegroundService : Service() {
         }
 
         /**
-         * Aligns YouTube 16:9 / 9:16 broadcast dimensions to strict 16-pixel multiples
-         * (e.g., 1280x720 -> 1280x720, 1920x1080 -> 1920x1088) for sharp hardware AVC encoding.
+         * Preserves exact native broadcast resolutions (4K 3840x2160, 2K 2560x1440,
+         * 1080p 1920x1080, 720p 1280x720, and portrait 9:16) with zero downscaling blur.
          */
         fun resolveAlignedDimensions(rawW: Int, rawH: Int, portrait: Boolean): Pair<Int, Int> {
             val w = if (portrait) minOf(rawW, rawH) else maxOf(rawW, rawH)
             val h = if (portrait) maxOf(rawW, rawH) else minOf(rawW, rawH)
-            val alignedW = ZroStreamingEngine.alignTo16(w).coerceAtLeast(320)
-            val alignedH = ZroStreamingEngine.alignTo16(h).coerceAtLeast(192)
-            return alignedW to alignedH
+            val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(w, h)
+            return sharpW.coerceAtLeast(320) to sharpH.coerceAtLeast(192)
         }
 
         /**
@@ -249,6 +248,9 @@ class StreamingForegroundService : Service() {
     private var activeStreamWidth = 1280
     private var activeStreamHeight = 720
     private var activeStereoAudio = true
+    private var activeAudioBitrateKbps = 128
+    private var thermalStatusListener: Any? = null
+    private var instantIdrBoosterJob: Job? = null
     private var cachedSps: ByteArray? = null
     private var cachedPps: ByteArray? = null
     private var cachedAsc: ByteArray? = null
@@ -782,21 +784,23 @@ class StreamingForegroundService : Service() {
                 refreshNotification()
 
                 // Step 3: Send onMetaData & initial AAC sequence header immediately after publish confirmation
+                activeAudioBitrateKbps = ZroStreamCoordinator.currentAudioSettings.clampedAudioBitrateKbps()
                 publisher.sendMetaData(
                     width = width,
                     height = height,
                     fps = activeSessionFps,
                     videoBitrateKbps = activeBitrateKbps,
                     audioSampleRate = ZroAudioEngine.SAMPLE_RATE,
-                    audioBitrateKbps = if (activeStereoAudio) 128 else 96,
+                    audioBitrateKbps = activeAudioBitrateKbps,
                     stereo = activeStereoAudio
                 )
                 val fallbackAsc = RtmpPublisher.buildAacAudioSpecificConfig(ZroAudioEngine.SAMPLE_RATE, activeStereoAudio)
                 cachedAsc = fallbackAsc
                 publisher.sendAacSequenceHeader(fallbackAsc)
 
-                // Acquire CPU partial wake lock + high-performance Wi-Fi lock for anti-kill BGMI stability
+                // Acquire CPU partial wake lock + high-performance Wi-Fi lock + thermal listener for BGMI stability
                 acquireBroadcastWakeLock()
+                registerThermalStatusListenerIfSupported()
 
                 // Step 4: Initialize Hardware H.264 Video Encoder & Single Monotonic A/V Clock
                 selectedTargetBitrateKbps = activeBitrateKbps
@@ -842,7 +846,7 @@ class StreamingForegroundService : Service() {
                         fps = secFps,
                         videoBitrateKbps = secBitrate,
                         audioSampleRate = ZroAudioEngine.SAMPLE_RATE,
-                        audioBitrateKbps = if (activeStereoAudio) 128 else 96,
+                        audioBitrateKbps = activeAudioBitrateKbps,
                         stereo = activeStereoAudio
                     )
                     secPub.sendAacSequenceHeader(fallbackAsc)
@@ -862,8 +866,8 @@ class StreamingForegroundService : Service() {
                     )
                 }
 
-                // Step 5: Initialize AAC Audio Encoder & attach unified ZroAudioEngine mixer with locked stereo/mono parity
-                setupAudioEncoder(activeStereoAudio)
+                // Step 5: Initialize AAC Audio Encoder & attach unified ZroAudioEngine mixer with custom 64-360 kbps
+                setupAudioEncoder(activeStereoAudio, activeAudioBitrateKbps)
                 ZroAudioEngine.applyPerformanceSettings(perf)
                 val hasMic = ZroAudioEngine.hasMicPermission(this@StreamingForegroundService)
                 ZroAudioEngine.startStreamingAudio(
@@ -911,13 +915,15 @@ class StreamingForegroundService : Service() {
                 // Falls back to StudioLiveCompositor hardware canvas only if EGL is unavailable or Dual Live secondary surface needs canvas
                 startStudioCompositorLoop(projection, width, height, lockLandscape16x9 = !settings.broadcastMode.isVertical)
 
-                // Request an immediate IDR keyframe and begin draining encoded H.264 + AAC frames
+                // Request an immediate IDR keyframe, start draining, and run a 150ms instant Go-Live booster
+                // so YouTube Studio locks onto SPS/PPS + first IDR keyframe within 200ms with zero delay.
                 requestVideoKeyFrame()
                 startVideoDrainLoop()
                 if (isDualLiveActive.get()) {
                     startSecondaryVideoDrainLoop()
                 }
                 startAudioDrainLoop()
+                launchInstantGoLiveIdrBooster()
                 startTelemetryAndStabilityLoop()
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to start broadcast: ${e.message}", e)
@@ -1187,18 +1193,24 @@ class StreamingForegroundService : Service() {
                         val frameIntervalNs = 1_000_000_000L / targetFps
 
                         if (!isPaused.get()) {
-                            val remoteFrame = if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
-                                DualPhoneEngine.shared.mirroredFrame.value
+                            // Near-zero latency congestion guard: drop stale pre-encode frame when RTMP queue backs up
+                            val congested = rtmpPublisher?.isQueueCongested == true
+                            if (!congested) {
+                                val remoteFrame = if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
+                                    DualPhoneEngine.shared.mirroredFrame.value
+                                } else {
+                                    null
+                                }
+                                val nowNs = System.nanoTime()
+                                compositor.onDrawFrame(
+                                    presentationTimeNs = nowNs,
+                                    workspace = workspace,
+                                    privacyShieldActive = isPrivacyShieldActive.get(),
+                                    remoteGameplayBitmap = remoteFrame
+                                )
                             } else {
-                                null
+                                droppedVideoFrames.incrementAndGet()
                             }
-                            val nowNs = System.nanoTime()
-                            compositor.onDrawFrame(
-                                presentationTimeNs = nowNs,
-                                workspace = workspace,
-                                privacyShieldActive = isPrivacyShieldActive.get(),
-                                remoteGameplayBitmap = remoteFrame
-                            )
                         }
 
                         nextFrameDeadlineNs += frameIntervalNs
@@ -1530,14 +1542,13 @@ class StreamingForegroundService : Service() {
     }
 
     private fun createOrUpdateVirtualDisplay(projection: MediaProjection, width: Int, height: Int, surface: Surface?) {
-        val alignedW = ZroStreamingEngine.alignTo16(width)
-        val alignedH = ZroStreamingEngine.alignTo16(height)
+        val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
         virtualDisplay = streamingEngine.createOrUpdateVirtualDisplay(
             projection = projection,
             name = "ZroLiveCapture",
-            width = alignedW,
-            height = alignedH,
-            densityDpi = ZroStreamingEngine.resolveVirtualDisplayDpi(alignedW, alignedH),
+            width = sharpW,
+            height = sharpH,
+            densityDpi = ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH),
             surface = surface,
             existing = virtualDisplay
         )
@@ -1546,11 +1557,74 @@ class StreamingForegroundService : Service() {
     private fun resolveDensityDpi(): Int =
         ZroStreamingEngine.resolveVirtualDisplayDpi(activeStreamWidth, activeStreamHeight)
 
-    private fun setupAudioEncoder(stereo: Boolean) {
+    private fun setupAudioEncoder(stereo: Boolean, audioBitrateKbps: Int) {
         audioEncoder = streamingEngine.createAudioEncoder(
             sampleRate = ZroAudioEngine.SAMPLE_RATE,
-            stereo = stereo
+            stereo = stereo,
+            audioBitrateKbps = audioBitrateKbps
         )
+    }
+
+    /**
+     * Instant Go-Live IDR Booster: verifies within 150ms (< 200ms SLA) after RTMP connect that
+     * H.264 SPS/PPS (`CSD-0`/`CSD-1`) and an IDR keyframe have been dispatched immediately.
+     */
+    private fun launchInstantGoLiveIdrBooster() {
+        instantIdrBoosterJob?.cancel()
+        instantIdrBoosterJob = serviceScope.launch {
+            delay(ZroStreamingEngine.INSTANT_GO_LIVE_IDR_DELAY_MS)
+            if (!isStreaming.get() || isPaused.get()) return@launch
+            val pub = rtmpPublisher ?: return@launch
+            if (!pub.hasSentFirstKeyframe) {
+                val sps = cachedSps
+                val pps = cachedPps
+                if (sps != null && pps != null) {
+                    pub.sendAvcSequenceHeader(sps, pps)
+                }
+                requestVideoKeyFrame()
+            }
+        }
+    }
+
+    private fun registerThermalStatusListenerIfSupported() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (thermalStatusListener != null) return
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+            val listener = PowerManager.OnThermalStatusChangedListener { status ->
+                if (!isStreaming.get() || isPaused.get()) return@OnThermalStatusChangedListener
+                val perf = ZroStreamCoordinator.currentPerfSettings
+                if (!perf.autoThermalQualityStepDown) return@OnThermalStatusChangedListener
+                val nextBitrate = ZroStreamingEngine.computeThermalScaledBitrateKbps(
+                    currentBitrateKbps = activeBitrateKbps,
+                    targetBitrateKbps = selectedTargetBitrateKbps,
+                    thermalStatus = status,
+                    width = activeStreamWidth,
+                    height = activeStreamHeight
+                )
+                if (nextBitrate != activeBitrateKbps) {
+                    applyDynamicVideoBitrate(nextBitrate)
+                    StreamStateManager.updateNetworkMetrics(
+                        socketWriteLatencyMs = rtmpPublisher?.latestWriteLatencyMs ?: 0L,
+                        activeBitrateKbps = activeBitrateKbps,
+                        targetBitrateKbps = selectedTargetBitrateKbps,
+                        abrActive = activeBitrateKbps < selectedTargetBitrateKbps
+                    )
+                }
+            }
+            pm.addThermalStatusListener(listener)
+            thermalStatusListener = listener
+        }
+    }
+
+    private fun unregisterThermalStatusListenerIfSupported() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val listener = thermalStatusListener as? PowerManager.OnThermalStatusChangedListener ?: return
+        thermalStatusListener = null
+        runCatching {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.removeThermalStatusListener(listener)
+        }
     }
 
     private fun startSilentAudioFallbackLoop(stereo: Boolean) {
@@ -2011,7 +2085,7 @@ class StreamingForegroundService : Service() {
                     fps = activeSessionFps,
                     videoBitrateKbps = activeBitrateKbps,
                     audioSampleRate = ZroAudioEngine.SAMPLE_RATE,
-                    audioBitrateKbps = if (activeStereoAudio) 128 else 96,
+                    audioBitrateKbps = activeAudioBitrateKbps,
                     stereo = activeStereoAudio
                 )
                 val sps = cachedSps
@@ -2270,6 +2344,8 @@ class StreamingForegroundService : Service() {
         streamClockOriginNs = 0L
 
         isDualLiveActive.set(false)
+        instantIdrBoosterJob?.cancel(); instantIdrBoosterJob = null
+        unregisterThermalStatusListenerIfSupported()
         liveTimerJob?.cancel(); liveTimerJob = null
         StreamStateManager.resetToStopped()
         videoDrainJob?.cancel(); videoDrainJob = null

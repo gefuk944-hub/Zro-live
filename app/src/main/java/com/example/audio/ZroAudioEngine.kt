@@ -55,8 +55,8 @@ import java.util.concurrent.atomic.AtomicReference
 object ZroAudioEngine {
 
     private const val TAG = "ZroAudioEngine"
-    const val SAMPLE_RATE = 44100
-    const val FRAME_SAMPLES = 1024 // ~23.2 ms per frame (exact AAC-LC frame size)
+    const val SAMPLE_RATE = 48_000
+    const val FRAME_SAMPLES = 1024 // ~21.3 ms per frame at 48 kHz (exact AAC-LC frame size)
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val dsp = VoiceDspProcessor(SAMPLE_RATE)

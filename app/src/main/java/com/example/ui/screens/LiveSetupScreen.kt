@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
@@ -119,6 +121,7 @@ fun LiveSetupScreen(
     workspace: StudioWorkspaceState,
     onBack: () -> Unit,
     onUpdateStreamSettings: (StreamSettings) -> Unit,
+    onUpdateAudioSettings: (AudioSettings) -> Unit = {},
     onPickThumbnail: () -> Unit,
     onClearThumbnail: () -> Unit,
     onSelectScene: (SceneSlot) -> Unit,
@@ -947,6 +950,65 @@ fun LiveSetupScreen(
                         enabled = !isLive,
                         colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt)
                     )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Audio Bitrate (AAC-LC • 48 kHz Stereo)",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "${audioSettings.clampedAudioBitrateKbps()} kbps",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = ZroCobalt
+                        )
+                    }
+                    Slider(
+                        value = audioSettings.clampedAudioBitrateKbps().toFloat(),
+                        onValueChange = { raw ->
+                            val stepped = ((raw / 8f).toInt() * 8).coerceIn(
+                                AudioSettings.MIN_AUDIO_BITRATE_KBPS,
+                                AudioSettings.MAX_AUDIO_BITRATE_KBPS
+                            )
+                            onUpdateAudioSettings(audioSettings.copy(audioBitrateKbps = stepped))
+                        },
+                        valueRange = AudioSettings.MIN_AUDIO_BITRATE_KBPS.toFloat()..AudioSettings.MAX_AUDIO_BITRATE_KBPS.toFloat(),
+                        enabled = !isLive,
+                        colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt),
+                        modifier = Modifier.testTag("setup_audio_bitrate_slider")
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        AudioSettings.AUDIO_BITRATE_PRESETS.forEach { presetKbps ->
+                            FilterChip(
+                                selected = audioSettings.clampedAudioBitrateKbps() == presetKbps,
+                                onClick = {
+                                    if (!isLive) {
+                                        onUpdateAudioSettings(audioSettings.copy(audioBitrateKbps = presetKbps))
+                                    }
+                                },
+                                enabled = !isLive,
+                                label = {
+                                    Text(
+                                        text = "${presetKbps}k",
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        fontSize = 11.sp
+                                    )
+                                },
+                                modifier = Modifier.testTag("setup_audio_bitrate_chip_$presetKbps")
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = "Hardware: ${deviceTelemetry.hardwareAvcEncoderName} • Temp: ${DeviceTelemetryMonitor.formatTemperature(deviceTelemetry)} • Auto thermal step-down active",
                         fontSize = 10.sp,
@@ -984,7 +1046,7 @@ fun LiveSetupScreen(
                     SetupStatusRow(
                         icon = Icons.Rounded.GraphicEq,
                         label = "Audio Setup",
-                        value = "Master ${(audioSettings.masterVolume * 100).toInt()}% • Team ${if (audioSettings.teamVoiceToLive) "LIVE" else "MUTED"}",
+                        value = "${audioSettings.clampedAudioBitrateKbps()} kbps • Master ${(audioSettings.masterVolume * 100).toInt()}% • Team ${if (audioSettings.teamVoiceToLive) "LIVE" else "MUTED"}",
                         accent = if (audioSettings.micEnabled) ZroEmerald else ZroAmber,
                         onClick = onOpenAudioStudio,
                         testTag = "live_setup_audio_row"

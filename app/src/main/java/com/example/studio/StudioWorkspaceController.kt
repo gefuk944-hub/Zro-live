@@ -642,6 +642,7 @@ object StudioWorkspaceReducer {
         val scene = state.activeScene
         if (scene.sceneLocked) return state
         val target = scene.layers.firstOrNull { it.id == layerId } ?: return state
+        if (target.isProtectedScreenCapture) return state
         if (target.locked) return state
         val remaining = scene.layers.filterNot { it.id == layerId }
             .sortedBy { it.zIndex }
@@ -650,6 +651,34 @@ object StudioWorkspaceReducer {
             scenes = state.scenes + (state.activeSceneSlot to scene.copy(layers = remaining)),
             selectedLayerId = remaining.lastOrNull()?.id
         )
+    }
+
+    /**
+     * Safeguard invoked on scene load: ensures every saved scene always contains a permanent
+     * Screen Capture / Gameplay Capture base layer at `zIndex = 0`.
+     */
+    fun ensureProtectedScreenCaptureLayer(scene: StudioScene): StudioScene {
+        val existingIdx = scene.layers.indexOfFirst { it.type == LayerSourceType.GAMEPLAY_SCREEN }
+        if (existingIdx >= 0) {
+            return scene
+        }
+        val baseCaptureLayer = SceneLayer(
+            id = "${scene.slot.name.lowercase()}_gameplay_base",
+            name = "Gameplay Capture",
+            type = LayerSourceType.GAMEPLAY_SCREEN,
+            visible = scene.slot == SceneSlot.GAMEPLAY_LIVE,
+            locked = false,
+            zIndex = 0,
+            x = 0f,
+            y = 0f,
+            width = 1f,
+            height = 1f,
+            scaleMode = LayerScaleMode.STRETCH
+        )
+        val shifted = scene.layers
+            .sortedBy { it.zIndex }
+            .mapIndexed { idx, layer -> layer.copy(zIndex = idx + 1) }
+        return scene.copy(layers = listOf(baseCaptureLayer) + shifted)
     }
 
     // --- LAYER RENAMING & SCREEN CAPTURE RENAMING ---

@@ -380,6 +380,16 @@ class ZroMainViewModel(
             }
         }
 
+        // Sync Settings toggle cleanly when user drags floating bubble onto the bottom-center Cancel (X) target
+        viewModelScope.launch {
+            ZroStreamCoordinator.overlayDismissedByUserEvents.collect {
+                val curOverlay = settings.value.overlay
+                if (curOverlay.enabled) {
+                    settingsStore.saveOverlaySettings(curOverlay.copy(enabled = false))
+                }
+            }
+        }
+
         // Auto-switch live video source between Phone 1 full screen and connected 2nd Phone screen (Auto Solo Mode)
         // AND auto-restore saved layout when the authorized gameplay phone connects
         viewModelScope.launch {
@@ -864,6 +874,7 @@ class ZroMainViewModel(
     fun saveCurrentConfigAsProfile(profileName: String) {
         val cleanName = profileName.trim().ifBlank { "Live Profile ${savedLiveProfiles.value.size + 1}" }
         val cfg = settings.value.stream
+        val audioCfg = settings.value.audio
         val platformLabel = if (cfg.rtmpUrl.contains("youtube.com", ignoreCase = true)) "YouTube Live" else "Custom RTMP"
         val profile = SavedLiveConfigProfile(
             id = "prof_${System.currentTimeMillis()}",
@@ -874,6 +885,7 @@ class ZroMainViewModel(
             resolutionName = cfg.resolution.name,
             fps = cfg.fps,
             bitrateKbps = cfg.bitrateKbps,
+            audioBitrateKbps = audioCfg.clampedAudioBitrateKbps(),
             sceneSlotName = _studioState.value.activeSceneSlot.name,
             updatedAtEpochMs = System.currentTimeMillis()
         )
@@ -894,6 +906,11 @@ class ZroMainViewModel(
             bitrateKbps = profile.bitrateKbps.coerceIn(1000, 40000)
         )
         updateStreamSettings(updated)
+        val curAudio = settings.value.audio
+        val targetAudioKbps = AudioSettings.clampAudioBitrateKbps(profile.audioBitrateKbps)
+        if (curAudio.audioBitrateKbps != targetAudioKbps) {
+            updateAudioSettings(curAudio.copy(audioBitrateKbps = targetAudioKbps))
+        }
         val slot = SceneSlot.fromName(profile.sceneSlotName)
         if (_studioState.value.activeSceneSlot != slot) {
             commitStudioState(StudioWorkspaceReducer.switchScene(_studioState.value, slot), recordUndo = false)
@@ -2329,6 +2346,10 @@ class ZroMainViewModel(
     fun deleteLayer(layerId: String) {
         val cur = _studioState.value
         val target = cur.activeScene.layers.firstOrNull { it.id == layerId }
+        if (target?.isProtectedScreenCapture == true) {
+            showMessage("'${target.name}' is a permanent base layer and cannot be deleted. Use Show/Hide instead.")
+            return
+        }
         if (target?.locked == true) {
             showMessage("Unlock '${target.name}' before deleting it.")
             return

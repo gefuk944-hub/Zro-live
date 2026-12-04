@@ -147,14 +147,16 @@ object StudioPersistence {
                 layers.add(deserializeLayer(lObj, i))
             }
         }
-        return StudioScene(
-            slot = slot,
-            name = obj.optString("name", slot.defaultName).ifBlank { slot.defaultName },
-            isVertical = obj.optBoolean("isVertical", slot.defaultVertical),
-            sceneLocked = obj.optBoolean("sceneLocked", false),
-            transitionType = SceneTransitionType.fromName(obj.optString("transitionType")),
-            transitionDurationMs = obj.optInt("transitionDurationMs", 300).coerceIn(0, 2000),
-            layers = layers
+        return StudioWorkspaceReducer.ensureProtectedScreenCaptureLayer(
+            StudioScene(
+                slot = slot,
+                name = obj.optString("name", slot.defaultName).ifBlank { slot.defaultName },
+                isVertical = obj.optBoolean("isVertical", slot.defaultVertical),
+                sceneLocked = obj.optBoolean("sceneLocked", false),
+                transitionType = SceneTransitionType.fromName(obj.optString("transitionType")),
+                transitionDurationMs = obj.optInt("transitionDurationMs", 300).coerceIn(0, 2000),
+                layers = layers
+            )
         )
     }
 

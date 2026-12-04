@@ -1413,12 +1413,63 @@ private fun AudioMixerTabContent(
 
         item {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
-                SectionHeader(title = "Voice Processing & Clarity DSP")
+                SectionHeader(title = "Broadcast Audio Quality & Clarity DSP")
                 Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Custom Audio Bitrate (AAC-LC • 48 kHz)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = Color.White
+                    )
+                    Text(
+                        text = "${audioSettings.clampedAudioBitrateKbps()} kbps",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = ZroCobalt
+                    )
+                }
+                Slider(
+                    value = audioSettings.clampedAudioBitrateKbps().toFloat(),
+                    onValueChange = { raw ->
+                        val stepped = ((raw / 8f).toInt() * 8).coerceIn(
+                            AudioSettings.MIN_AUDIO_BITRATE_KBPS,
+                            AudioSettings.MAX_AUDIO_BITRATE_KBPS
+                        )
+                        onUpdateAudioSettings(audioSettings.copy(audioBitrateKbps = stepped))
+                    },
+                    valueRange = AudioSettings.MIN_AUDIO_BITRATE_KBPS.toFloat()..AudioSettings.MAX_AUDIO_BITRATE_KBPS.toFloat(),
+                    colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt),
+                    modifier = Modifier.testTag("audio_bitrate_slider")
+                )
+                androidx.compose.foundation.layout.FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    AudioSettings.AUDIO_BITRATE_PRESETS.forEach { presetKbps ->
+                        FilterChip(
+                            selected = audioSettings.clampedAudioBitrateKbps() == presetKbps,
+                            onClick = { onUpdateAudioSettings(audioSettings.copy(audioBitrateKbps = presetKbps)) },
+                            label = {
+                                Text(
+                                    text = "${presetKbps}k",
+                                    fontFamily = JetBrainsMonoFontFamily
+                                )
+                            },
+                            modifier = Modifier.testTag("audio_bitrate_chip_$presetKbps")
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
 
                 DspToggleRow(
                     title = "Stereo Broadcast Output",
-                    subtitle = "AAC-LC 44.1 kHz Stereo (switch off for lower-bitrate Mono)",
+                    subtitle = "AAC-LC 48 kHz Stereo at ${audioSettings.clampedAudioBitrateKbps()} kbps (switch off for Mono)",
                     checked = audioSettings.stereoOutput,
                     onCheckedChange = { onUpdateAudioSettings(audioSettings.copy(stereoOutput = it)) }
                 )

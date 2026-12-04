@@ -91,6 +91,7 @@ class SettingsStore(private val context: Context) {
         val GAME_VOL = floatPreferencesKey("game_vol")
         val TEAM_VOL = floatPreferencesKey("team_vol")
         val STEREO = booleanPreferencesKey("stereo")
+        val AUDIO_BITRATE_KBPS = intPreferencesKey("audio_bitrate_kbps")
         val AEC = booleanPreferencesKey("aec")
         val AGC = booleanPreferencesKey("agc")
         val NS = booleanPreferencesKey("ns")
@@ -241,6 +242,7 @@ class SettingsStore(private val context: Context) {
                     teamVolume = p[Keys.TEAM_VOL] ?: 0.85f,
                     masterVolume = p[Keys.MASTER_VOL] ?: 1.0f,
                     stereoOutput = p[Keys.STEREO] ?: true,
+                    audioBitrateKbps = AudioSettings.clampAudioBitrateKbps(p[Keys.AUDIO_BITRATE_KBPS] ?: AudioSettings.DEFAULT_AUDIO_BITRATE_KBPS),
                     echoCancellation = p[Keys.AEC] ?: true,
                     automaticGainControl = p[Keys.AGC] ?: true,
                     noiseSuppression = p[Keys.NS] ?: true,
@@ -444,6 +446,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.TEAM_VOL] = a.teamVolume
             p[Keys.MASTER_VOL] = a.masterVolume
             p[Keys.STEREO] = a.stereoOutput
+            p[Keys.AUDIO_BITRATE_KBPS] = a.clampedAudioBitrateKbps()
             p[Keys.AEC] = a.echoCancellation
             p[Keys.AGC] = a.automaticGainControl
             p[Keys.NS] = a.noiseSuppression

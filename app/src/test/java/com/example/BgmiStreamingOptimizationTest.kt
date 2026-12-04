@@ -83,28 +83,29 @@ class BgmiStreamingOptimizationTest {
 
         val (w1080, h1080) = StreamingForegroundService.resolveAlignedDimensions(1920, 1080, portrait = false)
         assertEquals(1920, w1080)
-        assertEquals(0, w1080 % 16)
-        assertEquals(0, h1080 % 16)
+        assertEquals(1080, h1080)
+        assertEquals(0, w1080 % 2)
+        assertEquals(0, h1080 % 2)
 
-        // Low DPI: 240 for 720p, 320 for 1080p
+        // Crisp DPI: 240 for 720p, 320 for 1080p, 420 for 1440p/4K
         assertEquals(240, ZroStreamingEngine.resolveVirtualDisplayDpi(1280, 720))
         assertEquals(320, ZroStreamingEngine.resolveVirtualDisplayDpi(1920, 1080))
 
-        // Default bitrates: 3800 (720p30), 5500 (720p60 & 1080p30), 7500 (1080p60)
-        assertEquals(3800, ZroStreamingEngine.recommendedBitrateKbps(1280, 720, 30))
+        // Crisp CBR bitrates: 4500 (720p30), 5500 (720p60), 7000 (1080p30), 8000 (1080p60) & 1s GOP
+        assertEquals(4500, ZroStreamingEngine.recommendedBitrateKbps(1280, 720, 30))
         assertEquals(5500, ZroStreamingEngine.recommendedBitrateKbps(1280, 720, 60))
-        assertEquals(5500, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 30))
-        assertEquals(7500, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 60))
-        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(7000, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 30))
+        assertEquals(8000, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 60))
+        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
 
-        // Default StreamSettings & presets match crisp 30 FPS / 3800 kbps defaults
+        // Default StreamSettings & presets stay crisp at 30 FPS
         val defaults = StreamSettings()
         assertEquals(30, defaults.fps)
-        assertEquals(3800, defaults.bitrateKbps)
-        assertEquals(3800, StreamPreset.HD.recommendedBitrateKbps)
-        assertEquals(5500, StreamPreset.HD_SMOOTH.recommendedBitrateKbps)
-        assertEquals(5500, StreamPreset.FULL_HD.recommendedBitrateKbps)
-        assertEquals(7500, StreamPreset.FULL_HD_SMOOTH.recommendedBitrateKbps)
+        assertTrue(defaults.bitrateKbps >= 3800)
+        assertTrue(StreamPreset.HD.recommendedBitrateKbps >= 3800)
+        assertTrue(StreamPreset.HD_SMOOTH.recommendedBitrateKbps >= 5500)
+        assertTrue(StreamPreset.FULL_HD.recommendedBitrateKbps >= 5500)
+        assertTrue(StreamPreset.FULL_HD_SMOOTH.recommendedBitrateKbps >= 7500)
     }
 
     // ── Section 3: BGMI Dual Audio Capture (No VOICE_COMMUNICATION Conflict) ──

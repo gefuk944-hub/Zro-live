@@ -45,6 +45,12 @@ object ZroStreamCoordinator {
     private val _overlayEdgeHidden = MutableStateFlow(false)
     val overlayEdgeHidden: StateFlow<Boolean> = _overlayEdgeHidden.asStateFlow()
 
+    private val _floatingPreviewActive = MutableStateFlow(false)
+    val floatingPreviewActive: StateFlow<Boolean> = _floatingPreviewActive.asStateFlow()
+
+    private val _detectedLiveVideoId = MutableStateFlow("")
+    val detectedLiveVideoId: StateFlow<String> = _detectedLiveVideoId.asStateFlow()
+
     private val _activeVoiceRoomName = MutableStateFlow<String?>(null)
     val activeVoiceRoomName: StateFlow<String?> = _activeVoiceRoomName.asStateFlow()
 
@@ -75,6 +81,9 @@ object ZroStreamCoordinator {
 
     private val _startLiveFromOverlayEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val startLiveFromOverlayEvents: SharedFlow<Unit> = _startLiveFromOverlayEvents.asSharedFlow()
+
+    private val _overlayDismissedByUserEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val overlayDismissedByUserEvents: SharedFlow<Unit> = _overlayDismissedByUserEvents.asSharedFlow()
 
     private val _streamStopCallback = MutableSharedFlow<StreamFinalStats>(extraBufferCapacity = 4)
     val streamStopCallback: SharedFlow<StreamFinalStats> = _streamStopCallback.asSharedFlow()
@@ -129,6 +138,24 @@ object ZroStreamCoordinator {
 
     fun updateLocalCapturedFrame(bitmap: Bitmap?) {
         _localCapturedFrame.value = bitmap
+    }
+
+    fun setFloatingPreviewActive(active: Boolean) {
+        _floatingPreviewActive.value = active
+    }
+
+    fun updateDetectedLiveVideoId(videoId: String) {
+        val clean = videoId.trim()
+        if (clean.isNotBlank() && _detectedLiveVideoId.value != clean) {
+            _detectedLiveVideoId.value = clean
+        }
+    }
+
+    fun notifyOverlayDismissedByUser() {
+        _overlayVisible.value = false
+        _overlayEdgeHidden.value = false
+        _floatingPreviewActive.value = false
+        _overlayDismissedByUserEvents.tryEmit(Unit)
     }
 
     fun updateStudioWorkspace(workspace: StudioWorkspaceState) {

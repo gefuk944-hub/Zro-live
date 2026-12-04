@@ -89,8 +89,8 @@ enum class VideoResolution(
     P240("240p", "240p", 426, 240, 1200),
     P360("360p", "360p", 640, 360, 1800),
     P480("480p", "480p", 854, 480, 2800),
-    P720("720p HD", "720p", 1280, 720, 3800),
-    P1080("1080p Full HD", "1080p", 1920, 1080, 5500),
+    P720("720p HD", "720p", 1280, 720, 4500),
+    P1080("1080p Full HD", "1080p", 1920, 1080, 7000),
     P1440("1440p QHD", "1440p", 2560, 1440, 14000),
     P2160("4K UHD", "4K", 3840, 2160, 24000);
 
@@ -408,6 +408,7 @@ data class AudioSettings(
     val teamVolume: Float = 0.85f,
     val masterVolume: Float = 1.0f,
     val stereoOutput: Boolean = true,
+    val audioBitrateKbps: Int = 128,
     val echoCancellation: Boolean = true,
     val automaticGainControl: Boolean = true,
     val noiseSuppression: Boolean = true,
@@ -422,7 +423,19 @@ data class AudioSettings(
     val closeVoiceFocusEnabled: Boolean = false,
     val noiseCancellationLevel: NoiseCancellationLevel = NoiseCancellationLevel.MEDIUM,
     val outputRoute: AudioOutputRoute = AudioOutputRoute.AUTO
-)
+) {
+    fun clampedAudioBitrateKbps(): Int = clampAudioBitrateKbps(audioBitrateKbps)
+
+    companion object {
+        const val MIN_AUDIO_BITRATE_KBPS = 64
+        const val MAX_AUDIO_BITRATE_KBPS = 360
+        const val DEFAULT_AUDIO_BITRATE_KBPS = 128
+        val AUDIO_BITRATE_PRESETS: List<Int> = listOf(64, 96, 128, 160, 192, 256, 320, 360)
+
+        fun clampAudioBitrateKbps(kbps: Int): Int =
+            kbps.coerceIn(MIN_AUDIO_BITRATE_KBPS, MAX_AUDIO_BITRATE_KBPS)
+    }
+}
 
 data class OverlaySettings(
     val enabled: Boolean = false,

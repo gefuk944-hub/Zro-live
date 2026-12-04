@@ -47,16 +47,27 @@ class ZroStreamingEngine(
     companion object {
         private const val TAG = "ZroStreamingEngine"
         const val ENGINE_THREAD_NAME = "ZroLiveEngineThread"
-        const val DEFAULT_KEYFRAME_INTERVAL_SEC = 2
+        const val DEFAULT_KEYFRAME_INTERVAL_SEC = 1
+        const val INSTANT_GO_LIVE_IDR_DELAY_MS = 150L
         const val BGMI_PING_GUARD_LATENCY_MS = 120L
         const val ABR_RECOVERY_LATENCY_MS = 80L
         const val MIN_ABR_FLOOR_720P_KBPS = 1800
         const val MIN_ABR_FLOOR_1080P_KBPS = 2500
 
         /**
-         * Aligns encoder & VirtualDisplay dimensions to strict multiples of 16 pixels
-         * (e.g., 1280x720 -> 1280x720, 1920x1080 -> 1920x1088) to avoid macroblock blur
-         * and stride artifacts across Qualcomm, MediaTek, and Exynos hardware AVC encoders.
+         * Preserves exact native broadcast resolutions (4K 3840x2160, 2K 2560x1440,
+         * Full HD 1920x1080, HD 1280x720, and portrait 9:16 equivalents) without downscaling
+         * or 1080->1088 bilinear stretch blur, ensuring even 2px YUV420 alignment.
+         */
+        fun resolveSharpNativeDimensions(width: Int, height: Int): Pair<Int, Int> {
+            val safeW = ((width.coerceAtLeast(16) + 1) / 2) * 2
+            val safeH = ((height.coerceAtLeast(16) + 1) / 2) * 2
+            return safeW to safeH
+        }
+
+        /**
+         * Aligns encoder dimensions to strict multiples of 16 pixels as a fallback for legacy
+         * hardware codecs that reject non-16-aligned heights like 1080.
          */
         fun alignTo16(dimension: Int): Int {
             val safe = dimension.coerceAtLeast(16)
@@ -64,28 +75,68 @@ class ZroStreamingEngine(
         }
 
         /**
-         * Returns optimal low DPI for MediaProjection VirtualDisplay (`240` for 720p, `320` for 1080p+)
-         * so game HUDs and text stay sharp without wasting GPU fill-rate on excessive phone DPI.
+         * Returns optimal crisp DPI for MediaProjection VirtualDisplay (`240` for 720p,
+         * `320` for 1080p, `420` for 1440p/4K) so HUDs and text stay razor-sharp.
          */
-        fun resolveVirtualDisplayDpi(width: Int, height: Int): Int =
-            if (maxOf(width, height) >= 1920) 320 else 240
+        fun resolveVirtualDisplayDpi(width: Int, height: Int): Int {
+            val longEdge = maxOf(width, height)
+            return when {
+                longEdge >= 2560 -> 420
+                longEdge >= 1920 -> 320
+                else -> 240
+            }
+        }
 
         /**
-         * Recommended crisp default bitrates:
-         *  - 720p30: 3800 kbps
-         *  - 720p60 / 1080p30: 5500 kbps
-         *  - 1080p60: 7500 kbps
+         * Recommended crisp CBR bitrates:
+         *  - 720p30: 4500 kbps | 720p60: 5500 kbps
+         *  - 1080p30: 7000 kbps | 1080p60: 8000 kbps
+         *  - 1440p: 14000 kbps | 4K UHD: 24000 kbps
          */
         fun recommendedBitrateKbps(width: Int, height: Int, fps: Int): Int {
             val longEdge = maxOf(width, height)
             val highFps = fps >= 50
             return when {
-                longEdge >= 1920 && highFps -> 7500
-                longEdge >= 1920 -> 5500
+                longEdge >= 3840 -> 24000
+                longEdge >= 2560 -> 14000
+                longEdge >= 1920 && highFps -> 8000
+                longEdge >= 1920 -> 7000
                 longEdge >= 1280 && highFps -> 5500
-                longEdge >= 1280 -> 3800
-                longEdge >= 854 -> 2400
-                else -> 1500
+                longEdge >= 1280 -> 4500
+                longEdge >= 854 -> 2800
+                else -> 1600
+            }
+        }
+
+        /**
+         * Proactive thermal bitrate scaling driven by `PowerManager.addThermalStatusListener` (API 29+):
+         * - `THERMAL_STATUS_MODERATE` (2): gently scales cap to 85% of target.
+         * - `THERMAL_STATUS_SEVERE`+ (>= 3): scales cap to 70% of target (respecting resolution floor).
+         * - `THERMAL_STATUS_NONE` / `LIGHT` (0..1): allows full target bitrate.
+         */
+        fun computeThermalScaledBitrateKbps(
+            currentBitrateKbps: Int,
+            targetBitrateKbps: Int,
+            thermalStatus: Int,
+            width: Int,
+            height: Int
+        ): Int {
+            val longEdge = maxOf(width, height)
+            val floor = when {
+                longEdge >= 1920 -> MIN_ABR_FLOOR_1080P_KBPS
+                longEdge >= 1280 -> MIN_ABR_FLOOR_720P_KBPS
+                else -> 1000
+            }.coerceAtMost(targetBitrateKbps)
+            val thermalFactor = when {
+                thermalStatus >= 3 -> 0.70f // THERMAL_STATUS_SEVERE or higher
+                thermalStatus == 2 -> 0.85f // THERMAL_STATUS_MODERATE
+                else -> 1.0f
+            }
+            val thermalCap = (targetBitrateKbps * thermalFactor).toInt().coerceAtLeast(floor)
+            return if (thermalFactor < 1.0f) {
+                minOf(currentBitrateKbps, thermalCap).coerceAtLeast(floor)
+            } else {
+                targetBitrateKbps
             }
         }
 
@@ -445,11 +496,13 @@ class ZroStreamingEngine(
     }
 
     /**
-     * Initializes an H.264/AVC [MediaCodec] encoder configured for crisp mobile gaming streams:
-     * - Resolution aligned to 16 pixels
-     * - `KEY_I_FRAME_INTERVAL = 2`
-     * - Prefer `BITRATE_MODE_VBR` with `BITRATE_MODE_CBR` fallback
+     * Initializes an H.264/AVC [MediaCodec] encoder configured for instant Go-Live, razor-sharp
+     * native resolution, and near-zero latency:
+     * - Native resolution preserved (4K / 2K / 1080p / 720p) with 16px fallback only if codec rejects
+     * - `KEY_I_FRAME_INTERVAL = 1` (1-second GOP for fast YouTube ingest lock)
+     * - Primary `BITRATE_MODE_CBR` with `BITRATE_MODE_VBR` fallback
      * - Prefer `AVCProfileHigh` -> `AVCProfileMain` -> `AVCProfileBaseline`
+     * - Low-latency flags: `KEY_MAX_B_FRAMES = 0`, `KEY_LATENCY = 0`, `KEY_LOW_LATENCY = 1` (API 30+)
      */
     fun createVideoEncoder(
         width: Int,
@@ -458,16 +511,20 @@ class ZroStreamingEngine(
         bitrateKbps: Int,
         preferHardware: Boolean = true
     ): VideoEncoderHandle {
+        val (nativeW, nativeH) = resolveSharpNativeDimensions(width, height)
         val alignedW = alignTo16(width)
         val alignedH = alignTo16(height)
         val safeFps = fps.coerceIn(15, 60)
         val safeBitrateBps = bitrateKbps.coerceAtLeast(1000) * 1000
 
         fun buildBaseFormat(
+            encW: Int,
+            encH: Int,
             bitrateMode: Int?,
             avcProfile: Int?,
-            avcLevel: Int?
-        ): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, alignedW, alignedH).apply {
+            avcLevel: Int?,
+            includeLowLatencyKeys: Boolean
+        ): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, encW, encH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, safeBitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
@@ -481,15 +538,25 @@ class ZroStreamingEngine(
             }
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            if (includeLowLatencyKeys) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
             }
         }
 
-        val targetLevel = if (maxOf(alignedW, alignedH) >= 1920 || safeFps >= 50) {
-            MediaCodecInfo.CodecProfileLevel.AVCLevel41
-        } else {
-            MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        val longEdge = maxOf(nativeW, nativeH)
+        val targetLevel = when {
+            longEdge >= 3840 -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            longEdge >= 2560 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
+            longEdge >= 1920 || safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
         }
 
         val hwName = if (preferHardware) selectHardwareAvcEncoderName() else null
@@ -501,26 +568,37 @@ class ZroStreamingEngine(
             MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         }
 
-        // Preference cascade: VBR + High -> VBR + Main -> VBR + Baseline -> CBR + Main -> CBR + Baseline -> default
+        // Preference cascade: CBR + High -> CBR + Main -> CBR + Baseline -> VBR + High -> VBR + Main -> VBR + Baseline -> default
         val attempts: List<Triple<Int?, Int?, Int?>> = listOf(
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, targetLevel),
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileMain, targetLevel),
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileMain, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, targetLevel),
-            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileMain, targetLevel),
-            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, targetLevel),
-            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, null, null),
-            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, null)
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, null),
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, null, null)
         )
 
         var configured = false
-        for ((mode, profile, level) in attempts) {
-            try {
-                val fmt = buildBaseFormat(mode, profile, level)
-                codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                configured = true
-                break
-            } catch (_: Exception) {
-                runCatching { codec.reset() }
+        val dimCandidates = if (nativeW == alignedW && nativeH == alignedH) {
+            listOf(nativeW to nativeH)
+        } else {
+            listOf(nativeW to nativeH, alignedW to alignedH)
+        }
+
+        outer@ for ((candW, candH) in dimCandidates) {
+            for (lowLat in listOf(true, false)) {
+                for ((mode, profile, level) in attempts) {
+                    try {
+                        val fmt = buildBaseFormat(candW, candH, mode, profile, level, includeLowLatencyKeys = lowLat)
+                        codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                        configured = true
+                        break@outer
+                    } catch (_: Exception) {
+                        runCatching { codec.reset() }
+                    }
+                }
             }
         }
 
@@ -528,7 +606,7 @@ class ZroStreamingEngine(
             Log.w(TAG, "Hardware AVC configure failed all profile attempts, falling back to default AVC encoder")
             runCatching { codec.release() }
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            val fallbackFmt = buildBaseFormat(bitrateMode = null, avcProfile = null, avcLevel = null)
+            val fallbackFmt = buildBaseFormat(alignedW, alignedH, bitrateMode = null, avcProfile = null, avcLevel = null, includeLowLatencyKeys = false)
             codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             configured = true
         }
@@ -539,6 +617,7 @@ class ZroStreamingEngine(
         }
 
         val inputSurface = codec.createInputSurface()
+        DisplayRefreshRateSync.applySurfaceFrameRate(inputSurface, safeFps.toFloat())
         codec.start()
         return VideoEncoderHandle(
             codec = codec,
@@ -548,16 +627,18 @@ class ZroStreamingEngine(
     }
 
     /**
-     * Initializes an AAC-LC audio [MediaCodec] encoder (44.1 kHz, 128 kbps stereo / 96 kbps mono).
+     * Initializes an AAC-LC audio [MediaCodec] encoder (48 kHz, Stereo/Mono, custom 64–360 kbps).
      */
     fun createAudioEncoder(
         sampleRate: Int = ZroAudioEngine.SAMPLE_RATE,
-        stereo: Boolean = true
+        stereo: Boolean = true,
+        audioBitrateKbps: Int = com.example.data.model.AudioSettings.DEFAULT_AUDIO_BITRATE_KBPS
     ): MediaCodec {
         val channels = if (stereo) 2 else 1
+        val safeKbps = com.example.data.model.AudioSettings.clampAudioBitrateKbps(audioBitrateKbps)
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sampleRate, channels).apply {
             setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
-            setInteger(MediaFormat.KEY_BIT_RATE, if (stereo) 128_000 else 96_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, safeKbps * 1000)
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
         }
         val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)

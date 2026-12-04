@@ -287,7 +287,14 @@ data class SceneLayer(
     val webViewportPreset: WebViewportPreset = WebViewportPreset.P1080,
     val webScrollX: Int = 0,
     val webScrollY: Int = 0
-)
+) {
+    /**
+     * Permanent base layer guard: primary Screen Capture / Gameplay Capture layer
+     * cannot be deleted (only Show/Hide, Lock, Move, Resize, and Crop are permitted).
+     */
+    val isProtectedScreenCapture: Boolean
+        get() = type == LayerSourceType.GAMEPLAY_SCREEN
+}
 
 data class StudioScene(
     val slot: SceneSlot,

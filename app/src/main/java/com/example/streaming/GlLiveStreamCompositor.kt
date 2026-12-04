@@ -238,6 +238,9 @@ class GlLiveStreamCompositor(
 
     private var overlayProgram = 0
     private var overlayPosLoc = -1
+    private var floatingPreviewLastCaptureMs = 0L
+    private var floatingPreviewReadBuf: ByteBuffer? = null
+    private var floatingPreviewFullBitmap: Bitmap? = null
     private var overlayTexLoc = -1
     private var overlayMvpLoc = -1
     private var overlaySamplerLoc = -1
@@ -509,7 +512,50 @@ class GlLiveStreamCompositor(
             drawOverlayLayer(layer, nowElapsedMs)
         }
 
+        // 4. Optional lightweight 4 FPS thumbnail ONLY when Floating Icon Live Preview panel is open
+        if (ZroStreamCoordinator.floatingPreviewActive.value &&
+            (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
+        ) {
+            floatingPreviewLastCaptureMs = nowElapsedMs
+            captureFloatingPreviewThumbnail()
+        }
+
         return submitFrame(presentationTimeNs)
+    }
+
+    private fun captureFloatingPreviewThumbnail() {
+        runCatching {
+            val w = outputWidth
+            val h = outputHeight
+            if (w <= 0 || h <= 0) return
+            val byteCount = w * h * 4
+            var buf = floatingPreviewReadBuf
+            if (buf == null || buf.capacity() != byteCount) {
+                buf = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
+                floatingPreviewReadBuf = buf
+            }
+            buf.clear()
+            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+            buf.rewind()
+            var fullBmp = floatingPreviewFullBitmap
+            if (fullBmp == null || fullBmp.isRecycled || fullBmp.width != w || fullBmp.height != h) {
+                runCatching { fullBmp?.recycle() }
+                fullBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                floatingPreviewFullBitmap = fullBmp
+            }
+            fullBmp.copyPixelsFromBuffer(buf)
+            // Downscale & vertically flip (OpenGL bottom-left origin -> Android top-left origin)
+            val thumbW = if (w >= h) 320 else 180
+            val thumbH = if (w >= h) 180 else 320
+            val matrix = android.graphics.Matrix().apply {
+                postScale(thumbW.toFloat() / w.toFloat(), -(thumbH.toFloat() / h.toFloat()))
+                postTranslate(0f, thumbH.toFloat())
+            }
+            val thumb = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.RGB_565)
+            val canvas = android.graphics.Canvas(thumb)
+            canvas.drawBitmap(fullBmp, matrix, null)
+            ZroStreamCoordinator.updateLocalCapturedFrame(thumb)
+        }
     }
 
     private fun hasVisibleFullBackground(layers: List<SceneLayer>): Boolean {
@@ -906,5 +952,8 @@ class GlLiveStreamCompositor(
         overlaySlots.clear()
         failedImageKeys.clear()
         statusCardUploaded = false
+        floatingPreviewReadBuf = null
+        runCatching { floatingPreviewFullBitmap?.recycle() }
+        floatingPreviewFullBitmap = null
     }
 }
