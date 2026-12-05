@@ -74,8 +74,8 @@ object ChromaKeyProcessor {
         val keyCb = rgbToCb(keyR, keyG, keyB)
         val keyCr = rgbToCr(keyR, keyG, keyB)
 
-        // Normalize similarity & smoothness into YCbCr chroma radius space (or luma space for Black/Luma key)
-        val simRadius = if (isBlackLumaKey) settings.similarity * 0.65f else settings.similarity * 0.52f
+        // Normalize similarity & smoothness into perceptual CbCr + normalized-RGB radius space
+        val simRadius = settings.similarity * 0.65f
         val smoothBand = max(0.004f, settings.smoothness * 0.45f)
         val spillAmount = settings.spillReduction
         val edgeCleanup = settings.edgeCleanup
@@ -86,6 +86,11 @@ object ChromaKeyProcessor {
         val keyIsBlueDominant = !isBlackLumaKey && keyB > keyG && keyB >= keyR
 
         val alphaPass = FloatArray(pixels.size)
+
+        val keyNormLen = kotlin.math.sqrt(keyR * keyR + keyG * keyG + keyB * keyB).coerceAtLeast(0.001f)
+        val normKeyR = keyR / keyNormLen
+        val normKeyG = keyG / keyNormLen
+        val normKeyB = keyB / keyNormLen
 
         for (i in pixels.indices) {
             val px = pixels[i]
@@ -104,7 +109,13 @@ object ChromaKeyProcessor {
             } else {
                 val cb = rgbToCb(r, g, b)
                 val cr = rgbToCr(r, g, b)
-                hypot((cb - keyCb).toDouble(), (cr - keyCr).toDouble()).toFloat()
+                val cbcrDist = hypot((cb - keyCb).toDouble(), (cr - keyCr).toDouble()).toFloat()
+                val rgbLen = kotlin.math.sqrt(r * r + g * g + b * b).coerceAtLeast(0.001f)
+                val dr = (r / rgbLen) - normKeyR
+                val dg = (g / rgbLen) - normKeyG
+                val db = (b / rgbLen) - normKeyB
+                val rgbDist = kotlin.math.sqrt(dr * dr + dg * dg + db * db) * 0.55f
+                cbcrDist * 0.70f + rgbDist * 0.30f
             }
 
             // Base matte alpha via smoothstep ramp
@@ -152,10 +163,10 @@ object ChromaKeyProcessor {
             alphaPass
         }
 
-        // Composite output pixels with Spill Reduction & Opacity
+        // Composite output pixels with Spill Reduction & Opacity (exact 0x00000000 for background)
         for (i in pixels.indices) {
             val outAlpha = (finalAlphas[i] * opacityScale).coerceIn(0f, 1f)
-            if (outAlpha <= 0.004f) {
+            if (outAlpha <= 0.01f) {
                 pixels[i] = 0x00000000
                 continue
             }

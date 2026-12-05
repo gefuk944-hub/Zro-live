@@ -788,7 +788,7 @@ fun StudioWebSourceView(
         }
 
         val err = runtimeState.errorText
-        if (err != null) {
+        if (err != null && !runtimeState.isLoading) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()

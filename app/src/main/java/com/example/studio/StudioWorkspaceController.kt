@@ -17,12 +17,36 @@ object StudioWorkspaceReducer {
     private const val SNAP_THRESHOLD = 0.022f
     private const val MIN_WIDTH = 0.05f
     private const val MIN_HEIGHT = 0.05f
+    const val MAX_LAYER_SCALE = 2.0f
+    const val MIN_VISIBLE_CANVAS_MARGIN = 0.05f
     const val MIN_CROP_VISIBLE = 0.05f
     const val MAX_CROP_COMBINED = 0.95f
 
     /**
+     * Top-down canvas hit-test that strictly skips hidden and locked layers (`layer.locked == true`)
+     * so touches pass cleanly through locked overlays to unlocked layers underneath.
+     */
+    fun hitTestUnlockedLayer(
+        scene: StudioScene,
+        normX: Float,
+        normY: Float
+    ): SceneLayer? {
+        if (scene.sceneLocked) return null
+        return scene.layers
+            .sortedByDescending { it.zIndex }
+            .firstOrNull { layer ->
+                layer.visible &&
+                    !layer.locked &&
+                    normX >= layer.x &&
+                    normX <= (layer.x + layer.width) &&
+                    normY >= layer.y &&
+                    normY <= (layer.y + layer.height)
+            }
+    }
+
+    /**
      * Computes whether the given layer's center is aligned with the canvas horizontal/vertical center
-     * so the canvas overlay can illuminate crisp 1dp snap guidelines during drag gestures.
+     * so the canvas overlay can illuminate crisp 1dp reference guidelines during drag gestures.
      */
     fun computeCenterSnapGuides(layer: SceneLayer, tolerance: Float = SNAP_THRESHOLD * 0.75f): SnapGuideState {
         val centerX = layer.x + layer.width * 0.5f
@@ -196,18 +220,20 @@ object StudioWorkspaceReducer {
         dyNormalized: Float
     ): StudioWorkspaceState {
         return updateLayer(state, layerId) { layer ->
-            val maxX = (1f - layer.width).coerceAtLeast(0f)
-            val maxY = (1f - layer.height).coerceAtLeast(0f)
-            val nx = (layer.x + dxNormalized).coerceIn(0f, maxX)
-            val ny = (layer.y + dyNormalized).coerceIn(0f, maxY)
+            val minX = -layer.width + MIN_VISIBLE_CANVAS_MARGIN
+            val maxX = 1f - MIN_VISIBLE_CANVAS_MARGIN
+            val minY = -layer.height + MIN_VISIBLE_CANVAS_MARGIN
+            val maxY = 1f - MIN_VISIBLE_CANVAS_MARGIN
+            val nx = (layer.x + dxNormalized).coerceIn(minX, maxX)
+            val ny = (layer.y + dyNormalized).coerceIn(minY, maxY)
             layer.copy(x = nx, y = ny)
         }
     }
 
     /**
-     * Smooth OBS-style positioning from a continuous raw drag anchor.
-     * Strictly clamps within the 16:9 canvas bounds [0..1-w, 0..1-h] so layers never disappear
-     * off-canvas or get trapped in a corner.
+     * Smooth, free-control OBS-style positioning directly from the continuous raw drag anchor.
+     * Never forces grid snapping or boundary bounce-back; allows free smooth movement across the
+     * canvas while keeping at least [MIN_VISIBLE_CANVAS_MARGIN] reachable so layers never vanish.
      */
     fun moveLayerTo(
         state: StudioWorkspaceState,
@@ -216,14 +242,12 @@ object StudioWorkspaceReducer {
         rawY: Float
     ): StudioWorkspaceState {
         return updateLayer(state, layerId) { layer ->
-            val maxX = (1f - layer.width).coerceAtLeast(0f)
-            val maxY = (1f - layer.height).coerceAtLeast(0f)
-            var nx = rawX.coerceIn(0f, maxX)
-            var ny = rawY.coerceIn(0f, maxY)
-            if (state.showSnapGuides) {
-                nx = snapCoordinate(nx, layer.width, state.gridMode.cols).coerceIn(0f, maxX)
-                ny = snapCoordinate(ny, layer.height, state.gridMode.rows).coerceIn(0f, maxY)
-            }
+            val minX = -layer.width + MIN_VISIBLE_CANVAS_MARGIN
+            val maxX = 1f - MIN_VISIBLE_CANVAS_MARGIN
+            val minY = -layer.height + MIN_VISIBLE_CANVAS_MARGIN
+            val maxY = 1f - MIN_VISIBLE_CANVAS_MARGIN
+            val nx = rawX.coerceIn(minX, maxX)
+            val ny = rawY.coerceIn(minY, maxY)
             layer.copy(x = nx, y = ny)
         }
     }
@@ -243,16 +267,14 @@ object StudioWorkspaceReducer {
         proportional: Boolean = false
     ): StudioWorkspaceState {
         return updateLayer(state, layerId) { layer ->
-            val left = layer.x.coerceIn(0f, 1f - MIN_WIDTH)
-            val top = layer.y.coerceIn(0f, 1f - MIN_HEIGHT)
-            val right = (left + layer.width).coerceIn(left + MIN_WIDTH, 1.0f)
-            val bottom = (top + layer.height).coerceIn(top + MIN_HEIGHT, 1.0f)
+            val left = layer.x
+            val top = layer.y
+            val right = left + layer.width.coerceAtLeast(MIN_WIDTH)
+            val bottom = top + layer.height.coerceAtLeast(MIN_HEIGHT)
             val origW = (right - left).coerceAtLeast(MIN_WIDTH)
             val origH = (bottom - top).coerceAtLeast(MIN_HEIGHT)
             val aspect = (origW / origH).coerceIn(0.1f, 10f)
             val useCornerProportional = proportional || layer.lockAspectRatio
-            // Edge handles allow independent free-stretch width/height in Resize Mode even when Aspect Lock is ON,
-            // while still honoring an explicit proportional = true request from callers.
             val useEdgeProportional = proportional
 
             var newLeft = left
@@ -288,105 +310,105 @@ object StudioWorkspaceReducer {
                     val rawW = (right - (left + dxNorm))
                     val rawH = (bottom - (top + dyNorm))
                     if (useCornerProportional) {
-                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = right, maxH = bottom)
+                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         newLeft = right - w
                         newTop = bottom - h
                     } else {
-                        newLeft = (left + dxNorm).coerceIn(0f, right - MIN_WIDTH)
-                        newTop = (top + dyNorm).coerceIn(0f, bottom - MIN_HEIGHT)
+                        newLeft = (left + dxNorm).coerceIn(right - MAX_LAYER_SCALE, right - MIN_WIDTH)
+                        newTop = (top + dyNorm).coerceIn(bottom - MAX_LAYER_SCALE, bottom - MIN_HEIGHT)
                     }
                 }
                 ResizeCorner.TOP_RIGHT -> {
                     val rawW = (right + dxNorm) - left
                     val rawH = bottom - (top + dyNorm)
                     if (useCornerProportional) {
-                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = 1f - left, maxH = bottom)
+                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         newRight = left + w
                         newTop = bottom - h
                     } else {
-                        newRight = (right + dxNorm).coerceIn(left + MIN_WIDTH, 1.0f)
-                        newTop = (top + dyNorm).coerceIn(0f, bottom - MIN_HEIGHT)
+                        newRight = (right + dxNorm).coerceIn(left + MIN_WIDTH, left + MAX_LAYER_SCALE)
+                        newTop = (top + dyNorm).coerceIn(bottom - MAX_LAYER_SCALE, bottom - MIN_HEIGHT)
                     }
                 }
                 ResizeCorner.BOTTOM_LEFT -> {
                     val rawW = right - (left + dxNorm)
                     val rawH = (bottom + dyNorm) - top
                     if (useCornerProportional) {
-                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = right, maxH = 1f - top)
+                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         newLeft = right - w
                         newBottom = top + h
                     } else {
-                        newLeft = (left + dxNorm).coerceIn(0f, right - MIN_WIDTH)
-                        newBottom = (bottom + dyNorm).coerceIn(top + MIN_HEIGHT, 1.0f)
+                        newLeft = (left + dxNorm).coerceIn(right - MAX_LAYER_SCALE, right - MIN_WIDTH)
+                        newBottom = (bottom + dyNorm).coerceIn(top + MIN_HEIGHT, top + MAX_LAYER_SCALE)
                     }
                 }
                 ResizeCorner.BOTTOM_RIGHT -> {
                     val rawW = (right + dxNorm) - left
                     val rawH = (bottom + dyNorm) - top
                     if (useCornerProportional) {
-                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = 1f - left, maxH = 1f - top)
+                        val (w, h) = fitProportional(chooseProportionalWidth(rawW, rawH), maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         newRight = left + w
                         newBottom = top + h
                     } else {
-                        newRight = (right + dxNorm).coerceIn(left + MIN_WIDTH, 1.0f)
-                        newBottom = (bottom + dyNorm).coerceIn(top + MIN_HEIGHT, 1.0f)
+                        newRight = (right + dxNorm).coerceIn(left + MIN_WIDTH, left + MAX_LAYER_SCALE)
+                        newBottom = (bottom + dyNorm).coerceIn(top + MIN_HEIGHT, top + MAX_LAYER_SCALE)
                     }
                 }
                 ResizeCorner.TOP_CENTER -> {
                     if (useEdgeProportional) {
                         val rawH = bottom - (top + dyNorm)
-                        val (w, h) = fitProportional(rawH * aspect, maxW = 1f, maxH = bottom)
+                        val (w, h) = fitProportional(rawH * aspect, maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         val cx = (left + right) / 2f
                         newTop = bottom - h
-                        newLeft = (cx - w / 2f).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                        newLeft = cx - w / 2f
                         newRight = newLeft + w
                     } else {
-                        newTop = (top + dyNorm).coerceIn(0f, bottom - MIN_HEIGHT)
+                        newTop = (top + dyNorm).coerceIn(bottom - MAX_LAYER_SCALE, bottom - MIN_HEIGHT)
                     }
                 }
                 ResizeCorner.BOTTOM_CENTER -> {
                     if (useEdgeProportional) {
                         val rawH = (bottom + dyNorm) - top
-                        val (w, h) = fitProportional(rawH * aspect, maxW = 1f, maxH = 1f - top)
+                        val (w, h) = fitProportional(rawH * aspect, maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         val cx = (left + right) / 2f
                         newBottom = top + h
-                        newLeft = (cx - w / 2f).coerceIn(0f, (1f - w).coerceAtLeast(0f))
+                        newLeft = cx - w / 2f
                         newRight = newLeft + w
                     } else {
-                        newBottom = (bottom + dyNorm).coerceIn(top + MIN_HEIGHT, 1.0f)
+                        newBottom = (bottom + dyNorm).coerceIn(top + MIN_HEIGHT, top + MAX_LAYER_SCALE)
                     }
                 }
                 ResizeCorner.CENTER_LEFT -> {
                     if (useEdgeProportional) {
                         val rawW = right - (left + dxNorm)
-                        val (w, h) = fitProportional(rawW, maxW = right, maxH = 1f)
+                        val (w, h) = fitProportional(rawW, maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         val cy = (top + bottom) / 2f
                         newLeft = right - w
-                        newTop = (cy - h / 2f).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                        newTop = cy - h / 2f
                         newBottom = newTop + h
                     } else {
-                        newLeft = (left + dxNorm).coerceIn(0f, right - MIN_WIDTH)
+                        newLeft = (left + dxNorm).coerceIn(right - MAX_LAYER_SCALE, right - MIN_WIDTH)
                     }
                 }
                 ResizeCorner.CENTER_RIGHT -> {
                     if (useEdgeProportional) {
                         val rawW = (right + dxNorm) - left
-                        val (w, h) = fitProportional(rawW, maxW = 1f - left, maxH = 1f)
+                        val (w, h) = fitProportional(rawW, maxW = MAX_LAYER_SCALE, maxH = MAX_LAYER_SCALE)
                         val cy = (top + bottom) / 2f
                         newRight = left + w
-                        newTop = (cy - h / 2f).coerceIn(0f, (1f - h).coerceAtLeast(0f))
+                        newTop = cy - h / 2f
                         newBottom = newTop + h
                     } else {
-                        newRight = (right + dxNorm).coerceIn(left + MIN_WIDTH, 1.0f)
+                        newRight = (right + dxNorm).coerceIn(left + MIN_WIDTH, left + MAX_LAYER_SCALE)
                     }
                 }
             }
 
-            val finalW = (newRight - newLeft).coerceIn(MIN_WIDTH, 1.0f)
-            val finalH = (newBottom - newTop).coerceIn(MIN_HEIGHT, 1.0f)
+            val finalW = (newRight - newLeft).coerceIn(MIN_WIDTH, MAX_LAYER_SCALE)
+            val finalH = (newBottom - newTop).coerceIn(MIN_HEIGHT, MAX_LAYER_SCALE)
             layer.copy(
-                x = newLeft.coerceIn(0f, (1f - finalW).coerceAtLeast(0f)),
-                y = newTop.coerceIn(0f, (1f - finalH).coerceAtLeast(0f)),
+                x = newLeft.coerceIn(-finalW + MIN_VISIBLE_CANVAS_MARGIN, 1f - MIN_VISIBLE_CANVAS_MARGIN),
+                y = newTop.coerceIn(-finalH + MIN_VISIBLE_CANVAS_MARGIN, 1f - MIN_VISIBLE_CANVAS_MARGIN),
                 width = finalW,
                 height = finalH
             )
@@ -404,23 +426,23 @@ object StudioWorkspaceReducer {
             val aspect = (layer.width / layer.height.coerceAtLeast(0.001f)).coerceIn(0.1f, 10f)
             val (finalW, finalH) = if (layer.lockAspectRatio) {
                 if (widthChanged) {
-                    val upperW = minOf(1.0f, 1.0f * aspect)
+                    val upperW = minOf(MAX_LAYER_SCALE, MAX_LAYER_SCALE * aspect)
                     val lowerW = maxOf(MIN_WIDTH, MIN_HEIGHT * aspect).coerceAtMost(upperW)
                     val w = newWidth.coerceIn(lowerW, upperW)
-                    val h = (w / aspect).coerceIn(MIN_HEIGHT, 1.0f)
+                    val h = (w / aspect).coerceIn(MIN_HEIGHT, MAX_LAYER_SCALE)
                     w to h
                 } else {
-                    val upperH = minOf(1.0f, 1.0f / aspect)
+                    val upperH = minOf(MAX_LAYER_SCALE, MAX_LAYER_SCALE / aspect)
                     val lowerH = maxOf(MIN_HEIGHT, MIN_WIDTH / aspect).coerceAtMost(upperH)
                     val h = newHeight.coerceIn(lowerH, upperH)
-                    val w = (h * aspect).coerceIn(MIN_WIDTH, 1.0f)
+                    val w = (h * aspect).coerceIn(MIN_WIDTH, MAX_LAYER_SCALE)
                     w to h
                 }
             } else {
-                newWidth.coerceIn(MIN_WIDTH, 1.0f) to newHeight.coerceIn(MIN_HEIGHT, 1.0f)
+                newWidth.coerceIn(MIN_WIDTH, MAX_LAYER_SCALE) to newHeight.coerceIn(MIN_HEIGHT, MAX_LAYER_SCALE)
             }
-            val nextX = layer.x.coerceIn(0f, (1f - finalW).coerceAtLeast(0f))
-            val nextY = layer.y.coerceIn(0f, (1f - finalH).coerceAtLeast(0f))
+            val nextX = layer.x.coerceIn(-finalW + MIN_VISIBLE_CANVAS_MARGIN, 1f - MIN_VISIBLE_CANVAS_MARGIN)
+            val nextY = layer.y.coerceIn(-finalH + MIN_VISIBLE_CANVAS_MARGIN, 1f - MIN_VISIBLE_CANVAS_MARGIN)
             layer.copy(x = nextX, y = nextY, width = finalW, height = finalH)
         }
     }
@@ -1161,13 +1183,15 @@ object StudioWorkspaceReducer {
         val cr = sanitizeCrop(layer.cropRight).coerceAtMost((MAX_CROP_COMBINED - cl).coerceAtLeast(0f))
         val ct = sanitizeCrop(layer.cropTop)
         val cb = sanitizeCrop(layer.cropBottom).coerceAtMost((MAX_CROP_COMBINED - ct).coerceAtLeast(0f))
-        val safeW = layer.width.coerceIn(MIN_WIDTH, 1.0f)
-        val safeH = layer.height.coerceIn(MIN_HEIGHT, 1.0f)
-        val maxX = (1f - safeW).coerceAtLeast(0f)
-        val maxY = (1f - safeH).coerceAtLeast(0f)
+        val safeW = layer.width.coerceIn(MIN_WIDTH, MAX_LAYER_SCALE)
+        val safeH = layer.height.coerceIn(MIN_HEIGHT, MAX_LAYER_SCALE)
+        val minX = -safeW + MIN_VISIBLE_CANVAS_MARGIN
+        val maxX = 1f - MIN_VISIBLE_CANVAS_MARGIN
+        val minY = -safeH + MIN_VISIBLE_CANVAS_MARGIN
+        val maxY = 1f - MIN_VISIBLE_CANVAS_MARGIN
         return layer.copy(
-            x = layer.x.coerceIn(0f, maxX),
-            y = layer.y.coerceIn(0f, maxY),
+            x = layer.x.coerceIn(minX, maxX),
+            y = layer.y.coerceIn(minY, maxY),
             width = safeW,
             height = safeH,
             rotationDeg = ((layer.rotationDeg % 360f) + 360f) % 360f,

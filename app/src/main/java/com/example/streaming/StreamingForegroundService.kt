@@ -1157,8 +1157,11 @@ class StreamingForegroundService : Service() {
         stopStudioCompositorLoop()
         val primarySurface = videoInputSurface ?: return
 
-        val thread = HandlerThread("ZroGlCompositorThread").apply {
-            priority = Thread.NORM_PRIORITY + 1
+        val thread = HandlerThread(
+            "ZroGlCompositorThread",
+            android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY
+        ).apply {
+            priority = Thread.MAX_PRIORITY - 1
             start()
         }
         glRenderThread = thread
@@ -1166,6 +1169,7 @@ class StreamingForegroundService : Service() {
         glLoopRunning = true
 
         glHandler.post {
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val compositor = GlLiveStreamCompositor(
                 context = applicationContext,
                 outputWidth = width,

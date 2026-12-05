@@ -440,7 +440,7 @@ object WebLayerManager {
      * Rejects unsafe schemes (`javascript:`, `file:`, `content:`, `data:`, `intent:`).
      */
     fun normalizeUrl(raw: String?): String? {
-        val trimmed = raw?.trim().orEmpty()
+        val trimmed = raw?.trim()?.trim('"', '\'')?.trim().orEmpty()
         if (trimmed.isEmpty()) return null
         val lower = trimmed.lowercase()
         if (lower.startsWith("javascript:") ||
@@ -464,6 +464,27 @@ object WebLayerManager {
     }
 
     /**
+     * Pure helper deciding whether a WebView error callback must be ignored so sub-resource
+     * failures (missing favicons/analytics/fonts) or benign SPA/redirect aborts (`ERR_ABORTED`)
+     * never block the rendered website layer with an error screen.
+     */
+    fun shouldIgnoreWebError(
+        isForMainFrame: Boolean,
+        errorCode: Int,
+        description: String?
+    ): Boolean {
+        if (!isForMainFrame) return true
+        val desc = description.orEmpty()
+        if (desc.contains("ERR_ABORTED", ignoreCase = true) ||
+            desc.contains("ERR_BLOCKED_BY_ORB", ignoreCase = true) ||
+            desc.contains("ERR_CACHE_MISS", ignoreCase = true)
+        ) {
+            return true
+        }
+        return false
+    }
+
+    /**
      * Strips the Android WebView `; wv` token from [rawUserAgent] so modern stream widgets,
      * YouTube/Twitch/StreamElements/Streamlabs overlays, and OAuth/widget scripts load cleanly.
      */
@@ -474,7 +495,7 @@ object WebLayerManager {
         }
         return base
             .replace(WV_USER_AGENT_REGEX, "")
-            .replace("Version/4.0 ", "")
+            .replace(Regex("Version/[0-9.]+\\s*"), "")
             .replace(Regex("\\s{2,}"), " ")
             .trim()
     }
@@ -940,8 +961,13 @@ object WebLayerManager {
                     loadWithOverviewMode = true
                     mediaPlaybackRequiresUserGesture = false
                     cacheMode = WebSettings.LOAD_DEFAULT
+                    loadsImagesAutomatically = true
+                    blockNetworkImage = false
+                    blockNetworkLoads = false
                     allowFileAccess = false
                     allowContentAccess = true
+                    setSupportMultipleWindows(false)
+                    javaScriptCanOpenWindowsAutomatically = false
                     setSupportZoom(false)
                     builtInZoomControls = false
                     displayZoomControls = false
@@ -986,9 +1012,14 @@ object WebLayerManager {
 
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
                         runCatching { CookieManager.getInstance().flush() }
+                        val urlStr = loadedUrl.orEmpty()
+                        val isRealLoadedPage = (urlStr.startsWith("http://", ignoreCase = true) ||
+                            urlStr.startsWith("https://", ignoreCase = true)) &&
+                            !urlStr.startsWith("chrome-error://", ignoreCase = true)
                         entry.stateFlow.value = entry.stateFlow.value.copy(
                             isLoading = false,
-                            loadProgress = 100
+                            loadProgress = 100,
+                            errorText = if (isRealLoadedPage) null else entry.stateFlow.value.errorText
                         )
                         // Disable rubber-band overscroll & pull-to-refresh inside the webpage DOM
                         runCatching {
@@ -1016,8 +1047,10 @@ object WebLayerManager {
                         request: WebResourceRequest?,
                         error: WebResourceError?
                     ) {
-                        if (request?.isForMainFrame != true) return
+                        val isMainFrame = request?.isForMainFrame == true
+                        val code = error?.errorCode ?: 0
                         val desc = error?.description?.toString().orEmpty()
+                        if (shouldIgnoreWebError(isMainFrame, code, desc)) return
                         entry.stateFlow.value = entry.stateFlow.value.copy(
                             isLoading = false,
                             errorText = when {

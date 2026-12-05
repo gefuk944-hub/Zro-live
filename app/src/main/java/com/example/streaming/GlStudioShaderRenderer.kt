@@ -104,7 +104,7 @@ object GlChromaShaderSpec {
                 if (uChromaEnabled == 1 && alpha > 0.002) {
                     float dist;
                     float simRadius;
-                    float smoothBand = max(0.004, uSmoothness * 0.45);
+                    float smoothBand = max(0.004, uSmoothness * 0.42);
                     if (uIsLumaKey == 1) {
                         float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
                         float keyLuma = dot(uKeyColor, vec3(0.299, 0.587, 0.114));
@@ -113,21 +113,55 @@ object GlChromaShaderSpec {
                     } else {
                         vec2 chroma = rgbToCbCr(rgb);
                         vec2 keyChroma = rgbToCbCr(uKeyColor);
-                        dist = distance(chroma, keyChroma);
-                        simRadius = uSimilarity * 0.52;
+                        float cbcrDist = distance(chroma, keyChroma);
+                        vec3 normRgb = rgb / max(0.001, length(rgb));
+                        vec3 normKey = uKeyColor / max(0.001, length(uKeyColor));
+                        float rgbDist = distance(normRgb, normKey) * 0.55;
+                        dist = mix(cbcrDist, rgbDist, 0.30);
+                        simRadius = uSimilarity * 0.65;
                     }
 
                     float mask = smoothstep(simRadius, simRadius + smoothBand, dist);
                     alpha *= mask;
 
+                    if (alpha < 0.01) {
+                        discard;
+                    }
+
                     if (uSpillReduction > 0.01 && uIsLumaKey == 0) {
-                        float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
-                        float spillVal = clamp(1.0 - dist / max(0.05, simRadius + smoothBand + 0.18), 0.0, 1.0);
-                        rgb = mix(rgb, vec3(luma), spillVal * uSpillReduction);
+                        float edgeSpill = clamp(
+                            1.0 - dist / max(0.06, simRadius + smoothBand * 2.0 + 0.16),
+                            0.0,
+                            1.0
+                        ) * uSpillReduction;
+                        if (uKeyColor.g >= uKeyColor.r && uKeyColor.g >= uKeyColor.b) {
+                            float avgRb = 0.5 * (rgb.r + rgb.b);
+                            if (rgb.g > avgRb) {
+                                float excess = (rgb.g - avgRb) * edgeSpill;
+                                rgb.g = clamp(rgb.g - excess, 0.0, 1.0);
+                                rgb.r = clamp(rgb.r + excess * 0.16, 0.0, 1.0);
+                                rgb.b = clamp(rgb.b + excess * 0.16, 0.0, 1.0);
+                            }
+                        } else if (uKeyColor.b >= uKeyColor.r && uKeyColor.b > uKeyColor.g) {
+                            float avgRg = 0.5 * (rgb.r + rgb.g);
+                            if (rgb.b > avgRg) {
+                                float excess = (rgb.b - avgRg) * edgeSpill;
+                                rgb.b = clamp(rgb.b - excess, 0.0, 1.0);
+                                rgb.r = clamp(rgb.r + excess * 0.16, 0.0, 1.0);
+                                rgb.g = clamp(rgb.g + excess * 0.16, 0.0, 1.0);
+                            }
+                        } else {
+                            float luma = dot(rgb, vec3(0.299, 0.587, 0.114));
+                            rgb = mix(rgb, vec3(luma), edgeSpill);
+                        }
                     }
                 }
 
-                gl_FragColor = vec4(rgb, alpha * uOpacity);
+                float finalAlpha = alpha * uOpacity;
+                if (finalAlpha < 0.01) {
+                    discard;
+                }
+                gl_FragColor = vec4(rgb, finalAlpha);
             }
         """.trimIndent()
     }

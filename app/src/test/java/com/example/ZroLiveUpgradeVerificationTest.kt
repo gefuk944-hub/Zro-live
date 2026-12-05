@@ -11,9 +11,15 @@ import com.example.data.model.DeviceTelemetry
 import com.example.data.model.PerformanceProfile
 import com.example.data.model.VideoResolution
 import com.example.overlay.FloatingOverlayService
+import android.graphics.Bitmap
+import android.graphics.Color
 import com.example.streaming.DisplayRefreshRateSync
+import com.example.streaming.GlChromaShaderSpec
 import com.example.streaming.StreamingForegroundService
 import com.example.streaming.ZroStreamingEngine
+import com.example.studio.ChromaKeyPreset
+import com.example.studio.ChromaKeyProcessor
+import com.example.studio.LayerChromaKeySettings
 import com.example.studio.LayerSourceType
 import com.example.studio.SceneLayer
 import com.example.studio.SceneSlot
@@ -22,6 +28,7 @@ import com.example.studio.StudioPersistence
 import com.example.studio.StudioScene
 import com.example.studio.StudioWorkspaceReducer
 import com.example.studio.StudioWorkspaceState
+import com.example.studio.WebLayerManager
 import com.example.telemetry.DeviceTelemetryMonitor
 import com.example.telemetry.SavedLiveConfigProfile
 import org.json.JSONArray
@@ -377,5 +384,163 @@ class ZroLiveUpgradeVerificationTest {
         // Direct deletion of app-managed file succeeds immediately
         assertTrue(StudioMediaStore.deleteIfAppManaged(ctx, "file://${keptFile.absolutePath}"))
         assertFalse(keptFile.exists())
+    }
+
+    // --- 11. Floating Pill Visibility (Hidden When Collapsed, Shown Only When Expanded) ---
+
+    @Test
+    fun floatingMiniStatusPill_hiddenWhenCollapsedAndShownOnlyWhenExpanded() {
+        assertFalse(FloatingOverlayService.shouldShowMiniStatusPill(isExpanded = false, showTimer = true, showTemp = true))
+        assertFalse(FloatingOverlayService.shouldShowMiniStatusPill(isExpanded = false, showTimer = true, showTemp = false))
+        assertFalse(FloatingOverlayService.shouldShowMiniStatusPill(isExpanded = true, showTimer = false, showTemp = false))
+        assertTrue(FloatingOverlayService.shouldShowMiniStatusPill(isExpanded = true, showTimer = true, showTemp = false))
+        assertTrue(FloatingOverlayService.shouldShowMiniStatusPill(isExpanded = true, showTimer = false, showTemp = true))
+        assertTrue(FloatingOverlayService.shouldShowMiniStatusPill(isExpanded = true, showTimer = true, showTemp = true))
+    }
+
+    // --- 12. Clean Own-Channel-Only Live Chat Resolver ---
+
+    @Test
+    fun ownChannelLiveChatResolver_resolvesOnlyOwnActiveStreamAndBlocksBrowsePages() {
+        assertEquals(
+            "https://www.youtube.com/@ShubhamGamingSR/live",
+            YouTubeLiveChatAutoResolver.buildOwnChannelLiveUrl(null)
+        )
+        assertEquals(
+            "https://www.youtube.com/@CustomGamer/live",
+            YouTubeLiveChatAutoResolver.buildOwnChannelLiveUrl("CustomGamer")
+        )
+        assertTrue(YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl("https://www.youtube.com/live_chat?is_popout=1&v=AbCdEf12345&dark_theme=1"))
+        assertFalse(YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl("https://www.youtube.com/"))
+        assertFalse(YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl("https://www.youtube.com/results?search_query=live"))
+        assertFalse(YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl("https://accounts.google.com/ServiceLogin"))
+
+        val ownLiveHtml = """
+            <html><head><link rel="canonical" href="https://www.youtube.com/watch?v=XyZ12345678"></head>
+            <body><script>var p={"videoDetails":{"videoId":"XyZ12345678","isLive":true}};</script></body></html>
+        """.trimIndent()
+        assertEquals("XyZ12345678", YouTubeLiveChatAutoResolver.parseOwnChannelLiveVideoIdFromHtml(ownLiveHtml))
+
+        val offlineChannelHtml = """
+            <html><head><link rel="canonical" href="https://www.youtube.com/@ShubhamGamingSR"></head>
+            <body><script>var p={"videoDetails":{"videoId":"OldVod12345","isLive":false}};</script></body></html>
+        """.trimIndent()
+        assertNull(YouTubeLiveChatAutoResolver.parseOwnChannelLiveVideoIdFromHtml(offlineChannelHtml))
+        assertTrue(YouTubeLiveChatAutoResolver.HIDE_LIVE_CHAT_SIGNIN_CSS_JS.contains("yt-live-chat-restricted-participation-renderer"))
+    }
+
+    // --- 13. Browser Source Normalization, Sub-Resource Error Filtering & User-Agent ---
+
+    @Test
+    fun browserSourceManager_normalizesUrlsStripsWvAndIgnoresSubResourceErrors() {
+        assertEquals("https://socialcounts.org/youtube-live-subscriber-count", WebLayerManager.normalizeUrl("  socialcounts.org/youtube-live-subscriber-count  "))
+        assertNull(WebLayerManager.normalizeUrl("javascript:alert(1)"))
+        assertFalse(WebLayerManager.sanitizeUserAgent("Mozilla/5.0 (Linux; Android 14; wv) Version/4.0 Chrome/126.0").contains("; wv"))
+        assertTrue(WebLayerManager.shouldIgnoreWebError(isForMainFrame = false, errorCode = -2, description = "net::ERR_NAME_NOT_RESOLVED"))
+        assertTrue(WebLayerManager.shouldIgnoreWebError(isForMainFrame = true, errorCode = -1, description = "net::ERR_ABORTED"))
+        assertFalse(WebLayerManager.shouldIgnoreWebError(isForMainFrame = true, errorCode = -2, description = "net::ERR_NAME_NOT_RESOLVED"))
+    }
+
+    // --- 14. Strict Layer Lock Pass-Through & Smooth Free-Control Layer Movement ---
+
+    @Test
+    fun strictLayerLockPassThrough_andSmoothFreeControlMovementWithoutSnappingOrBounceBack() {
+        val bottomUnlocked = SceneLayer(
+            id = "bottom_unlocked",
+            name = "Gameplay",
+            type = LayerSourceType.GAMEPLAY_SCREEN,
+            x = 0f,
+            y = 0f,
+            width = 1f,
+            height = 1f,
+            zIndex = 0,
+            locked = false,
+            visible = true
+        )
+        val topLocked = SceneLayer(
+            id = "top_locked",
+            name = "Locked Banner",
+            type = LayerSourceType.IMAGE,
+            x = 0.2f,
+            y = 0.2f,
+            width = 0.5f,
+            height = 0.5f,
+            zIndex = 1,
+            locked = true,
+            visible = true
+        )
+        val scene = StudioScene(slot = SceneSlot.GAMEPLAY_LIVE, name = "Live", layers = listOf(bottomUnlocked, topLocked))
+        // Touching directly over topLocked MUST skip it and hit bottomUnlocked underneath
+        val hit = StudioWorkspaceReducer.hitTestUnlockedLayer(scene, normX = 0.35f, normY = 0.35f)
+        assertEquals("bottom_unlocked", hit?.id)
+
+        // Smooth free movement: no forced snap pulling even if showSnapGuides == true, and no rigid edge bounce-back
+        val movable = SceneLayer(
+            id = "free_overlay",
+            name = "Overlay",
+            type = LayerSourceType.IMAGE,
+            x = 0.20f,
+            y = 0.20f,
+            width = 0.40f,
+            height = 0.30f,
+            zIndex = 2,
+            locked = false
+        )
+        var ws = StudioWorkspaceState(
+            scenes = mapOf(SceneSlot.GAMEPLAY_LIVE to scene.copy(layers = listOf(bottomUnlocked, topLocked, movable))),
+            activeSceneSlot = SceneSlot.GAMEPLAY_LIVE,
+            showSnapGuides = true
+        )
+        // Near center (0.305f -> center at 0.505f): must stay exact 0.305f without snapping to 0.300f!
+        ws = StudioWorkspaceReducer.moveLayerTo(ws, "free_overlay", 0.305f, 0.355f)
+        val moved = ws.activeScene.layers.first { it.id == "free_overlay" }
+        assertEquals(0.305f, moved.x, 0.0001f)
+        assertEquals(0.355f, moved.y, 0.0001f)
+
+        // Partially past right/left edges: moves smoothly without bouncing back to 0..1-w
+        ws = StudioWorkspaceReducer.moveLayerTo(ws, "free_overlay", -0.15f, 0.85f)
+        val edgeMoved = ws.activeScene.layers.first { it.id == "free_overlay" }
+        assertEquals(-0.15f, edgeMoved.x, 0.0001f)
+        assertEquals(0.85f, edgeMoved.y, 0.0001f)
+    }
+
+    // --- 15. Clean Edge-Free Chroma Key Shader & Processor ---
+
+    @Test
+    fun chromaKeyShaderAndProcessor_outputExactZeroBackgroundAlphaAndCleanDespill() {
+        val shader = GlChromaShaderSpec.FRAGMENT_SHADER_2D
+        assertTrue(shader.contains("rgbToCbCr"))
+        assertTrue(shader.contains("normRgb"))
+        assertTrue(shader.contains("smoothstep"))
+        assertTrue(shader.contains("discard"))
+        assertTrue(shader.contains("edgeSpill"))
+
+        // 4x2 bitmap: left half pure green screen (#00FF00), right half opaque crimson foreground (#DC2626)
+        val src = Bitmap.createBitmap(4, 2, Bitmap.Config.ARGB_8888)
+        for (y in 0 until 2) {
+            src.setPixel(0, y, Color.rgb(0, 255, 0))
+            src.setPixel(1, y, Color.rgb(0, 255, 0))
+            src.setPixel(2, y, Color.rgb(220, 38, 38))
+            src.setPixel(3, y, Color.rgb(220, 38, 38))
+        }
+        val keyed = ChromaKeyProcessor.applyChromaKey(
+            source = src,
+            rawSettings = LayerChromaKeySettings(
+                enabled = true,
+                preset = ChromaKeyPreset.GREEN_SCREEN,
+                keyColorHex = 0xFF00FF00L,
+                similarity = 0.38f,
+                smoothness = 0.08f,
+                spillReduction = 0.45f,
+                edgeCleanup = 0.15f
+            )
+        )
+        // Green background pixels MUST have exact 0 alpha (zero haze/opacity)
+        assertEquals(0, Color.alpha(keyed.getPixel(0, 0)))
+        assertEquals(0, Color.alpha(keyed.getPixel(1, 1)))
+        // Foreground crimson pixel MUST remain fully opaque
+        assertEquals(255, Color.alpha(keyed.getPixel(3, 0)))
+        src.recycle()
+        keyed.recycle()
     }
 }

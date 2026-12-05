@@ -125,6 +125,16 @@ class FloatingOverlayService : Service() {
         /** Controls tab label replacing `Team OFF` with `Team Mute`. */
         fun formatTeamButtonLabel(teamVoiceEnabled: Boolean): String =
             if (teamVoiceEnabled) "Team ON" else "Team Mute"
+
+        /**
+         * Shows the `00:00:00 • 37.0°C` mini status pill underneath the `Z` icon ONLY when
+         * the floating panel is expanded; hides it (`View.GONE`) when collapsed so only the `Z` icon shows.
+         */
+        fun shouldShowMiniStatusPill(
+            isExpanded: Boolean,
+            showTimer: Boolean,
+            showTemp: Boolean
+        ): Boolean = isExpanded && (showTimer || showTemp)
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -169,8 +179,10 @@ class FloatingOverlayService : Service() {
     private var previewHintText: TextView? = null
 
     private var chatTabContainer: LinearLayout? = null
-    private var chatStatusText: TextView? = null
+    private var chatWebHostView: FrameLayout? = null
+    private var chatEmptyStateText: TextView? = null
     private var chatWebView: WebView? = null
+    private var ownChatResolveJob: Job? = null
     private var chatWebLoaded = false
     private var lastLoadedChatVideoId: String? = null
 
@@ -558,7 +570,7 @@ class FloatingOverlayService : Service() {
         previewTabContainer = previewSection
         panel.addView(previewSection)
 
-        // --- TAB 2: AUTO YOUTUBE LIVE CHAT (ZERO CLIENT ID / ZERO MANUAL LINK) ---
+        // --- TAB 2: CLEAN OWN-CHANNEL-ONLY LIVE CHAT (NO SIGN-IN BAR / NO BROWSE PAGE) ---
         val chatSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -567,43 +579,15 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(8) }
         }
-        val chatToolbar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(4) }
-        }
-        val chatStatusTv = TextView(this).apply {
-            text = "Auto-detecting YouTube Live Chat…"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            maxLines = 1
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        chatStatusText = chatStatusTv
-        chatToolbar.addView(chatStatusTv)
-
-        val refreshChatBtn = createMicroPill("Reload") {
-            loadOrDiscoverLiveChat(forceReload = true)
-        }
-        val signInChatBtn = createMicroPill("Sign In") {
-            ensureChatWebView()?.loadUrl(YouTubeLiveChatAutoResolver.YOUTUBE_SIGNIN_URL)
-            chatStatusText?.text = "Sign in to auto-load your Live Chat"
-        }
-        chatToolbar.addView(refreshChatBtn)
-        chatToolbar.addView(signInChatBtn)
-        chatSection.addView(chatToolbar)
 
         val chatWebHost = FrameLayout(this).apply {
             id = View.generateViewId()
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(196)
+                dp(212)
             )
             background = GradientDrawable().apply {
-                setColor(Color.parseColor("#FF14171D"))
+                setColor(Color.parseColor("#FF0B0D10"))
                 cornerRadius = dp(10).toFloat()
                 setStroke(dp(1), Color.parseColor("#33FFFFFF"))
             }
@@ -614,6 +598,20 @@ class FloatingOverlayService : Service() {
                 }
             }
         }
+        val emptyChatTv = TextView(this).apply {
+            text = "Waiting for your live chat..."
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        chatEmptyStateText = emptyChatTv
+        chatWebHost.addView(emptyChatTv)
+        chatWebHostView = chatWebHost
         chatSection.addView(chatWebHost)
         chatTabContainer = chatSection
         panel.addView(chatSection)
@@ -886,19 +884,37 @@ class FloatingOverlayService : Service() {
         startRealStatsPollingLoop()
     }
 
+    private fun resolveConfiguredChannelHandleOrUrl(): String {
+        val raw = ZroStreamCoordinator.currentStreamSettings.youtubeVideoId.trim()
+        if (raw.isNotBlank() && YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(raw) == null) {
+            return raw
+        }
+        return YouTubeLiveChatAutoResolver.DEFAULT_OWN_CHANNEL_HANDLE
+    }
+
     private fun startRealStatsPollingLoop() {
         realStatsPollJob?.cancel()
         realStatsPollJob = scope.launch(Dispatchers.IO) {
             while (isActive) {
+                val isActiveOrExpanded = ZroStreamCoordinator.telemetry.value.state.isActive || isExpanded
+                val cookies = runCatching {
+                    CookieManager.getInstance().getCookie("https://www.youtube.com")
+                }.getOrNull()
                 val rawVideoId = ZroStreamCoordinator.detectedLiveVideoId.value.ifBlank {
                     ZroStreamCoordinator.currentStreamSettings.youtubeVideoId
                 }
-                val cleanId = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(rawVideoId)
-                val isActiveOrExpanded = ZroStreamCoordinator.telemetry.value.state.isActive || isExpanded
+                var cleanId = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(rawVideoId)
+                if (cleanId == null && isActiveOrExpanded) {
+                    val resolvedOwnId = YouTubeLiveChatAutoResolver.resolveOwnChannelLiveVideoId(
+                        channelHandleOrUrl = resolveConfiguredChannelHandleOrUrl(),
+                        cookieHeader = cookies
+                    )
+                    if (resolvedOwnId != null) {
+                        cleanId = resolvedOwnId
+                        ZroStreamCoordinator.updateDetectedLiveVideoId(resolvedOwnId)
+                    }
+                }
                 if (cleanId != null && isActiveOrExpanded) {
-                    val cookies = runCatching {
-                        CookieManager.getInstance().getCookie("https://www.youtube.com")
-                    }.getOrNull()
                     val realStats = YouTubeLiveChatAutoResolver.fetchRealLiveStats(cleanId, cookies)
                     ZroStreamCoordinator.updateLiveStreamStats(realStats)
                 } else if (cleanId == null && !ZroStreamCoordinator.telemetry.value.state.isActive) {
@@ -1088,10 +1104,10 @@ class FloatingOverlayService : Service() {
             }
             previewCard.requestLayout()
         }
-        val chatHost = chatTabContainer?.getChildAt(1)
+        val chatHost = chatWebHostView
         if (chatHost != null) {
             chatHost.layoutParams = (chatHost.layoutParams as LinearLayout.LayoutParams).apply {
-                height = dp(if (panelTallMode) 280 else 196)
+                height = dp(if (panelTallMode) 296 else 212)
             }
             chatHost.requestLayout()
         }
@@ -1108,16 +1124,27 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun showCleanChatWaitingState() {
+        chatWebView?.visibility = View.GONE
+        chatEmptyStateText?.visibility = View.VISIBLE
+    }
+
+    private fun showCleanChatWebView() {
+        chatEmptyStateText?.visibility = View.GONE
+        chatWebView?.visibility = View.VISIBLE
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureChatWebView(): WebView? {
         chatWebView?.let { return it }
-        val host = chatTabContainer?.getChildAt(1) as? FrameLayout ?: return null
+        val host = chatWebHostView ?: return null
         return runCatching {
             val wv = WebView(this).apply {
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
                 )
+                visibility = View.GONE
                 setBackgroundColor(Color.parseColor("#FF0B0D10"))
                 overScrollMode = View.OVER_SCROLL_NEVER
                 settings.apply {
@@ -1140,44 +1167,19 @@ class FloatingOverlayService : Service() {
                 webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                         val url = request?.url?.toString().orEmpty()
-                        maybeSwitchToPopoutChat(view, url)
-                        return false
+                        // Strictly block navigation away from live_chat (never show YouTube Home/Search/Sign-in pages)
+                        return !YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl(url)
                     }
 
                     override fun onPageFinished(view: WebView?, url: String?) {
                         super.onPageFinished(view, url)
                         runCatching { CookieManager.getInstance().flush() }
                         val currentUrl = url.orEmpty()
-                        if (currentUrl.contains("youtube.com/live_chat", ignoreCase = true)) {
-                            val id = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(currentUrl)
-                            if (id != null) {
-                                lastLoadedChatVideoId = id
-                                ZroStreamCoordinator.updateDetectedLiveVideoId(id)
-                                chatStatusText?.text = "Live Chat connected"
-                            }
-                            return
-                        }
-                        if (maybeSwitchToPopoutChat(view, currentUrl)) return
-
-                        // Only probe YouTube Studio for the signed-in creator's OWN active livestream videoId
-                        if (currentUrl.contains("studio.youtube.com", ignoreCase = true)) {
-                            view?.evaluateJavascript(YouTubeLiveChatAutoResolver.AUTO_DETECT_VIDEO_ID_JS) { raw ->
-                                val cleaned = raw?.trim()?.trim('"')?.replace("\\/", "/").orEmpty()
-                                val detectedId = YouTubeLiveChatAutoResolver.extractOwnBroadcastVideoId(currentUrl, cleaned)
-                                if (detectedId != null) {
-                                    ZroStreamCoordinator.updateDetectedLiveVideoId(detectedId)
-                                    val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(detectedId)
-                                    if (popout != null && detectedId != lastLoadedChatVideoId) {
-                                        lastLoadedChatVideoId = detectedId
-                                        chatStatusText?.text = "Live Chat connected"
-                                        view.loadUrl(popout)
-                                    }
-                                } else {
-                                    chatStatusText?.text = "Waiting for your active YouTube Live…"
-                                }
-                            }
-                        } else if (currentUrl.contains("accounts.google.com", ignoreCase = true)) {
-                            chatStatusText?.text = "Sign in once to auto-connect your Live Chat"
+                        if (YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl(currentUrl)) {
+                            view?.evaluateJavascript(YouTubeLiveChatAutoResolver.HIDE_LIVE_CHAT_SIGNIN_CSS_JS, null)
+                            showCleanChatWebView()
+                        } else {
+                            showCleanChatWaitingState()
                         }
                     }
 
@@ -1187,29 +1189,14 @@ class FloatingOverlayService : Service() {
                         error: WebResourceError?
                     ) {
                         if (request?.isForMainFrame != true) return
-                        chatStatusText?.text = "Live Chat offline — tap Reload"
+                        showCleanChatWaitingState()
                     }
                 }
             }
-            host.removeAllViews()
-            host.addView(wv)
+            host.addView(wv, 0)
             chatWebView = wv
             wv
         }.getOrNull()
-    }
-
-    private fun maybeSwitchToPopoutChat(webView: WebView?, url: String): Boolean {
-        if (url.contains("youtube.com/live_chat", ignoreCase = true)) return false
-        val detectedId = YouTubeLiveChatAutoResolver.extractOwnBroadcastVideoId(url, null) ?: return false
-        ZroStreamCoordinator.updateDetectedLiveVideoId(detectedId)
-        val popoutUrl = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(detectedId) ?: return false
-        if (detectedId != lastLoadedChatVideoId) {
-            lastLoadedChatVideoId = detectedId
-            chatStatusText?.text = "Live Chat connected"
-            webView?.post { webView.loadUrl(popoutUrl) }
-            return true
-        }
-        return false
     }
 
     private fun loadOrDiscoverLiveChat(forceReload: Boolean) {
@@ -1220,17 +1207,41 @@ class FloatingOverlayService : Service() {
             }
         )
         if (knownId != null) {
-            if (!forceReload && chatWebLoaded && lastLoadedChatVideoId == knownId) return
+            if (!forceReload && chatWebLoaded && lastLoadedChatVideoId == knownId) {
+                showCleanChatWebView()
+                return
+            }
             val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(knownId) ?: return
             lastLoadedChatVideoId = knownId
             chatWebLoaded = true
-            chatStatusText?.text = "Live Chat connected"
+            showCleanChatWebView()
             wv.loadUrl(popout)
-        } else {
-            if (!forceReload && chatWebLoaded) return
-            chatWebLoaded = true
-            chatStatusText?.text = "Detecting your active YouTube Live…"
-            wv.loadUrl(YouTubeLiveChatAutoResolver.STUDIO_LIVESTREAM_URL)
+            return
+        }
+
+        showCleanChatWaitingState()
+        if (ownChatResolveJob?.isActive == true && !forceReload) return
+        ownChatResolveJob?.cancel()
+        ownChatResolveJob = scope.launch {
+            val cookies = runCatching {
+                CookieManager.getInstance().getCookie("https://www.youtube.com")
+            }.getOrNull()
+            val ownVideoId = YouTubeLiveChatAutoResolver.resolveOwnChannelLiveVideoId(
+                channelHandleOrUrl = resolveConfiguredChannelHandleOrUrl(),
+                cookieHeader = cookies
+            )
+            if (ownVideoId != null) {
+                ZroStreamCoordinator.updateDetectedLiveVideoId(ownVideoId)
+                val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(ownVideoId) ?: return@launch
+                lastLoadedChatVideoId = ownVideoId
+                chatWebLoaded = true
+                showCleanChatWebView()
+                wv.loadUrl(popout)
+            } else {
+                chatWebLoaded = false
+                lastLoadedChatVideoId = null
+                showCleanChatWaitingState()
+            }
         }
     }
 
@@ -1588,7 +1599,11 @@ class FloatingOverlayService : Service() {
 
         val showTimer = isLive || isPaused
         val showTemp = tempLabel.isNotBlank() && tempLabel != "Unmeasured" && isActive
-        liveMiniStrip?.visibility = if (showTimer || showTemp) View.VISIBLE else View.GONE
+        liveMiniStrip?.visibility = if (shouldShowMiniStatusPill(isExpanded, showTimer, showTemp)) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
         badgeTimerText?.text = if (showTimer) timerStr else ""
         badgeTempText?.text = if (showTemp) tempLabel else ""
         badgeTempText?.setTextColor(
@@ -1726,6 +1741,8 @@ class FloatingOverlayService : Service() {
     private fun removeOverlay() {
         realStatsPollJob?.cancel()
         realStatsPollJob = null
+        ownChatResolveJob?.cancel()
+        ownChatResolveJob = null
         hideCancelDropTarget()
         ZroStreamCoordinator.setFloatingPreviewActive(false)
         chatWebView?.let { wv ->
@@ -1738,6 +1755,8 @@ class FloatingOverlayService : Service() {
             }
         }
         chatWebView = null
+        chatWebHostView = null
+        chatEmptyStateText = null
         chatWebLoaded = false
         lastLoadedChatVideoId = null
 

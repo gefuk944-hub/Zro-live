@@ -84,6 +84,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -486,8 +487,6 @@ private fun StudioLayerNode(
     onWebScrollChanged: ((Int, Int) -> Unit)? = null
 ) {
     val density = LocalDensity.current
-    val xPx = (layer.x * canvasWidthPx).roundToInt()
-    val yPx = (layer.y * canvasHeightPx).roundToInt()
     val wDp = with(density) { (layer.width * canvasWidthPx).toDp() }
     val hDp = with(density) { (layer.height * canvasHeightPx).toDp() }
 
@@ -545,11 +544,15 @@ private fun StudioLayerNode(
 
     Box(
         modifier = Modifier
-            .offset { IntOffset(xPx, (yPx + animOffsetY).roundToInt()) }
+            .graphicsLayer {
+                translationX = layer.x * canvasWidthPx
+                translationY = layer.y * canvasHeightPx + animOffsetY
+                rotationZ = layer.rotationDeg
+                scaleX = animScale
+                scaleY = animScale
+                alpha = effectiveOpacity
+            }
             .size(width = wDp, height = hDp)
-            .rotate(layer.rotationDeg)
-            .scale(animScale)
-            .alpha(effectiveOpacity)
             .applyLayerOuterEffects(
                 adjustment = layer.graphicAdjustment,
                 shape = layerShape,
@@ -559,6 +562,8 @@ private fun StudioLayerNode(
             .testTag("canvas_layer_${layer.id}")
     ) {
         // Inner clipped layer visual surface
+        // STRICT LOCK PASS-THROUGH: Locked layers attach NO clickable or drag pointerInput modifiers
+        // so touches pass straight through to unlocked layers underneath until unlocked in Sources.
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -570,42 +575,47 @@ private fun StudioLayerNode(
                 )
                 .then(if (selectionBorder != null) Modifier.border(selectionBorder, layerShape) else Modifier)
                 .then(
-                    if (interactive && !allowWebPageInteraction) {
+                    if (canEdit) {
                         Modifier.clickable { latestOnSelect() }
                     } else {
                         Modifier
                     }
                 )
-                .pointerInput(layer.id, canEdit, canvasWidthPx, canvasHeightPx) {
-                    if (!canEdit) return@pointerInput
-                    detectDragGestures(
-                        onDragStart = {
-                            dragRawX = latestLayerX
-                            dragRawY = latestLayerY
-                            latestOnSelect()
-                        },
-                        onDragEnd = { latestOnDragFinished() },
-                        onDragCancel = { latestOnDragFinished() },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
-                                localDx = dragAmount.x,
-                                localDy = dragAmount.y,
-                                rotationDeg = latestRotationDeg
+                .then(
+                    if (canEdit) {
+                        Modifier.pointerInput(layer.id, canvasWidthPx, canvasHeightPx) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    dragRawX = latestLayerX
+                                    dragRawY = latestLayerY
+                                    latestOnSelect()
+                                },
+                                onDragEnd = { latestOnDragFinished() },
+                                onDragCancel = { latestOnDragFinished() },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
+                                        localDx = dragAmount.x,
+                                        localDy = dragAmount.y,
+                                        rotationDeg = latestRotationDeg
+                                    )
+                                    val dx = canvasDxPx / canvasWidthPx
+                                    val dy = canvasDyPx / canvasHeightPx
+                                    val moveTo = latestOnMoveTo
+                                    if (moveTo != null) {
+                                        dragRawX += dx
+                                        dragRawY += dy
+                                        moveTo(dragRawX, dragRawY)
+                                    } else {
+                                        latestOnMoveBy(dx, dy)
+                                    }
+                                }
                             )
-                            val dx = canvasDxPx / canvasWidthPx
-                            val dy = canvasDyPx / canvasHeightPx
-                            val moveTo = latestOnMoveTo
-                            if (moveTo != null) {
-                                dragRawX += dx
-                                dragRawY += dy
-                                moveTo(dragRawX, dragRawY)
-                            } else {
-                                latestOnMoveBy(dx, dy)
-                            }
                         }
-                    )
-                }
+                    } else {
+                        Modifier
+                    }
+                )
         ) {
             val hasCrop = layer.cropLeft > 0.001f || layer.cropTop > 0.001f ||
                 layer.cropRight > 0.001f || layer.cropBottom > 0.001f

@@ -30,6 +30,7 @@ data class LiveStreamStats(
  */
 object YouTubeLiveChatAutoResolver {
 
+    const val DEFAULT_OWN_CHANNEL_HANDLE = "@ShubhamGamingSR"
     const val STUDIO_LIVESTREAM_URL = "https://studio.youtube.com/channel/UC/livestreaming"
     const val AUTO_DISCOVERY_LIVE_URL = STUDIO_LIVESTREAM_URL
     const val YOUTUBE_SIGNIN_URL =
@@ -39,17 +40,23 @@ object YouTubeLiveChatAutoResolver {
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
 
     private val VIDEO_ID_REGEX = Regex("^[A-Za-z0-9_-]{11}$")
+    private val CHANNEL_ID_REGEX = Regex("^UC[A-Za-z0-9_-]{20,24}$")
     private val LIVE_PATH_REGEX = Regex("/(?:live|shorts|embed)/([A-Za-z0-9_-]{11})")
     private val STUDIO_VIDEO_REGEX = Regex("studio\\.youtube\\.com/video/([A-Za-z0-9_-]{11})")
     private val STUDIO_REL_VIDEO_REGEX = Regex("/video/([A-Za-z0-9_-]{11})(?:/livestreaming|/live)?")
     private val YOUTU_BE_REGEX = Regex("youtu\\.be/([A-Za-z0-9_-]{11})")
     private val CANONICAL_WATCH_REGEX = Regex("watch\\?v=([A-Za-z0-9_-]{11})")
+    private val CANONICAL_LINK_REGEX =
+        Regex("<link[^>]+rel=[\"']canonical[\"'][^>]+href=[\"']([^\"']+)[\"']", RegexOption.IGNORE_CASE)
+    private val VIDEO_DETAILS_ID_REGEX =
+        Regex("\"videoDetails\"\\s*:\\s*\\{[^}]{0,400}\"videoId\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"")
     private val STUDIO_ACTIVE_BROADCAST_JSON_REGEX =
         Regex("\"(?:broadcastId|externalVideoId)\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"")
 
     // Real YouTube HTML/JSON live viewer & like extractors (no fabricated values)
     private val CONCURRENT_VIEWERS_REGEX = Regex("\"concurrentViewers\"\\s*:\\s*\"(\\d+)\"")
     private val IS_LIVE_TRUE_REGEX = Regex("\"isLive\"\\s*:\\s*true")
+    private val IS_LIVE_NOW_TRUE_REGEX = Regex("\"isLiveNow\"\\s*:\\s*true")
     private val ORIGINAL_VIEW_COUNT_REGEX = Regex("\"originalViewCount\"\\s*:\\s*\"(\\d+)\"")
     private val WATCHING_SIMPLE_TEXT_REGEX = Regex("\"([0-9,]+)\\s+watching(?:\\s+now)?\"", RegexOption.IGNORE_CASE)
     private val WATCHING_RUNS_REGEX = Regex("\"text\"\\s*:\\s*\"([0-9,]+)\"\\s*\\}\\s*,\\s*\\{\\s*\"text\"\\s*:\\s*\"\\s*watching", RegexOption.IGNORE_CASE)
@@ -189,6 +196,114 @@ object YouTubeLiveChatAutoResolver {
     }
 
     /**
+     * Builds the strict own-channel `/live` endpoint for [channelHandleOrUrl] (defaults to
+     * `@ShubhamGamingSR` when blank). Never builds YouTube Home, Search, or generic `/live` hub URLs.
+     */
+    fun buildOwnChannelLiveUrl(channelHandleOrUrl: String? = null): String {
+        val raw = channelHandleOrUrl?.trim().orEmpty()
+        if (raw.isEmpty()) {
+            return "https://www.youtube.com/$DEFAULT_OWN_CHANNEL_HANDLE/live"
+        }
+        val lower = raw.lowercase(Locale.US)
+        if (lower.startsWith("http://") || lower.startsWith("https://")) {
+            val cleaned = raw.trimEnd('/')
+            return when {
+                cleaned.endsWith("/live", ignoreCase = true) -> cleaned
+                cleaned.contains("/@") || cleaned.contains("/channel/") || cleaned.contains("/c/") -> "$cleaned/live"
+                else -> "https://www.youtube.com/$DEFAULT_OWN_CHANNEL_HANDLE/live"
+            }
+        }
+        if (CHANNEL_ID_REGEX.matches(raw)) {
+            return "https://www.youtube.com/channel/$raw/live"
+        }
+        val handle = if (raw.startsWith("@")) raw.trimEnd('/') else "@${raw.trimStart('@').trimEnd('/')}"
+        return "https://www.youtube.com/$handle/live"
+    }
+
+    /**
+     * Returns true ONLY for YouTube popout live chat URLs so the floating chat WebView can
+     * never navigate to YouTube Home, Search, or Sign-In browse pages.
+     */
+    fun isAllowedPopoutChatUrl(url: String?): Boolean {
+        val lower = url?.trim()?.lowercase(Locale.US).orEmpty()
+        return lower.startsWith("https://www.youtube.com/live_chat") ||
+            lower.startsWith("https://m.youtube.com/live_chat") ||
+            lower.startsWith("https://youtube.com/live_chat")
+    }
+
+    /**
+     * Strictly parses the broadcaster's OWN active live stream `videoId` from their channel's
+     * `/live` page HTML. Returns `null` when the channel is offline or not actively broadcasting
+     * so we NEVER pull another creator's stream or a past VOD.
+     */
+    fun parseOwnChannelLiveVideoIdFromHtml(html: String, finalUrl: String? = null): String? {
+        if (html.isBlank()) return null
+        val confirmedLive = IS_LIVE_NOW_TRUE_REGEX.containsMatchIn(html) ||
+            IS_LIVE_TRUE_REGEX.containsMatchIn(html) ||
+            CONCURRENT_VIEWERS_REGEX.containsMatchIn(html)
+        if (!confirmedLive) return null
+
+        // 1. Canonical <link rel="canonical" href="https://www.youtube.com/watch?v=...">
+        CANONICAL_LINK_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { canonicalHref ->
+            extractVideoIdFromUrl(canonicalHref)?.let { return it }
+        }
+        // 2. videoDetails.videoId from ytInitialPlayerResponse on the own-channel /live page
+        VIDEO_DETAILS_ID_REGEX.find(html)?.groupValues?.getOrNull(1)?.let { id ->
+            if (isValidVideoId(id)) return id
+        }
+        // 3. Redirected watch URL if finalUrl is a watch?v=... destination
+        if (!finalUrl.isNullOrBlank()) {
+            extractVideoIdFromUrl(finalUrl)?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Resolves the active live `videoId` strictly from the user's OWN YouTube channel `/live` URL
+     * in the background (without ever opening a YouTube browse or Sign-In page in the WebView).
+     */
+    suspend fun resolveOwnChannelLiveVideoId(
+        channelHandleOrUrl: String? = null,
+        cookieHeader: String? = null
+    ): String? = withContext(Dispatchers.IO) {
+        val targetUrl = buildOwnChannelLiveUrl(channelHandleOrUrl)
+        var conn: HttpURLConnection? = null
+        try {
+            val url = URL(targetUrl)
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 6_000
+                readTimeout = 7_000
+                instanceFollowRedirects = true
+                setRequestProperty("User-Agent", FALLBACK_CHROME_USER_AGENT)
+                setRequestProperty("Accept-Language", "en-US,en;q=0.9")
+                if (!cookieHeader.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookieHeader)
+                }
+            }
+            if (conn.responseCode !in 200..299) return@withContext null
+            val finalUrl = conn.url?.toString()
+            val sb = StringBuilder(65_536)
+            BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                val buf = CharArray(8_192)
+                var totalRead = 0
+                val maxChars = 750_000
+                while (totalRead < maxChars) {
+                    val n = reader.read(buf)
+                    if (n <= 0) break
+                    sb.append(buf, 0, n)
+                    totalRead += n
+                }
+            }
+            parseOwnChannelLiveVideoIdFromHtml(sb.toString(), finalUrl)
+        } catch (_: Exception) {
+            null
+        } finally {
+            runCatching { conn?.disconnect() }
+        }
+    }
+
+    /**
      * Formats viewer/like counts compactly for the floating header (e.g., 0, 42, 1.2K, 1.5M).
      */
     fun formatCompactCount(count: Long): String {
@@ -295,6 +410,35 @@ object YouTubeLiveChatAutoResolver {
             else -> cleaned.toLongOrNull()
         }
     }
+
+    /**
+     * CSS/JS injected into `youtube.com/live_chat` to hide YouTube's sign-in prompts, restricted
+     * participation banners, and consent dialogs so ONLY the clean dark native chat list displays.
+     */
+    val HIDE_LIVE_CHAT_SIGNIN_CSS_JS: String = """
+        (function() {
+          try {
+            var styleId = 'zro-clean-live-chat-css';
+            if (!document.getElementById(styleId)) {
+              var s = document.createElement('style');
+              s.id = styleId;
+              s.textContent =
+                'html, body, yt-live-chat-app, yt-live-chat-renderer, #chat-messages, #item-scroller { background: #0B0D10 !important; } ' +
+                'yt-live-chat-restricted-participation-renderer, ' +
+                'yt-live-chat-viewer-engagement-message-renderer, ' +
+                'yt-live-chat-banner-manager, ' +
+                'yt-live-chat-header-renderer, ' +
+                'ytd-consent-bump-v2-lightbox, ' +
+                'tp-yt-paper-dialog, ' +
+                '#action-panel, ' +
+                '#signin-button, ' +
+                'a[href*="accounts.google.com"], ' +
+                'a[href*="ServiceLogin"] { display: none !important; height: 0 !important; min-height: 0 !important; padding: 0 !important; margin: 0 !important; }';
+              (document.head || document.documentElement).appendChild(s);
+            }
+          } catch (e) {}
+        })();
+    """.trimIndent()
 
     /**
      * JavaScript probe executed inside YouTube Studio livestreaming page to discover ONLY the
