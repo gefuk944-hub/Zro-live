@@ -514,7 +514,7 @@ class ZroStreamingEngine(
         val (nativeW, nativeH) = resolveSharpNativeDimensions(width, height)
         val alignedW = alignTo16(width)
         val alignedH = alignTo16(height)
-        val safeFps = fps.coerceIn(15, 60)
+        val safeFps = fps.coerceIn(15, 90)
         val safeBitrateBps = bitrateKbps.coerceAtLeast(1000) * 1000
 
         fun buildBaseFormat(

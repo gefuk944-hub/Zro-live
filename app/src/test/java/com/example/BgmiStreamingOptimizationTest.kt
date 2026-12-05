@@ -111,11 +111,11 @@ class BgmiStreamingOptimizationTest {
     // ── Section 3: BGMI Dual Audio Capture (No VOICE_COMMUNICATION Conflict) ──
 
     @Test
-    fun audioEngine_prefersVoiceRecognitionThenCamcorder_andSoftClipsDualMix() {
+    fun audioEngine_prefersVoiceCommunicationWithFallbacks_andSoftClipsDualMix() {
         val sources = ZroAudioEngine.preferredMicAudioSources()
-        assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, sources[0])
-        assertEquals(MediaRecorder.AudioSource.CAMCORDER, sources[1])
-        assertFalse(sources.contains(MediaRecorder.AudioSource.VOICE_COMMUNICATION))
+        assertEquals(MediaRecorder.AudioSource.VOICE_COMMUNICATION, sources[0])
+        assertEquals(MediaRecorder.AudioSource.VOICE_RECOGNITION, sources[1])
+        assertEquals(MediaRecorder.AudioSource.CAMCORDER, sources[2])
 
         // Simultaneous Game + Mic loud mix soft-clips cleanly within Short range without wraparound
         val cfg = AudioSettings(

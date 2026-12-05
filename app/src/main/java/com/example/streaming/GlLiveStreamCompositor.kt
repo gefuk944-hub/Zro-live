@@ -3,6 +3,7 @@ package com.example.streaming
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.SurfaceTexture
 import android.net.Uri
@@ -21,14 +22,17 @@ import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.example.R
+import com.example.audio.ZroAudioEngine
 import com.example.studio.LayerScaleMode
 import com.example.studio.LayerSourceType
 import com.example.studio.SceneLayer
+import com.example.studio.SceneSlot
 import com.example.studio.StudioWorkspaceState
 import com.example.studio.WebLayerManager
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -256,6 +260,14 @@ class GlLiveStreamCompositor(
     private var oesTextureId = 0
     private var statusCardTextureId = 0
     private var statusCardUploaded = false
+    private var sceneCanvasTextureId = 0
+    private var sceneCanvasUploaded = false
+    private var sceneCanvasBitmap: Bitmap? = null
+    private var sceneCanvas: Canvas? = null
+    private var lastSceneCanvasSignature: Int = 0
+    private var lastSceneCanvasUploadMs: Long = 0L
+    private val studioCanvasCompositor: StudioLiveCompositor by lazy { StudioLiveCompositor(context) }
+    private val pendingEvictLayerIds = ConcurrentHashMap.newKeySet<String>()
 
     private var surfaceTexture: SurfaceTexture? = null
     private var inputVirtualSurface: Surface? = null
@@ -293,8 +305,8 @@ class GlLiveStreamCompositor(
     private val failedImageKeys = HashSet<String>()
     private var frameCounter = 0L
 
-    /** Strict frame interval in nanoseconds (defaults to 33.33ms for 30 FPS). */
-    val frameIntervalNs: Long = 1_000_000_000L / targetFps.coerceIn(15, 60)
+    /** Strict frame interval in nanoseconds (supports 15..90 FPS). */
+    val frameIntervalNs: Long = 1_000_000_000L / targetFps.coerceIn(15, 90)
 
     /**
      * Initializes EGL14 on the caller's dedicated GL thread and binds to [encoderInputSurface]
@@ -365,7 +377,7 @@ class GlLiveStreamCompositor(
             cacheUniformLocations()
 
             // Allocate external OES texture for VirtualDisplay zero-copy input
-            val texIds = IntArray(1 + 1 + MAX_OVERLAY_SLOTS)
+            val texIds = IntArray(1 + 2 + MAX_OVERLAY_SLOTS)
             GLES20.glGenTextures(texIds.size, texIds, 0)
             oesTextureId = texIds[0]
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
@@ -374,14 +386,18 @@ class GlLiveStreamCompositor(
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
             GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-            // Pre-allocate 2D texture for Privacy Shield / BRB card
+            // Pre-allocate 2D texture for Privacy Shield card
             statusCardTextureId = texIds[1]
             configure2DTexture(statusCardTextureId)
+
+            // Pre-allocate 2D texture for Screen 2 / 3 / 4 & Studio Canvas widgets (Text/Chat/Banners)
+            sceneCanvasTextureId = texIds[2]
+            configure2DTexture(sceneCanvasTextureId)
 
             // Pre-allocate overlay texture slot pool (zero allocations inside onDrawFrame)
             overlaySlots.clear()
             for (i in 0 until MAX_OVERLAY_SLOTS) {
-                val id = texIds[2 + i]
+                val id = texIds[3 + i]
                 configure2DTexture(id)
                 overlaySlots.add(OverlayTextureSlot(id))
             }
@@ -419,6 +435,171 @@ class GlLiveStreamCompositor(
         }
     }
 
+    fun evictLayerTexture(layerId: String) {
+        if (layerId.isNotBlank()) {
+            pendingEvictLayerIds.add(layerId)
+        }
+    }
+
+    private fun drainPendingEvictions() {
+        if (pendingEvictLayerIds.isEmpty()) return
+        val iter = pendingEvictLayerIds.iterator()
+        while (iter.hasNext()) {
+            val id = iter.next()
+            iter.remove()
+            for (i in 0 until overlaySlots.size) {
+                val slot = overlaySlots[i]
+                if (slot.layerId == id) {
+                    slot.layerId = ""
+                    slot.contentKey = ""
+                    slot.lastWebRevision = -1L
+                    slot.hasValidTexture = false
+                }
+            }
+            studioCanvasCompositor.evictLayer(id)
+        }
+        failedImageKeys.clear()
+        lastSceneCanvasSignature = 0
+    }
+
+    private fun ensureSceneCanvasBuffer(): Canvas? {
+        // Cap software canvas buffer cleanly to 1280x720 (or 720x1280) so 2K/4K stays fast & low-RAM
+        val targetW = if (outputWidth >= outputHeight) outputWidth.coerceAtMost(1280) else outputWidth.coerceAtMost(720)
+        val targetH = if (outputWidth >= outputHeight) outputHeight.coerceAtMost(720) else outputHeight.coerceAtMost(1280)
+        if (targetW <= 0 || targetH <= 0) return null
+        var bmp = sceneCanvasBitmap
+        if (bmp == null || bmp.isRecycled || bmp.width != targetW || bmp.height != targetH) {
+            runCatching { bmp?.recycle() }
+            bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            sceneCanvasBitmap = bmp
+            sceneCanvas = Canvas(bmp)
+            lastSceneCanvasSignature = 0
+        }
+        return sceneCanvas
+    }
+
+    private fun drawFullSceneViaCanvas(
+        workspace: StudioWorkspaceState,
+        remoteGameplayBitmap: Bitmap?,
+        nowElapsedMs: Long
+    ) {
+        val chatMessages = ZroStreamCoordinator.liveChatMessages.value
+        val sig = (workspace.activeSceneSlot.ordinal * 31) +
+            workspace.activeScene.layers.hashCode() +
+            (if (workspace.brbActive) 7919 else 0) +
+            (chatMessages.size * 17)
+        val needsUpload = !sceneCanvasUploaded ||
+            sig != lastSceneCanvasSignature ||
+            (nowElapsedMs - lastSceneCanvasUploadMs) >= 350L
+        if (needsUpload) {
+            val canvas = ensureSceneCanvasBuffer()
+            val bmp = sceneCanvasBitmap
+            if (canvas != null && bmp != null && !bmp.isRecycled) {
+                studioCanvasCompositor.renderFrame(
+                    canvas = canvas,
+                    workspace = workspace,
+                    gameplayBitmap = remoteGameplayBitmap,
+                    audioMeters = ZroAudioEngine.meterState.value,
+                    chatMessages = chatMessages,
+                    privacyShieldActive = false,
+                    forceVerticalSceneOverride = false
+                )
+                uploadBitmapToTexture(sceneCanvasTextureId, bmp)
+                sceneCanvasUploaded = true
+                lastSceneCanvasSignature = sig
+                lastSceneCanvasUploadMs = nowElapsedMs
+            }
+        }
+        if (sceneCanvasUploaded) {
+            draw2DQuad(
+                textureId = sceneCanvasTextureId,
+                mvp = identityMatrix,
+                cropLeft = 0f,
+                cropTop = 0f,
+                cropRight = 0f,
+                cropBottom = 0f,
+                alpha = 1f,
+                chromaEnabled = false,
+                isLumaKey = false,
+                keyR = 0f,
+                keyG = 1f,
+                keyB = 0f,
+                similarity = 0.35f,
+                smoothness = 0.1f,
+                spill = 0.2f
+            )
+        }
+    }
+
+    private fun drawScreen1CanvasWidgetsIfNeeded(
+        workspace: StudioWorkspaceState,
+        nowElapsedMs: Long
+    ) {
+        val layers = workspace.activeScene.layers
+        var hasWidget = false
+        for (i in 0 until layers.size) {
+            val l = layers[i]
+            if (!l.visible) continue
+            if (l.type != LayerSourceType.GAMEPLAY_SCREEN &&
+                l.type != LayerSourceType.BROWSER_WEB &&
+                l.type != LayerSourceType.IMAGE &&
+                l.type != LayerSourceType.LOGO &&
+                l.type != LayerSourceType.BACKGROUND
+            ) {
+                hasWidget = true
+                break
+            }
+        }
+        if (!hasWidget) return
+        val chatMessages = ZroStreamCoordinator.liveChatMessages.value
+        val sig = (workspace.activeSceneSlot.ordinal * 31) +
+            layers.hashCode() +
+            (if (workspace.overlaysGlobalVisible) 131 else 0) +
+            (chatMessages.size * 17)
+        val needsUpload = !sceneCanvasUploaded ||
+            sig != lastSceneCanvasSignature ||
+            (nowElapsedMs - lastSceneCanvasUploadMs) >= 400L
+        if (needsUpload) {
+            val canvas = ensureSceneCanvasBuffer()
+            val bmp = sceneCanvasBitmap
+            if (canvas != null && bmp != null && !bmp.isRecycled) {
+                val drewAny = studioCanvasCompositor.renderCanvasWidgetsOnly(
+                    canvas = canvas,
+                    workspace = workspace,
+                    audioMeters = ZroAudioEngine.meterState.value,
+                    chatMessages = chatMessages
+                )
+                if (drewAny) {
+                    uploadBitmapToTexture(sceneCanvasTextureId, bmp)
+                    sceneCanvasUploaded = true
+                    lastSceneCanvasSignature = sig
+                    lastSceneCanvasUploadMs = nowElapsedMs
+                } else {
+                    sceneCanvasUploaded = false
+                }
+            }
+        }
+        if (sceneCanvasUploaded) {
+            draw2DQuad(
+                textureId = sceneCanvasTextureId,
+                mvp = identityMatrix,
+                cropLeft = 0f,
+                cropTop = 0f,
+                cropRight = 0f,
+                cropBottom = 0f,
+                alpha = 1f,
+                chromaEnabled = false,
+                isLumaKey = false,
+                keyR = 0f,
+                keyG = 1f,
+                keyB = 0f,
+                similarity = 0.35f,
+                smoothness = 0.1f,
+                spill = 0.2f
+            )
+        }
+    }
+
     /**
      * Zero-allocation per-frame GPU composite + monotonic presentation timestamp submit.
      * Must be invoked on the same GL thread that called [initialize].
@@ -431,6 +612,7 @@ class GlLiveStreamCompositor(
     ): Boolean {
         if (!initialized.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return false
         frameCounter++
+        drainPendingEvictions()
 
         if (frameAvailable.getAndSet(false)) {
             runCatching {
@@ -443,8 +625,10 @@ class GlLiveStreamCompositor(
         GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
-        // 1. Privacy Shield or BRB card override (zero-alloc cached texture)
-        if (privacyShieldActive || workspace.brbActive) {
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+
+        // 1. Privacy Shield override (zero-alloc cached texture)
+        if (privacyShieldActive) {
             ensureStatusCardUploaded()
             if (statusCardUploaded) {
                 draw2DQuad(
@@ -465,6 +649,33 @@ class GlLiveStreamCompositor(
                     spill = 0.2f
                 )
             }
+            if (ZroStreamCoordinator.floatingPreviewActive.value &&
+                (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
+            ) {
+                floatingPreviewLastCaptureMs = nowElapsedMs
+                captureFloatingPreviewThumbnail()
+            }
+            return submitFrame(presentationTimeNs)
+        }
+
+        // 2. Non-Gameplay Scenes (Screen 2 • Start, Screen 3 • BRB, Screen 4 • End) or BRB mode:
+        //    Render the exact saved scene layers immediately into live RTMP output + floating Preview!
+        if (workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE || workspace.brbActive) {
+            drawFullSceneViaCanvas(workspace, remoteGameplayBitmap, nowElapsedMs)
+            // Also draw any live WebView overlays placed on Screen 2/3/4
+            val sceneLayers = workspace.activeScene.layers
+            for (i in 0 until sceneLayers.size) {
+                val layer = sceneLayers[i]
+                if (layer.visible && layer.type == LayerSourceType.BROWSER_WEB) {
+                    drawOverlayLayer(layer, nowElapsedMs)
+                }
+            }
+            if (ZroStreamCoordinator.floatingPreviewActive.value &&
+                (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
+            ) {
+                floatingPreviewLastCaptureMs = nowElapsedMs
+                captureFloatingPreviewThumbnail()
+            }
             return submitFrame(presentationTimeNs)
         }
 
@@ -472,7 +683,7 @@ class GlLiveStreamCompositor(
         val layers = activeScene.layers
         var drewGameplay = false
 
-        // 2. Render Gameplay base layer (pure zero-copy OES or 2nd-phone mirrored frame)
+        // 3. Screen 1 Gameplay base layer (pure zero-copy OES or 2nd-phone mirrored frame)
         for (i in 0 until layers.size) {
             val layer = layers[i]
             if (!layer.visible || layer.type != LayerSourceType.GAMEPLAY_SCREEN) continue
@@ -480,7 +691,6 @@ class GlLiveStreamCompositor(
             drawGameplayLayer(layer, remoteGameplayBitmap)
         }
         if (!drewGameplay) {
-            // Even if user hid gameplay layer in a custom scene, keep aspect-locked gameplay if no static BG replaces it
             val hasFullBg = hasVisibleFullBackground(layers)
             if (!hasFullBg) {
                 computeAspectLockMatrix(
@@ -503,8 +713,7 @@ class GlLiveStreamCompositor(
             }
         }
 
-        // 3. Render Studio Overlays (static PNG/image uploaded on change; WebView throttled to 10–15 FPS)
-        val nowElapsedMs = SystemClock.elapsedRealtime()
+        // 4. Render Screen 1 GPU Overlays (static PNG/image uploaded on change; WebView throttled to 10–15 FPS)
         for (i in 0 until layers.size) {
             val layer = layers[i]
             if (!layer.visible) continue
@@ -512,7 +721,10 @@ class GlLiveStreamCompositor(
             drawOverlayLayer(layer, nowElapsedMs)
         }
 
-        // 4. Optional lightweight 4 FPS thumbnail ONLY when Floating Icon Live Preview panel is open
+        // 5. Composite any Screen 1 vector/text/chat/counter/banner widget overlays on top
+        drawScreen1CanvasWidgetsIfNeeded(workspace, nowElapsedMs)
+
+        // 6. Optional lightweight 4 FPS thumbnail ONLY when Floating Icon Live Preview panel is open
         if (ZroStreamCoordinator.floatingPreviewActive.value &&
             (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
         ) {
@@ -951,7 +1163,14 @@ class GlLiveStreamCompositor(
         }
         overlaySlots.clear()
         failedImageKeys.clear()
+        pendingEvictLayerIds.clear()
         statusCardUploaded = false
+        sceneCanvasUploaded = false
+        lastSceneCanvasSignature = 0
+        runCatching { sceneCanvasBitmap?.recycle() }
+        sceneCanvasBitmap = null
+        sceneCanvas = null
+        runCatching { studioCanvasCompositor.release() }
         floatingPreviewReadBuf = null
         runCatching { floatingPreviewFullBitmap?.recycle() }
         floatingPreviewFullBitmap = null

@@ -985,6 +985,7 @@ object WebLayerManager {
                     }
 
                     override fun onPageFinished(view: WebView?, loadedUrl: String?) {
+                        runCatching { CookieManager.getInstance().flush() }
                         entry.stateFlow.value = entry.stateFlow.value.copy(
                             isLoading = false,
                             loadProgress = 100

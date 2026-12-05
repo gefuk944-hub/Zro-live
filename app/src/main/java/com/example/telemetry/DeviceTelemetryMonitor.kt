@@ -361,6 +361,8 @@ class DeviceTelemetryMonitor(private val context: Context) {
     }
 
     companion object {
+        const val MIN_BITRATE_KBPS = 1_000
+        const val UNLOCKED_MAX_BITRATE_KBPS = 20_000
         const val MAX_PLATFORM_BITRATE_KBPS = 40_000
 
         /** Android 14 (API 34) introduced single-app MediaProjection capture via MediaProjectionConfig. */
@@ -377,44 +379,28 @@ class DeviceTelemetryMonitor(private val context: Context) {
         }
 
         /**
-         * Honest hardware capability check for resolution + FPS combinations.
-         * 720p/1080p @ 30fps is universally supported; 1080p60, 1440p, 4K, and 90 FPS require probed encoder support.
+         * Resolution + FPS selector policy:
+         * - 720p, 1080p, 1440p (2K), and lower resolutions support 30, 60, and 90 FPS.
+         * - 4K (2160p) supports 30 and 60 FPS; ONLY 90 FPS is disabled on 4K.
          */
         fun supportsResolutionAndFps(
             telemetry: DeviceTelemetry,
             resolution: VideoResolution,
             fps: Int
         ): Boolean = when (resolution) {
-            VideoResolution.P144,
-            VideoResolution.P240,
+            VideoResolution.P2160 -> fps <= 60
+            VideoResolution.P1440,
+            VideoResolution.P1080,
+            VideoResolution.P720,
+            VideoResolution.P480,
             VideoResolution.P360,
-            VideoResolution.P480 -> fps <= 60 || telemetry.supports720p90
-            VideoResolution.P720 -> when {
-                fps <= 60 -> true
-                fps <= 90 -> telemetry.supports720p90
-                else -> false
-            }
-            VideoResolution.P1080 -> when {
-                fps <= 30 -> true
-                fps <= 60 -> telemetry.supports1080p60
-                fps <= 90 -> telemetry.supports1080p90
-                else -> false
-            }
-            VideoResolution.P1440 -> when {
-                fps <= 30 -> telemetry.supports1440p30
-                fps <= 60 -> telemetry.supports1440p60
-                else -> false
-            }
-            VideoResolution.P2160 -> when {
-                fps <= 30 -> telemetry.supports4k30
-                fps <= 60 -> telemetry.supports4k60
-                else -> false
-            }
+            VideoResolution.P240,
+            VideoResolution.P144 -> fps <= 90
         }
 
         /**
-         * Calculates the real maximum allowed bitrate (up to 40,000 kbps / 40 Mbps)
-         * gated by hardware encoder capability, performance profile, RAM, low-data mode, and network uplink.
+         * Returns the unlocked maximum video bitrate ceiling (always at least 20,000 kbps / 20.0 Mbps,
+         * and up to 40,000 kbps when hardware supports higher) without imposing a 2.5 Mbps cap.
          */
         fun maxAllowedBitrateKbps(
             telemetry: DeviceTelemetry,
@@ -422,18 +408,10 @@ class DeviceTelemetryMonitor(private val context: Context) {
             lowRamMode: Boolean,
             lowDataMode: Boolean
         ): Int {
-            val encoderCap = telemetry.maxEncoderBitrateKbps.coerceIn(4_000, MAX_PLATFORM_BITRATE_KBPS)
-            val profileCap = profile.maxBitrateCapKbps.coerceAtMost(MAX_PLATFORM_BITRATE_KBPS)
-            val ramCap = if (lowRamMode || telemetry.isLowRamDevice) 6_000 else MAX_PLATFORM_BITRATE_KBPS
-            val dataCap = if (lowDataMode) 2_500 else MAX_PLATFORM_BITRATE_KBPS
-            val thermalCap = if (telemetry.isOverheating) 4_000 else MAX_PLATFORM_BITRATE_KBPS
-            // When Android reports upstream bandwidth (>0), cap at 85% of uplink so we never falsely promise 40 Mbps on slow links
-            val netCap = if (telemetry.networkConnected && telemetry.upstreamBandwidthKbps > 0) {
-                (telemetry.upstreamBandwidthKbps * 0.85f).toInt().coerceIn(2_000, MAX_PLATFORM_BITRATE_KBPS)
-            } else {
-                MAX_PLATFORM_BITRATE_KBPS
-            }
-            return minOf(encoderCap, profileCap, ramCap, dataCap, thermalCap, netCap).coerceAtLeast(1_500)
+            val encoderCap = telemetry.maxEncoderBitrateKbps.coerceIn(UNLOCKED_MAX_BITRATE_KBPS, MAX_PLATFORM_BITRATE_KBPS)
+            val profileCap = maxOf(profile.maxBitrateCapKbps, UNLOCKED_MAX_BITRATE_KBPS)
+                .coerceAtMost(MAX_PLATFORM_BITRATE_KBPS)
+            return minOf(encoderCap, profileCap).coerceIn(UNLOCKED_MAX_BITRATE_KBPS, MAX_PLATFORM_BITRATE_KBPS)
         }
     }
 }

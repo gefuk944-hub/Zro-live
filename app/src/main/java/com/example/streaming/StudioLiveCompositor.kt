@@ -147,6 +147,54 @@ class StudioLiveCompositor(private val context: Context) {
         }
     }
 
+    /**
+     * Renders ONLY non-OES / non-static-image / non-WebView studio widget layers (e.g. TEXT,
+     * CHAT_OVERLAY, SUBSCRIBER_COUNTER, BANNERS, DECORATIVE_FRAME, AUDIO_VISUALIZER) onto a
+     * transparent canvas so [GlLiveStreamCompositor] can composite them cleanly over GPU gameplay.
+     */
+    fun renderCanvasWidgetsOnly(
+        canvas: Canvas,
+        workspace: StudioWorkspaceState,
+        audioMeters: AudioMeterState = AudioMeterState(),
+        chatMessages: List<YouTubeChatMessage> = emptyList()
+    ): Boolean {
+        val cw = canvas.width.toFloat()
+        val ch = canvas.height.toFloat()
+        if (cw <= 0f || ch <= 0f) return false
+
+        val sortedLayers = workspace.activeScene.layers.sortedBy { it.zIndex }
+        var drewAny = false
+        canvas.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR)
+        for (layer in sortedLayers) {
+            if (!layer.visible) continue
+            if (layer.type == LayerSourceType.GAMEPLAY_SCREEN ||
+                layer.type == LayerSourceType.BROWSER_WEB ||
+                layer.type == LayerSourceType.IMAGE ||
+                layer.type == LayerSourceType.LOGO ||
+                layer.type == LayerSourceType.BACKGROUND
+            ) {
+                continue
+            }
+            val isOverlayLayer = layer.type != LayerSourceType.STARTING_SOON &&
+                layer.type != LayerSourceType.BRB_BANNER &&
+                layer.type != LayerSourceType.ENDING_BANNER
+            if (!workspace.overlaysGlobalVisible && isOverlayLayer) continue
+
+            drawLayer(
+                canvas = canvas,
+                cw = cw,
+                ch = ch,
+                layer = layer,
+                workspace = workspace,
+                gameplayBitmap = null,
+                audioMeters = audioMeters,
+                chatMessages = chatMessages
+            )
+            drewAny = true
+        }
+        return drewAny
+    }
+
     private fun drawLayer(
         canvas: Canvas,
         cw: Float,
@@ -772,6 +820,23 @@ class StudioLiveCompositor(private val context: Context) {
             failedKeys.add(key)
         }
         return bmp
+    }
+
+    /**
+     * Immediately releases cached bitmaps and keyed frames associated with a deleted or replaced layer.
+     */
+    fun evictLayer(layerId: String, mediaUri: String? = null) {
+        cachedKeyedWebFrames.remove(layerId)?.let { entry ->
+            if (!entry.bitmap.isRecycled) runCatching { entry.bitmap.recycle() }
+        }
+        lastWebRefreshMs.remove(layerId)
+        if (!mediaUri.isNullOrBlank()) {
+            bitmapCache.remove("uri:$mediaUri")
+            failedKeys.removeAll { it.contains(mediaUri) }
+        } else {
+            bitmapCache.evictAll()
+            failedKeys.clear()
+        }
     }
 
     /**

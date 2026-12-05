@@ -283,6 +283,14 @@ class StreamingForegroundService : Service() {
                 }
             }
         }
+        serviceScope.launch {
+            ZroStreamCoordinator.evictedLayerIds.collect { (layerId, mediaUri) ->
+                glCompositor?.evictLayerTexture(layerId)
+                if (::liveCompositor.isInitialized) {
+                    liveCompositor.evictLayer(layerId, mediaUri)
+                }
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -333,8 +341,12 @@ class StreamingForegroundService : Service() {
             ACTION_SWITCH_SCENE -> {
                 val raw = intent.getStringExtra(EXTRA_SCENE_SLOT)
                 val slot = SceneSlot.fromName(raw)
-                // Switch active OBS scene immediately in background without opening MainActivity
-                if (ZroStreamCoordinator.activeStudioWorkspace.value.activeSceneSlot != slot) {
+                // Switch active OBS scene immediately inside ForegroundService so Screen 1-4 updates
+                // live RTMP video output + floating Preview even when MainActivity is in background.
+                val currentWs = ZroStreamCoordinator.activeStudioWorkspace.value
+                if (currentWs.activeSceneSlot != slot) {
+                    val nextWs = com.example.studio.StudioWorkspaceReducer.switchScene(currentWs, slot)
+                    ZroStreamCoordinator.updateStudioWorkspace(nextWs)
                     ZroStreamCoordinator.requestSwitchScene(null, slot)
                 }
                 if (isStreaming.get()) {
@@ -621,9 +633,8 @@ class StreamingForegroundService : Service() {
         activeSessionVisibility = settings.visibility.name
         activeSessionResolutionLabel = settings.resolution.shortLabel
         activeSessionFps = when {
-            perf.profile == PerformanceProfile.BATTERY_SAVER || perf.lowRamMode || settings.lowDataMode || devSnapshot.isOverheating ->
-                minOf(settings.fps, 30)
-            settings.fps >= 90 && !devSnapshot.supports90Fps -> 60
+            settings.resolution == com.example.data.model.VideoResolution.P2160 -> settings.fps.coerceIn(15, 60)
+            devSnapshot.isOverheating -> minOf(settings.fps, 60).coerceAtLeast(30)
             else -> settings.fps.coerceIn(15, 90)
         }
         activeBitrateKbps = effectiveInitialBitrate
@@ -1159,7 +1170,7 @@ class StreamingForegroundService : Service() {
                 context = applicationContext,
                 outputWidth = width,
                 outputHeight = height,
-                targetFps = activeSessionFps.coerceIn(15, 60),
+                targetFps = activeSessionFps.coerceIn(15, 90),
                 lockLandscape16x9 = lockLandscape16x9
             )
             val glReady = compositor.initialize(primarySurface, glHandler)
@@ -1186,9 +1197,9 @@ class StreamingForegroundService : Service() {
                             workspace.brbActive ||
                             workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE
                         val targetFps = if (isStaticScene) {
-                            minOf(activeSessionFps, 12).coerceAtLeast(10)
+                            minOf(activeSessionFps, 15).coerceAtLeast(10)
                         } else {
-                            activeSessionFps.coerceIn(15, 60)
+                            activeSessionFps.coerceIn(15, 90)
                         }
                         val frameIntervalNs = 1_000_000_000L / targetFps
 
@@ -1245,8 +1256,8 @@ class StreamingForegroundService : Service() {
             while (isActive && isStreaming.get()) {
                 val frameStartMs = System.currentTimeMillis()
                 val workspace = ZroStreamCoordinator.activeStudioWorkspace.value
-                val effectiveFps = activeSessionFps.coerceIn(15, 60)
-                val targetIntervalMs = (1000L / effectiveFps).coerceAtLeast(16L)
+                val effectiveFps = activeSessionFps.coerceIn(15, 90)
+                val targetIntervalMs = (1000L / effectiveFps).coerceAtLeast(10L)
 
                 if (!isPaused.get()) {
                     val meters = ZroAudioEngine.meterState.value
@@ -2137,8 +2148,8 @@ class StreamingForegroundService : Service() {
             perf.profile,
             perf.lowRamMode,
             streamCfg.lowDataMode
-        ).coerceAtLeast(1500)
-        val clamped = requestedKbps.coerceIn(1000, maxSafe)
+        ).coerceAtLeast(DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS)
+        val clamped = requestedKbps.coerceIn(DeviceTelemetryMonitor.MIN_BITRATE_KBPS, maxSafe)
         selectedTargetBitrateKbps = clamped
 
         if (!isStreaming.get() || videoEncoder == null) {

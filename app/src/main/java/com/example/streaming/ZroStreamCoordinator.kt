@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.view.Surface
+import com.example.chat.LiveStreamStats
 import com.example.data.model.AudioSettings
 import com.example.data.model.CaptureMode
 import com.example.data.model.LiveVideoSource
@@ -16,6 +17,7 @@ import com.example.data.model.StreamSettings
 import com.example.data.model.YouTubeChatMessage
 import com.example.studio.SceneSlot
 import com.example.studio.StudioWorkspaceState
+import com.example.telemetry.DeviceTelemetryMonitor
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -51,6 +53,10 @@ object ZroStreamCoordinator {
     private val _detectedLiveVideoId = MutableStateFlow("")
     val detectedLiveVideoId: StateFlow<String> = _detectedLiveVideoId.asStateFlow()
 
+    /** Real YouTube concurrent watching & like counts for the active videoId (never simulated). */
+    private val _liveStreamStats = MutableStateFlow(LiveStreamStats())
+    val liveStreamStats: StateFlow<LiveStreamStats> = _liveStreamStats.asStateFlow()
+
     private val _activeVoiceRoomName = MutableStateFlow<String?>(null)
     val activeVoiceRoomName: StateFlow<String?> = _activeVoiceRoomName.asStateFlow()
 
@@ -84,6 +90,9 @@ object ZroStreamCoordinator {
 
     private val _overlayDismissedByUserEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
     val overlayDismissedByUserEvents: SharedFlow<Unit> = _overlayDismissedByUserEvents.asSharedFlow()
+
+    private val _evictedLayerIds = MutableSharedFlow<Pair<String, String?>>(extraBufferCapacity = 16)
+    val evictedLayerIds: SharedFlow<Pair<String, String?>> = _evictedLayerIds.asSharedFlow()
 
     private val _streamStopCallback = MutableSharedFlow<StreamFinalStats>(extraBufferCapacity = 4)
     val streamStopCallback: SharedFlow<StreamFinalStats> = _streamStopCallback.asSharedFlow()
@@ -148,6 +157,20 @@ object ZroStreamCoordinator {
         val clean = videoId.trim()
         if (clean.isNotBlank() && _detectedLiveVideoId.value != clean) {
             _detectedLiveVideoId.value = clean
+        }
+    }
+
+    fun updateLiveStreamStats(stats: LiveStreamStats) {
+        _liveStreamStats.value = stats
+    }
+
+    fun resetLiveStreamStats() {
+        _liveStreamStats.value = LiveStreamStats()
+    }
+
+    fun notifyLayerEvicted(layerId: String, mediaUri: String? = null) {
+        if (layerId.isNotBlank()) {
+            _evictedLayerIds.tryEmit(layerId to mediaUri)
         }
     }
 
@@ -248,7 +271,10 @@ object ZroStreamCoordinator {
     }
 
     fun requestUpdateLiveBitrate(context: Context, bitrateKbps: Int) {
-        val safeKbps = bitrateKbps.coerceIn(1000, 12000)
+        val safeKbps = bitrateKbps.coerceIn(
+            DeviceTelemetryMonitor.MIN_BITRATE_KBPS,
+            DeviceTelemetryMonitor.MAX_PLATFORM_BITRATE_KBPS
+        )
         _telemetry.update { prev ->
             prev.copy(
                 selectedBitrateKbps = safeKbps,
@@ -337,6 +363,7 @@ object ZroStreamCoordinator {
         releaseCaptureLock()
         clearPendingMediaProjection()
         _localCapturedFrame.value = null
+        resetLiveStreamStats()
         val prevTemp = _telemetry.value.deviceTempCelsius
         val prevThermal = _telemetry.value.thermalLabel
         val prevScene = _activeStudioWorkspace.value.activeScene.name

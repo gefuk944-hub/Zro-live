@@ -354,6 +354,8 @@ class ZroMainViewModel(
                 _studioState.value = loaded
                 ZroStreamCoordinator.updateStudioWorkspace(loaded)
             }
+            // Auto-clean orphaned leftover studio media files on app launch to prevent storage bloat
+            runOrphanedMediaCleanup(loaded)
         }
 
         // Sync scene switches triggered from Persistent Notification or Floating Overlay (Screen 1-4)
@@ -380,15 +382,8 @@ class ZroMainViewModel(
             }
         }
 
-        // Sync Settings toggle cleanly when user drags floating bubble onto the bottom-center Cancel (X) target
-        viewModelScope.launch {
-            ZroStreamCoordinator.overlayDismissedByUserEvents.collect {
-                val curOverlay = settings.value.overlay
-                if (curOverlay.enabled) {
-                    settingsStore.saveOverlaySettings(curOverlay.copy(enabled = false))
-                }
-            }
-        }
+        // Intentionally keep App Settings `Floating Icon` toggle permanently ON even if the user
+        // closes the bubble via the Cancel (X) drop target so START LIVE always auto-shows it again.
 
         // Auto-switch live video source between Phone 1 full screen and connected 2nd Phone screen (Auto Solo Mode)
         // AND auto-restore saved layout when the authorized gameplay phone connects
@@ -1271,8 +1266,14 @@ class ZroMainViewModel(
                 appContext.startService(svcIntent)
             }
 
-            if (settings.value.overlay.enabled && Settings.canDrawOverlays(appContext)) {
+            if (Settings.canDrawOverlays(appContext) && settings.value.overlay.enabled) {
                 startOrRefreshOverlay()
+            }
+            // Automatically open Studio Control as soon as Start Live launches
+            val isRemoteSecondPhoneControl = dualTelemetry.value.linkState == DualLinkState.CONNECTED &&
+                dualTelemetry.value.role == DualPhoneRole.PHONE2_STUDIO
+            if (!isRemoteSecondPhoneControl) {
+                ZroStreamCoordinator.emitNavEvent(ZroStreamCoordinator.DeepLinkTarget.LIVE_CONTROLS)
             }
         }
     }
@@ -1996,6 +1997,7 @@ class ZroMainViewModel(
             showMessage("Unlock '${target.name}' before replacing its source.")
             return
         }
+        val oldUri = target.mediaUri
         viewModelScope.launch {
             val imported = withContext(Dispatchers.IO) {
                 StudioMediaStore.importMediaToAppStorage(appContext, uri, isVideoHint = isVideoHint).getOrNull()
@@ -2014,6 +2016,16 @@ class ZroMainViewModel(
                 isVideo = isVideo
             )
             commitStudioState(next)
+            ZroStreamCoordinator.notifyLayerEvicted(layerId, oldUri)
+            com.example.ui.components.StudioImageLoaderProvider.clearMemoryCache()
+            if (!oldUri.isNullOrBlank() && oldUri != finalUri) {
+                withContext(Dispatchers.IO) {
+                    val referenced = collectAllReferencedMediaUris(next)
+                    if (oldUri !in referenced) {
+                        StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                    }
+                }
+            }
             showMessage("Replaced source for '${target.name}'.")
         }
     }
@@ -2155,6 +2167,35 @@ class ZroMainViewModel(
             if (snapshot.autoRestoreLastLayout) {
                 settingsStore.saveAuthorizedDeviceLayout(snapshot, mode)
             }
+            runOrphanedMediaCleanup(snapshot)
+        }
+    }
+
+    private suspend fun collectAllReferencedMediaUris(
+        currentWorkspace: StudioWorkspaceState = _studioState.value
+    ): Set<String> {
+        val referenced = HashSet<String>()
+        fun addWorkspaceUris(ws: StudioWorkspaceState) {
+            ws.scenes.values.forEach { scene ->
+                scene.layers.forEach { layer ->
+                    layer.mediaUri?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+                }
+            }
+        }
+        addWorkspaceUris(currentWorkspace)
+        LiveBroadcastMode.entries.forEach { mode ->
+            runCatching { addWorkspaceUris(settingsStore.loadStudioWorkspaceForMode(mode)) }
+        }
+        settings.value.overlay.customLogoUri?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
+        return referenced
+    }
+
+    private suspend fun runOrphanedMediaCleanup(
+        currentWorkspace: StudioWorkspaceState = _studioState.value
+    ) {
+        runCatching {
+            val referenced = collectAllReferencedMediaUris(currentWorkspace)
+            StudioMediaStore.cleanupOrphanedMediaFiles(appContext, referenced)
         }
     }
 
@@ -2356,16 +2397,17 @@ class ZroMainViewModel(
         }
         val next = StudioWorkspaceReducer.deleteLayer(cur, layerId)
         commitStudioState(next)
+        val removedUri = target?.mediaUri
+        // Immediately destroy WebView (if browser layer) and evict OpenGL/Bitmap textures
         if (target?.type == LayerSourceType.BROWSER_WEB) {
             WebLayerManager.releaseLayer(layerId)
         }
-        val removedUri = target?.mediaUri
+        ZroStreamCoordinator.notifyLayerEvicted(layerId, removedUri)
+        com.example.ui.components.StudioImageLoaderProvider.clearMemoryCache()
         if (!removedUri.isNullOrBlank()) {
-            val stillReferenced = next.scenes.values.any { scene ->
-                scene.layers.any { it.mediaUri == removedUri }
-            }
-            if (!stillReferenced) {
-                viewModelScope.launch(Dispatchers.IO) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val referenced = collectAllReferencedMediaUris(next)
+                if (removedUri !in referenced) {
                     StudioMediaStore.deleteIfAppManaged(appContext, removedUri)
                 }
             }

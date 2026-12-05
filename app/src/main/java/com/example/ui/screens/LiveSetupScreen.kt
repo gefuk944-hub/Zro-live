@@ -791,7 +791,7 @@ fun LiveSetupScreen(
                 }
             }
 
-            // 3. Video Quality (720p / 1080p / 1440p / 4K • 30 / 60 / 90 FPS • up to 40 Mbps where hardware supports)
+            // 3. Video Quality (720p / 1080p / 1440p / 4K • 30 / 60 / 90 FPS • 1.0–20.0+ Mbps unlocked)
             item {
                 val maxSupportedBitrate = remember(deviceTelemetry, streamSettings.lowDataMode) {
                     DeviceTelemetryMonitor.maxAllowedBitrateKbps(
@@ -799,7 +799,7 @@ fun LiveSetupScreen(
                         profile = PerformanceProfile.PERFORMANCE,
                         lowRamMode = deviceTelemetry.isLowRamDevice,
                         lowDataMode = streamSettings.lowDataMode
-                    ).coerceIn(2500, 40_000)
+                    ).coerceIn(DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS, DeviceTelemetryMonitor.MAX_PLATFORM_BITRATE_KBPS)
                 }
                 GlassCard {
                     SectionHeader(
@@ -868,6 +868,8 @@ fun LiveSetupScreen(
                                 onClick = {
                                     val safeFps = if (DeviceTelemetryMonitor.supportsResolutionAndFps(deviceTelemetry, res, streamSettings.fps)) {
                                         streamSettings.fps
+                                    } else if (DeviceTelemetryMonitor.supportsResolutionAndFps(deviceTelemetry, res, 60)) {
+                                        60
                                     } else {
                                         30
                                     }
@@ -907,7 +909,7 @@ fun LiveSetupScreen(
                                 onClick = { onUpdateStreamSettings(streamSettings.copy(fps = fps)) },
                                 label = {
                                     Text(
-                                        text = if (fpsSupported) "$fps FPS" else "$fps (N/A)",
+                                        text = if (fpsSupported) "$fps FPS" else "$fps (4K Max 60)",
                                         style = MaterialTheme.typography.labelSmall,
                                         maxLines = 1
                                     )
@@ -928,7 +930,7 @@ fun LiveSetupScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = "Video Bitrate (Max ${"%.1f".format(maxSupportedBitrate / 1000f)} Mbps)",
+                            text = "Video Bitrate (1.0 – ${"%.1f".format(maxSupportedBitrate / 1000f)} Mbps)",
                             style = MaterialTheme.typography.labelMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

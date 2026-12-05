@@ -412,6 +412,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                     )
                 }
                 PendingCapturePurpose.GO_LIVE_DIRECT -> {
+                    subpageStack.clear()
+                    currentTab = ZroNavTab.LIVE
+                    studioSubTab = LiveStudioTab.BROADCAST
                     viewModel.launchBroadcastWithMediaProjection(
                         resultCode = result.resultCode,
                         data = data,
@@ -667,6 +670,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                         currentTab = ZroNavTab.DUAL
                     }
                     streamTelemetry.captureActive && ZroStreamCoordinator.isCaptureActive() -> {
+                        subpageStack.clear()
+                        currentTab = ZroNavTab.LIVE
+                        studioSubTab = LiveStudioTab.BROADCAST
                         viewModel.startBroadcastFromExistingCapture()
                     }
                     else -> {

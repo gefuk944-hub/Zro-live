@@ -20,13 +20,14 @@ import kotlin.math.sqrt
  *   voice gate with hysteresis so word starts and endings stay natural without harsh clipping
  * - Adjustable Microphone Sensitivity, Voice Isolation Strength, Ambient Noise Reduction & Voice Gate threshold
  */
-class VoiceDspProcessor(private val sampleRate: Int = 44100) {
+class VoiceDspProcessor(private val sampleRate: Int = 48_000) {
 
-    // 1st-order high-pass filter state (variable wind/rumble cut)
+    // 1st-order high-pass filter state (80 Hz baseline broadcast rumble cut, rising up to 220 Hz for wind cut)
     private var hpfPrevInput = 0f
     private var hpfPrevOutput = 0f
 
-    // Vocal presence emphasis state (1st-order pre-emphasis)
+    // Warm vocal body low-pass state (~260 Hz) + presence pre-emphasis state (~3.5 kHz)
+    private var warmthLpState = 0f
     private var clarityPrev = 0f
 
     // Adaptive noise floor (RMS in 0..1 linear scale)
@@ -121,16 +122,17 @@ class VoiceDspProcessor(private val sampleRate: Int = 44100) {
             )
         }
 
-        // 4. Smooth Attack / Hold / Release Voice Gate (with Close Voice Focus tuning)
+        // 4. Smooth Attack / Hold / Release Adaptive Voice Gate (with Close Voice Focus tuning)
         val frameDb = linearToDb(frameRms)
         val closeFocus = settings.closeVoiceFocusEnabled
-        // Close Voice Focus raises the gate threshold gently (~ +5 dB) & favors stronger direct voice energy
-        // while keeping a ~180 ms hold tail (8 frames @ 23ms) so word endings are never chopped off.
-        val openThresholdDb = if (closeFocus) {
+        val adaptiveFloorDb = linearToDb(noiseFloorRms)
+        val baseOpenThresholdDb = if (closeFocus) {
             (settings.noiseGateThresholdDb + 5f).coerceIn(-44f, -18f)
         } else {
             settings.noiseGateThresholdDb
         }
+        // Adaptive threshold rises slightly above steady room/fan floor so constant fan noise stays gated
+        val openThresholdDb = max(baseOpenThresholdDb, (adaptiveFloorDb + 6f).coerceAtMost(-22f))
         val closeThresholdDb = openThresholdDb - 4.5f // Hysteresis prevents rapid chatter on syllables
 
         val gateActive = settings.noiseGateEnabled || closeFocus || settings.noiseCancellationLevel == NoiseCancellationLevel.VOICE_ONLY
@@ -158,25 +160,29 @@ class VoiceDspProcessor(private val sampleRate: Int = 44100) {
         val targetCombinedGain = (ncAttenuation * gateTarget).coerceIn(0f, 1.0f)
         val micDrive = settings.micVolume.coerceIn(0f, 1.5f) * sensitivity * 1.15f
 
-        // Variable Wind Noise Reduction HPF: cutoff scales smoothly from 75 Hz to 220 Hz with windReductionStrength
-        val windStrength = settings.windReductionStrength.coerceIn(0f, 1f)
-        val applyHpf = settings.windNoiseReduction && windStrength > 0.02f
-        val hpfAlpha = if (applyHpf) {
-            val cutoffHz = 75f + windStrength * 145f
+        // Always engage at least an 80 Hz broadcast high-pass rumble cut (scales up to 220 Hz with wind reduction)
+        val windStrength = if (settings.windNoiseReduction) settings.windReductionStrength.coerceIn(0f, 1f) else 0f
+        val cutoffHz = (80f + windStrength * 140f).coerceIn(80f, 220f)
+        val hpfAlpha = run {
             val rc = 1f / (2f * Math.PI.toFloat() * cutoffHz)
-            val dt = 1f / sampleRate
+            val dt = 1f / sampleRate.coerceAtLeast(8000)
             rc / (rc + dt)
-        } else {
-            1f
         }
 
-        // Gentle vocal presence emphasis (boosted slightly in Close Voice Focus; skipped in lightweightMode)
+        // Warm broadcast vocal clarity boost (gentle ~240 Hz warmth body + ~3.5 kHz presence; zero-alloc)
         val applyClarity = (settings.voiceClarityEnhancement || closeFocus) && !lightweightMode
-        val clarityMix = if (closeFocus) 0.22f else 0.15f
+        val presenceMix = if (closeFocus) 0.22f else 0.16f
+        val warmthMix = if (closeFocus) 0.14f else 0.10f
+        val warmthAlpha = run {
+            val rc = 1f / (2f * Math.PI.toFloat() * 240f)
+            val dt = 1f / sampleRate.coerceAtLeast(8000)
+            dt / (rc + dt)
+        }
 
         var outSumSq = 0f
         var localHpfIn = hpfPrevInput
         var localHpfOut = hpfPrevOutput
+        var localWarmth = warmthLpState
         var localClarity = clarityPrev
         var localGate = gateGain
 
@@ -190,23 +196,26 @@ class VoiceDspProcessor(private val sampleRate: Int = 44100) {
         for (i in 0 until count) {
             var x = samples[i] * INV_32768
 
-            if (applyHpf) {
-                val y = hpfAlpha * (localHpfOut + x - localHpfIn)
-                localHpfIn = x
-                localHpfOut = y
-                x = y
-            }
+            // 1. 80 Hz+ High-Pass Rumble Cut (removes handling thumps, AC hum, fan low-end)
+            val y = hpfAlpha * (localHpfOut + x - localHpfIn)
+            localHpfIn = x
+            localHpfOut = y
+            x = y
 
+            // 2. Warm Broadcast Vocal Clarity Boost (body warmth + crisp consonant presence)
             if (applyClarity) {
+                localWarmth += warmthAlpha * (x - localWarmth)
                 val high = x - 0.72f * localClarity
                 localClarity = x
-                x += clarityMix * high
+                x += warmthMix * localWarmth + presenceMix * high
             }
 
+            // 3. Adaptive Gate & Noise Suppression Ramp
             if (i < rampSamples) {
                 localGate += gainStep
             }
 
+            // 4. Gain Stage + Soft Limiter
             val driven = x * localGate * micDrive
             val limited = fastSoftClip(driven)
             samples[i] = (limited * 32767f).toInt().toShort()
@@ -218,6 +227,7 @@ class VoiceDspProcessor(private val sampleRate: Int = 44100) {
 
         hpfPrevInput = localHpfIn
         hpfPrevOutput = localHpfOut
+        warmthLpState = localWarmth
         clarityPrev = localClarity
         gateGain = targetCombinedGain
 

@@ -287,10 +287,12 @@ object ZroAudioEngine {
     }
 
     /**
-     * Ordered microphone AudioSource fallback cascade that avoids `VOICE_COMMUNICATION`
-     * so Android does not mute the stream mic when BGMI's in-game squad voice chat is active.
+     * Ordered microphone AudioSource cascade prioritizing `VOICE_COMMUNICATION` (48 kHz)
+     * so Android's hardware AcousticEchoCanceler (AEC), NoiseSuppressor (NS), and AutomaticGainControl (AGC)
+     * engage cleanly for broadcast-grade speech with echo & fan noise rejection.
      */
     fun preferredMicAudioSources(): IntArray = intArrayOf(
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
         MediaRecorder.AudioSource.VOICE_RECOGNITION,
         MediaRecorder.AudioSource.CAMCORDER,
         MediaRecorder.AudioSource.MIC
@@ -309,7 +311,7 @@ object ZroAudioEngine {
                 )
             }.getOrNull() ?: continue
             if (candidate.state == AudioRecord.STATE_INITIALIZED) {
-                Log.i(TAG, "Mic AudioRecord initialized with BGMI-safe audio source=$source")
+                Log.i(TAG, "Mic AudioRecord initialized with broadcast voice source=$source @ ${SAMPLE_RATE}Hz")
                 return candidate
             }
             runCatching { candidate.release() }

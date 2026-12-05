@@ -205,19 +205,68 @@ object StudioMediaStore {
     }
 
     /**
-     * Deletes an app-private imported media file safely if it lives strictly inside studio_media/.
+     * Deletes an app-private imported media file safely if it lives inside `filesDir/studio_media/`
+     * or `cacheDir/`. Never deletes external gallery files.
      */
-    fun deleteIfAppManaged(context: Context, uriString: String?) {
-        if (uriString.isNullOrBlank()) return
-        runCatching {
-            val uri = Uri.parse(uriString)
-            if (uri.scheme != "file") return
-            val path = uri.path ?: return
-            val baseDir = File(context.filesDir, MEDIA_DIR_NAME).canonicalFile
-            val target = File(path).canonicalFile
-            if (target.path.startsWith(baseDir.path + File.separator) && target.exists()) {
+    fun deleteIfAppManaged(context: Context, uriString: String?): Boolean {
+        if (uriString.isNullOrBlank()) return false
+        return runCatching {
+            val rawPath = resolveLocalFilePath(uriString) ?: return false
+            val target = File(rawPath).canonicalFile
+            if (!target.exists() || !target.isFile) return false
+            val mediaBase = File(context.filesDir, MEDIA_DIR_NAME).canonicalFile
+            val cacheBase = context.cacheDir.canonicalFile
+            val insideMedia = target.path.startsWith(mediaBase.path + File.separator)
+            val insideCache = target.path.startsWith(cacheBase.path + File.separator)
+            if (insideMedia || insideCache) {
                 target.delete()
+            } else {
+                false
             }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Scans `filesDir/studio_media/` and deletes any leftover media files not referenced by any
+     * saved scene/layer (or custom floating logo). Returns the number of orphaned files deleted.
+     */
+    fun cleanupOrphanedMediaFiles(
+        context: Context,
+        referencedUris: Set<String>
+    ): Int {
+        return runCatching {
+            val mediaDir = File(context.filesDir, MEDIA_DIR_NAME)
+            if (!mediaDir.exists() || !mediaDir.isDirectory) return 0
+            val canonicalReferenced = HashSet<String>(referencedUris.size)
+            referencedUris.forEach { uriStr ->
+                val p = resolveLocalFilePath(uriStr)
+                if (!p.isNullOrBlank()) {
+                    runCatching { File(p).canonicalPath }.getOrNull()?.let { canonicalReferenced.add(it) }
+                }
+            }
+            var deletedCount = 0
+            mediaDir.listFiles()?.forEach { file ->
+                if (file.isFile) {
+                    val canonical = runCatching { file.canonicalPath }.getOrNull()
+                    if (canonical != null && canonical !in canonicalReferenced) {
+                        if (file.delete()) {
+                            deletedCount++
+                        }
+                    }
+                }
+            }
+            deletedCount
+        }.getOrDefault(0)
+    }
+
+    private fun resolveLocalFilePath(uriString: String): String? {
+        val trimmed = uriString.trim()
+        if (trimmed.isEmpty()) return null
+        val uri = Uri.parse(trimmed)
+        return when {
+            uri.scheme == "file" -> uri.path
+            uri.scheme.isNullOrBlank() && trimmed.startsWith("/") -> trimmed
+            else -> null
         }
     }
 }

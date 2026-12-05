@@ -1097,7 +1097,7 @@ private fun BroadcastTabContent(
             }
         }
 
-        // Video Quality & Manual Controls (720p / 1080p / 1440p / 4K • 30 / 60 / 90 FPS • up to 40 Mbps where supported)
+        // Video Quality & Manual Controls (720p / 1080p / 1440p / 4K • 30 / 60 / 90 FPS • 1.0–20.0+ Mbps unlocked)
         item {
             val maxBitrateKbps = remember(deviceTelemetry, performanceSettings.profile, performanceSettings.lowRamMode, streamSettings.lowDataMode) {
                 DeviceTelemetryMonitor.maxAllowedBitrateKbps(
@@ -1105,7 +1105,7 @@ private fun BroadcastTabContent(
                     profile = performanceSettings.profile,
                     lowRamMode = performanceSettings.lowRamMode || deviceTelemetry.isLowRamDevice,
                     lowDataMode = streamSettings.lowDataMode
-                ).coerceIn(2500, 40_000)
+                ).coerceIn(DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS, DeviceTelemetryMonitor.MAX_PLATFORM_BITRATE_KBPS)
             }
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 SectionHeader(
@@ -1128,6 +1128,8 @@ private fun BroadcastTabContent(
                             onClick = {
                                 val nextFps = if (DeviceTelemetryMonitor.supportsResolutionAndFps(deviceTelemetry, res, streamSettings.fps)) {
                                     streamSettings.fps
+                                } else if (DeviceTelemetryMonitor.supportsResolutionAndFps(deviceTelemetry, res, 60)) {
+                                    60
                                 } else {
                                     30
                                 }
@@ -1162,7 +1164,7 @@ private fun BroadcastTabContent(
                                     streamSettings.copy(preset = StreamPreset.CUSTOM, fps = fpsOpt)
                                 )
                             },
-                            label = { Text("$fpsOpt FPS${if (!supported) " (N/A)" else ""}") }
+                            label = { Text("$fpsOpt FPS${if (!supported) " (4K Max 60)" else ""}") }
                         )
                     }
                 }
