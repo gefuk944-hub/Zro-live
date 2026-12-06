@@ -65,12 +65,15 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.streaming.ZroStreamingEngine
 import coil.compose.AsyncImage
 import com.example.data.model.AudioSettings
 import com.example.data.model.DeviceTelemetry
@@ -925,6 +928,9 @@ fun LiveSetupScreen(
                         }
                     }
                     Spacer(modifier = Modifier.height(8.dp))
+                    var customBitrateText by remember(streamSettings.bitrateKbps) {
+                        mutableStateOf(String.format(java.util.Locale.US, "%.1f", streamSettings.bitrateKbps / 1000f))
+                    }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -935,7 +941,7 @@ fun LiveSetupScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "${"%.1f".format(streamSettings.bitrateKbps / 1000f)} Mbps",
+                            text = "${"%.1f".format(streamSettings.bitrateKbps / 1000f)} Mbps (${streamSettings.bitrateKbps} kbps)",
                             style = MaterialTheme.typography.labelMedium,
                             fontFamily = JetBrainsMonoFontFamily,
                             color = Color.White
@@ -950,8 +956,43 @@ fun LiveSetupScreen(
                         },
                         valueRange = 1000f..maxSupportedBitrate.toFloat(),
                         enabled = !isLive,
-                        colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt)
+                        colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt),
+                        modifier = Modifier.testTag("setup_video_bitrate_slider")
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = customBitrateText,
+                            onValueChange = { customBitrateText = it },
+                            label = { Text("Custom Bitrate (Mbps or kbps)") },
+                            placeholder = { Text("e.g. 8.5 or 16000") },
+                            singleLine = true,
+                            enabled = !isLive,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("setup_custom_bitrate_input")
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                val parsed = ZroStreamingEngine.parseCustomBitrateInputKbps(customBitrateText)
+                                if (parsed != null) {
+                                    val clamped = parsed.coerceIn(1000, maxSupportedBitrate)
+                                    onUpdateStreamSettings(streamSettings.copy(bitrateKbps = clamped))
+                                    customBitrateText = String.format(java.util.Locale.US, "%.1f", clamped / 1000f)
+                                }
+                            },
+                            enabled = !isLive,
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                            modifier = Modifier.testTag("setup_custom_bitrate_apply_btn")
+                        ) {
+                            Text("Set", fontFamily = JetBrainsMonoFontFamily)
+                        }
+                    }
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         modifier = Modifier.fillMaxWidth(),

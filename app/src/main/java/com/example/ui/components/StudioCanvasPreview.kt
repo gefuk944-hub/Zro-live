@@ -1,6 +1,11 @@
 package com.example.ui.components
 
+import android.content.Context
 import android.graphics.Bitmap
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.widget.FrameLayout
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -58,6 +63,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -574,48 +580,6 @@ private fun StudioLayerNode(
                     bypassForBeforePreview = bypassGraphicAdjustment
                 )
                 .then(if (selectionBorder != null) Modifier.border(selectionBorder, layerShape) else Modifier)
-                .then(
-                    if (canEdit) {
-                        Modifier.clickable { latestOnSelect() }
-                    } else {
-                        Modifier
-                    }
-                )
-                .then(
-                    if (canEdit) {
-                        Modifier.pointerInput(layer.id, canvasWidthPx, canvasHeightPx) {
-                            detectDragGestures(
-                                onDragStart = {
-                                    dragRawX = latestLayerX
-                                    dragRawY = latestLayerY
-                                    latestOnSelect()
-                                },
-                                onDragEnd = { latestOnDragFinished() },
-                                onDragCancel = { latestOnDragFinished() },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
-                                        localDx = dragAmount.x,
-                                        localDy = dragAmount.y,
-                                        rotationDeg = latestRotationDeg
-                                    )
-                                    val dx = canvasDxPx / canvasWidthPx
-                                    val dy = canvasDyPx / canvasHeightPx
-                                    val moveTo = latestOnMoveTo
-                                    if (moveTo != null) {
-                                        dragRawX += dx
-                                        dragRawY += dy
-                                        moveTo(dragRawX, dragRawY)
-                                    } else {
-                                        latestOnMoveBy(dx, dy)
-                                    }
-                                }
-                            )
-                        }
-                    } else {
-                        Modifier
-                    }
-                )
         ) {
             val hasCrop = layer.cropLeft > 0.001f || layer.cropTop > 0.001f ||
                 layer.cropRight > 0.001f || layer.cropBottom > 0.001f
@@ -664,6 +628,47 @@ private fun StudioLayerNode(
                         onReconnectPeer = onReconnectPeer
                     )
                 }
+            }
+
+            // Transparent top-most edit gesture layer so AndroidView-backed layers (Facecam PreviewView,
+            // Browser WebView, Video) NEVER swallow drag/tap events in Edit Layout mode.
+            // Omitted when locked (strict pass-through) or when Interact Web mode is active.
+            if (canEdit) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { latestOnSelect() }
+                        .pointerInput(layer.id, canvasWidthPx, canvasHeightPx) {
+                            detectDragGestures(
+                                onDragStart = {
+                                    dragRawX = latestLayerX
+                                    dragRawY = latestLayerY
+                                    latestOnSelect()
+                                },
+                                onDragEnd = { latestOnDragFinished() },
+                                onDragCancel = { latestOnDragFinished() },
+                                onDrag = { change, dragAmount ->
+                                    change.consume()
+                                    val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
+                                        localDx = dragAmount.x,
+                                        localDy = dragAmount.y,
+                                        rotationDeg = latestRotationDeg
+                                    )
+                                    val dx = canvasDxPx / canvasWidthPx
+                                    val dy = canvasDyPx / canvasHeightPx
+                                    val moveTo = latestOnMoveTo
+                                    if (moveTo != null) {
+                                        dragRawX += dx
+                                        dragRawY += dy
+                                        moveTo(dragRawX, dragRawY)
+                                    } else {
+                                        latestOnMoveBy(dx, dy)
+                                    }
+                                }
+                            )
+                        }
+                        .testTag("canvas_layer_drag_handle_${layer.id}")
+                )
             }
 
             // Crisp amber indicator along exact visible cropped border when in Crop Mode
@@ -1712,10 +1717,59 @@ private fun BroadcastMotionBackdrop(
 }
 
 /**
+ * Non-touch-intercepting [FrameLayout] wrapper for camera preview surfaces (`PreviewView`,
+ * `TextureView`, `SurfaceView`) so touch/drag events always pass directly to the Compose canvas
+ * gesture layer and Facecam layers can be freely dragged and repositioned anywhere on the stage.
+ */
+class NonTouchInterceptingPreviewContainer(context: Context) : FrameLayout(context) {
+    init {
+        isClickable = false
+        isFocusable = false
+        isFocusableInTouchMode = false
+        isLongClickable = false
+        setOnTouchListener { _, _ -> false }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent?): Boolean = false
+
+    override fun onInterceptTouchEvent(ev: MotionEvent?): Boolean = false
+
+    override fun onTouchEvent(event: MotionEvent?): Boolean = false
+
+    override fun onViewAdded(child: View?) {
+        super.onViewAdded(child)
+        child?.let { disableTouchTree(it) }
+    }
+
+    companion object {
+        fun disableTouchTree(view: View) {
+            view.isClickable = false
+            view.isFocusable = false
+            view.isFocusableInTouchMode = false
+            view.isLongClickable = false
+            view.setOnTouchListener { _, _ -> false }
+            if (view is ViewGroup) {
+                view.setOnHierarchyChangeListener(object : ViewGroup.OnHierarchyChangeListener {
+                    override fun onChildViewAdded(parent: View?, child: View?) {
+                        child?.let { disableTouchTree(it) }
+                    }
+
+                    override fun onChildViewRemoved(parent: View?, child: View?) = Unit
+                })
+                for (i in 0 until view.childCount) {
+                    disableTouchTree(view.getChildAt(i))
+                }
+            }
+        }
+    }
+}
+
+/**
  * Real CameraX PreviewView used ONLY when the user explicitly toggles Camera ON
  * and has granted runtime CAMERA permission. Supports Front, Rear, and External USB/UVC
  * (including DJI Osmo Action/Pocket UVC webcam mode and HDMI-to-USB UVC capture cards).
- * Unbinds cleanly when turned off or disposed.
+ * Uses [NonTouchInterceptingPreviewContainer] and binds CameraX via [LaunchedEffect] (never
+ * inside `AndroidView.update`) so dragging the Facecam layer on canvas is instant and smooth.
  */
 @androidx.annotation.OptIn(androidx.camera.core.ExperimentalLensFacing::class)
 @Composable
@@ -1727,58 +1781,80 @@ fun CameraXFacecamPreview(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val context = androidx.compose.ui.platform.LocalContext.current
+    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            PreviewView(ctx).apply {
-                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                scaleType = if (scaleMode == LayerScaleMode.FIT) PreviewView.ScaleType.FIT_CENTER else PreviewView.ScaleType.FILL_CENTER
+            NonTouchInterceptingPreviewContainer(ctx).apply {
+                val pv = PreviewView(ctx).apply {
+                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                    scaleType = if (scaleMode == LayerScaleMode.FIT) {
+                        PreviewView.ScaleType.FIT_CENTER
+                    } else {
+                        PreviewView.ScaleType.FILL_CENTER
+                    }
+                    layoutParams = FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.MATCH_PARENT,
+                        FrameLayout.LayoutParams.MATCH_PARENT
+                    )
+                }
+                NonTouchInterceptingPreviewContainer.disableTouchTree(pv)
+                addView(pv)
+                previewViewRef = pv
             }
         },
-        update = { previewView ->
-            previewView.scaleType = if (scaleMode == LayerScaleMode.FIT) {
+        update = { container ->
+            val pv = (container.getChildAt(0) as? PreviewView) ?: return@AndroidView
+            val targetScale = if (scaleMode == LayerScaleMode.FIT) {
                 PreviewView.ScaleType.FIT_CENTER
             } else {
                 PreviewView.ScaleType.FILL_CENTER
             }
-            val ctx = previewView.context
-            val providerFuture = ProcessCameraProvider.getInstance(ctx)
-            providerFuture.addListener({
-                runCatching {
-                    val cameraProvider = providerFuture.get()
-                    val preview = Preview.Builder().build().also {
-                        it.surfaceProvider = previewView.surfaceProvider
-                    }
-                    val wantExternal = cameraSourceMode == CameraSourceMode.DJI_USB_UVC ||
-                        cameraSourceMode == CameraSourceMode.EXTERNAL_UVC
-                    val selector = if (wantExternal) {
-                        CameraSelector.Builder()
-                            .addCameraFilter { cameras ->
-                                val external = cameras.filter { cam ->
-                                    cam.lensFacing == CameraSelector.LENS_FACING_EXTERNAL
-                                }
-                                if (external.isNotEmpty()) external else cameras.take(1)
-                            }
-                            .build()
-                    } else if (cameraSourceMode == CameraSourceMode.PHONE2_FRONT || useFront) {
-                        CameraSelector.DEFAULT_FRONT_CAMERA
-                    } else {
-                        CameraSelector.DEFAULT_BACK_CAMERA
-                    }
-                    cameraProvider.unbindAll()
-                    if (cameraProvider.hasCamera(selector)) {
-                        cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
-                    } else {
-                        val fallback = if (useFront) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-                        if (cameraProvider.hasCamera(fallback)) {
-                            cameraProvider.bindToLifecycle(lifecycleOwner, fallback, preview)
-                        }
-                    }
-                }
-            }, ContextCompat.getMainExecutor(ctx))
+            if (pv.scaleType != targetScale) {
+                pv.scaleType = targetScale
+            }
+            NonTouchInterceptingPreviewContainer.disableTouchTree(pv)
         }
     )
+
+    LaunchedEffect(previewViewRef, lifecycleOwner, useFront, cameraSourceMode) {
+        val pv = previewViewRef ?: return@LaunchedEffect
+        val providerFuture = ProcessCameraProvider.getInstance(context)
+        providerFuture.addListener({
+            runCatching {
+                val cameraProvider = providerFuture.get()
+                val preview = Preview.Builder().build().also {
+                    it.surfaceProvider = pv.surfaceProvider
+                }
+                val wantExternal = cameraSourceMode == CameraSourceMode.DJI_USB_UVC ||
+                    cameraSourceMode == CameraSourceMode.EXTERNAL_UVC
+                val selector = if (wantExternal) {
+                    CameraSelector.Builder()
+                        .addCameraFilter { cameras ->
+                            val external = cameras.filter { cam ->
+                                cam.lensFacing == CameraSelector.LENS_FACING_EXTERNAL
+                            }
+                            if (external.isNotEmpty()) external else cameras.take(1)
+                        }
+                        .build()
+                } else if (cameraSourceMode == CameraSourceMode.PHONE2_FRONT || useFront) {
+                    CameraSelector.DEFAULT_FRONT_CAMERA
+                } else {
+                    CameraSelector.DEFAULT_BACK_CAMERA
+                }
+                cameraProvider.unbindAll()
+                if (cameraProvider.hasCamera(selector)) {
+                    cameraProvider.bindToLifecycle(lifecycleOwner, selector, preview)
+                } else {
+                    val fallback = if (useFront) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                    if (cameraProvider.hasCamera(fallback)) {
+                        cameraProvider.bindToLifecycle(lifecycleOwner, fallback, preview)
+                    }
+                }
+            }
+        }, ContextCompat.getMainExecutor(context))
+    }
 
     DisposableEffect(lifecycleOwner, useFront, cameraSourceMode) {
         onDispose {

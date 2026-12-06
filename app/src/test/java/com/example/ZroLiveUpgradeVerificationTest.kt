@@ -543,4 +543,144 @@ class ZroLiveUpgradeVerificationTest {
         src.recycle()
         keyed.recycle()
     }
+
+    // --- 16. Free Custom Bitrate Control up to 20 Mbps (No Lock / No Auto-Reset) ---
+
+    @Test
+    fun customBitrateUpTo20Mbps_parsesEncodesExactAndSurvivesResolutionSwitch() {
+        // Exact user bitrate bps from 1.0 Mbps to 20.0 Mbps (never capped at 2.5 Mbps or 12 Mbps)
+        assertEquals(1_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(1000))
+        assertEquals(8_500_000, ZroStreamingEngine.resolveUserVideoBitrateBps(8500))
+        assertEquals(16_500_000, ZroStreamingEngine.resolveUserVideoBitrateBps(16500))
+        assertEquals(20_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(20000))
+        assertEquals(20_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(25000))
+
+        // Custom bitrate input parses both Mbps ("8.5", "20") and kbps ("14500")
+        assertEquals(8500, ZroStreamingEngine.parseCustomBitrateInputKbps("8.5"))
+        assertEquals(20000, ZroStreamingEngine.parseCustomBitrateInputKbps("20"))
+        assertEquals(14500, ZroStreamingEngine.parseCustomBitrateInputKbps("14500"))
+        assertEquals(1000, ZroStreamingEngine.parseCustomBitrateInputKbps("0.5"))
+        assertNull(ZroStreamingEngine.parseCustomBitrateInputKbps("abc"))
+
+        // Switching resolution across 720p -> 1080p -> 1440p -> 4K NEVER resets user's chosen bitrate
+        var cfg = com.example.data.model.StreamSettings(
+            resolution = VideoResolution.P1080,
+            fps = 60,
+            bitrateKbps = 16500
+        ).withSyncedActiveModePreset()
+        for (res in listOf(VideoResolution.P720, VideoResolution.P1440, VideoResolution.P2160, VideoResolution.P1080)) {
+            cfg = cfg.copy(resolution = res).withSyncedActiveModePreset()
+            assertEquals("Bitrate must never auto-reset on $res", 16500, cfg.bitrateKbps)
+        }
+    }
+
+    // --- 17. Facecam Layer Drag / Move & Non-Intercepting Preview Surface ---
+
+    @Test
+    fun facecamLayer_movesFreelyAndPreviewContainerNeverInterceptsTouch() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val container = com.example.ui.components.NonTouchInterceptingPreviewContainer(context)
+        val innerChild = android.view.View(context).apply {
+            isClickable = true
+            isFocusable = true
+        }
+        container.addView(innerChild)
+
+        // Container and added camera child surface must NEVER intercept or consume touch events
+        val down = android.view.MotionEvent.obtain(0L, 0L, android.view.MotionEvent.ACTION_DOWN, 40f, 40f, 0)
+        val move = android.view.MotionEvent.obtain(0L, 16L, android.view.MotionEvent.ACTION_MOVE, 95f, 80f, 0)
+        assertFalse(container.dispatchTouchEvent(down))
+        assertFalse(container.onInterceptTouchEvent(down))
+        assertFalse(container.onTouchEvent(move))
+        assertFalse(innerChild.isClickable)
+        assertFalse(innerChild.isFocusable)
+        down.recycle()
+        move.recycle()
+
+        // Facecam layer (LayerSourceType.WEBCAM) drags smoothly anywhere on canvas just like Image/Browser
+        val facecam = SceneLayer(
+            id = "facecam_1",
+            name = "Facecam",
+            type = LayerSourceType.WEBCAM,
+            x = 0.70f,
+            y = 0.65f,
+            width = 0.24f,
+            height = 0.28f,
+            zIndex = 3,
+            locked = false
+        )
+        val scene = StudioScene(slot = SceneSlot.GAMEPLAY_LIVE, name = "Live", layers = listOf(facecam))
+        val ws = StudioWorkspaceState(
+            scenes = mapOf(SceneSlot.GAMEPLAY_LIVE to scene),
+            activeSceneSlot = SceneSlot.GAMEPLAY_LIVE
+        )
+        val movedWs = StudioWorkspaceReducer.moveLayerTo(ws, "facecam_1", 0.12f, 0.18f)
+        val movedCam = movedWs.activeScene.layers.first { it.id == "facecam_1" }
+        assertEquals(0.12f, movedCam.x, 0.0001f)
+        assertEquals(0.18f, movedCam.y, 0.0001f)
+    }
+
+    // --- 18. Smart Floating Icon Opacity (Collapsed User Opacity vs Expanded 100%) ---
+
+    @Test
+    fun floatingOverlayOpacity_usesSavedOpacityWhenCollapsedAndFullSolidWhenExpanded() {
+        // Collapsed floating Z icon respects user's saved opacity (e.g. 48% or 30%)
+        assertEquals(
+            0.48f,
+            FloatingOverlayService.resolveOverlayContainerAlpha(
+                isExpanded = false,
+                isEdgeHidden = false,
+                userSavedOpacity = 0.48f
+            ),
+            0.0001f
+        )
+        assertEquals(
+            0.30f,
+            FloatingOverlayService.resolveOverlayContainerAlpha(
+                isExpanded = false,
+                isEdgeHidden = false,
+                userSavedOpacity = 0.30f
+            ),
+            0.0001f
+        )
+        // Expanded floating panel (Preview, Live Chat, Controls) ALWAYS switches to 100% solid
+        assertEquals(
+            1.0f,
+            FloatingOverlayService.resolveOverlayContainerAlpha(
+                isExpanded = true,
+                isEdgeHidden = false,
+                userSavedOpacity = 0.48f
+            ),
+            0.0001f
+        )
+        // Edge-hidden icon uses clean 0.72f peek alpha
+        assertEquals(
+            0.72f,
+            FloatingOverlayService.resolveOverlayContainerAlpha(
+                isExpanded = false,
+                isEdgeHidden = true,
+                userSavedOpacity = 0.48f
+            ),
+            0.0001f
+        )
+    }
+
+    // --- 19. 120Hz Native Refresh Rate Selection ---
+
+    @Test
+    fun displayRefreshRateSync_selectsHighest120HzAtNativeResolution() {
+        val modes = listOf(
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(1, 1080, 2400, 60f),
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(2, 1080, 2400, 90f),
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(3, 1080, 2400, 120f),
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(4, 720, 1600, 144f)
+        )
+        val selected = com.example.streaming.DisplayRefreshRateSync.selectHighestRefreshRateMode(
+            modes = modes,
+            currentWidth = 1080,
+            currentHeight = 2400
+        )
+        assertEquals(3, selected?.modeId)
+        assertEquals(120f, selected?.refreshRateHz ?: 0f, 0.01f)
+    }
 }

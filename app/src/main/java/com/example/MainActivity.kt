@@ -176,6 +176,13 @@ class MainActivity : ComponentActivity() {
         com.example.streaming.DisplayRefreshRateSync.applyHighestDisplayRefreshRate(this)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            com.example.streaming.DisplayRefreshRateSync.applyHighestDisplayRefreshRate(this)
+        }
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         handleDeepLinkIntent(intent)

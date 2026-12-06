@@ -711,10 +711,16 @@ fun SettingsScreen(
                                     )
                                 }
                                 Slider(
-                                    value = settings.overlay.opacity,
-                                    onValueChange = { onUpdateOverlay(settings.overlay.copy(opacity = it)) },
-                                    valueRange = 0.45f..1.0f,
-                                    colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt)
+                                    value = settings.overlay.opacity.coerceIn(0.25f, 1.0f),
+                                    onValueChange = { onUpdateOverlay(settings.overlay.copy(opacity = it.coerceIn(0.25f, 1.0f))) },
+                                    valueRange = 0.25f..1.0f,
+                                    colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt),
+                                    modifier = Modifier.testTag("overlay_opacity_slider")
+                                )
+                                Text(
+                                    text = "Applies to collapsed floating icon • Expanded panel auto-switches to 100%",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
 
                                 Spacer(modifier = Modifier.height(6.dp))

@@ -135,6 +135,22 @@ class FloatingOverlayService : Service() {
             showTimer: Boolean,
             showTemp: Boolean
         ): Boolean = isExpanded && (showTimer || showTemp)
+
+        /**
+         * Smart floating icon opacity:
+         * - When collapsed (`!isExpanded`), applies the user's saved `Overlay Opacity` slider value (e.g., `48%`).
+         * - When expanded (`isExpanded == true`), switches immediately to `100%` (`1.0f`) so Preview,
+         *   Live Chat, and Controls are completely solid and readable.
+         */
+        fun resolveOverlayContainerAlpha(
+            isExpanded: Boolean,
+            isEdgeHidden: Boolean,
+            userSavedOpacity: Float
+        ): Float = when {
+            isExpanded -> 1.0f
+            isEdgeHidden -> 0.72f
+            else -> userSavedOpacity.coerceIn(0.20f, 1.0f)
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -197,7 +213,7 @@ class FloatingOverlayService : Service() {
     private val sceneButtons = mutableMapOf<SceneSlot, TextView>()
 
     private var activeTab: PanelTab = PanelTab.PREVIEW
-    private var panelAlphaSteps = floatArrayOf(0.96f, 0.78f, 0.60f)
+    private var panelAlphaSteps = floatArrayOf(1.0f, 0.85f, 0.70f)
     private var panelAlphaStepIdx = 0
     private var panelTallMode = false
 
@@ -260,7 +276,11 @@ class FloatingOverlayService : Service() {
         val overlaySettings = ZroStreamCoordinator.currentOverlaySettings
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            alpha = overlaySettings.opacity.coerceIn(0.45f, 1.0f)
+            alpha = resolveOverlayContainerAlpha(
+                isExpanded = false,
+                isEdgeHidden = false,
+                userSavedOpacity = overlaySettings.opacity
+            )
         }
 
         // 1. Active Floating Logo Icon + unobtrusive live mini pill (timer/temp only when active)
@@ -1291,9 +1311,19 @@ class FloatingOverlayService : Service() {
         val cfg = ZroStreamCoordinator.currentOverlaySettings
 
         isEdgeHidden = false
+        isExpanded = openControls
         edgeDockContainer?.visibility = View.GONE
         activeBadgeHolder?.visibility = View.VISIBLE
-        root.alpha = cfg.opacity.coerceIn(0.45f, 1.0f)
+        root.alpha = resolveOverlayContainerAlpha(
+            isExpanded = openControls,
+            isEdgeHidden = false,
+            userSavedOpacity = cfg.opacity
+        )
+        if (openControls) {
+            panelAlphaStepIdx = 0
+            drawerPanel?.alpha = 1.0f
+            drawerOpacityBtn?.text = "100%"
+        }
 
         if (resetToDefaultCorner) {
             val (grav, initX, initY) = cornerParams(cfg.position)
@@ -1306,7 +1336,6 @@ class FloatingOverlayService : Service() {
             lp.x = lastNonHiddenX.coerceAtLeast(dp(10))
             lp.y = lastNonHiddenY
         }
-        isExpanded = openControls
         drawerPanel?.visibility = if (openControls) View.VISIBLE else View.GONE
         ZroStreamCoordinator.setFloatingPreviewActive(openControls && activeTab == PanelTab.PREVIEW)
         runCatching { wm.updateViewLayout(root, lp) }
@@ -1461,6 +1490,17 @@ class FloatingOverlayService : Service() {
             return
         }
         isExpanded = expand
+        val cfg = ZroStreamCoordinator.currentOverlaySettings
+        rootContainer?.alpha = resolveOverlayContainerAlpha(
+            isExpanded = expand,
+            isEdgeHidden = isEdgeHidden,
+            userSavedOpacity = cfg.opacity
+        )
+        if (expand) {
+            panelAlphaStepIdx = 0
+            drawerPanel?.alpha = 1.0f
+            drawerOpacityBtn?.text = "100%"
+        }
         drawerPanel?.visibility = if (expand) View.VISIBLE else View.GONE
         ZroStreamCoordinator.setFloatingPreviewActive(expand && activeTab == PanelTab.PREVIEW)
         if (expand) {
@@ -1479,7 +1519,11 @@ class FloatingOverlayService : Service() {
     private fun applyAppearancePreferences() {
         val cfg = ZroStreamCoordinator.currentOverlaySettings
         val root = rootContainer ?: return
-        root.alpha = if (isEdgeHidden) 0.72f else cfg.opacity.coerceIn(0.45f, 1.0f)
+        root.alpha = resolveOverlayContainerAlpha(
+            isExpanded = isExpanded,
+            isEdgeHidden = isEdgeHidden,
+            userSavedOpacity = cfg.opacity
+        )
 
         // Apply custom dimensions & shape (Circle / Square / Rectangle + Small / Medium / Large / Custom Size)
         val (widthDp, heightDp) = cfg.effectiveDimensionsDp()

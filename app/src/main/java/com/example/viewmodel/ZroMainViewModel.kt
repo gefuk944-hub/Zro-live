@@ -604,7 +604,7 @@ class ZroMainViewModel(
     fun updateStreamSettings(updated: StreamSettings) {
         val synced = updated.withSyncedActiveModePreset()
         ZroStreamCoordinator.currentStreamSettings = synced
-        viewModelScope.launch { settingsStore.saveStreamSettings(synced) }
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.saveStreamSettings(synced) }
     }
 
     fun switchBroadcastMode(targetMode: LiveBroadcastMode) {
@@ -1007,7 +1007,7 @@ class ZroMainViewModel(
     fun updateAudioSettings(updated: AudioSettings) {
         ZroStreamCoordinator.currentAudioSettings = updated
         ZroAudioEngine.updateSettings(appContext, updated)
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveAudioSettings(updated)
             val roomId = _activeRoomId.value
             if (!isGuest && !roomId.isNullOrBlank()) {
@@ -1031,7 +1031,7 @@ class ZroMainViewModel(
 
     fun updateOverlaySettings(updated: OverlaySettings) {
         ZroStreamCoordinator.currentOverlaySettings = updated
-        viewModelScope.launch { settingsStore.saveOverlaySettings(updated) }
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.saveOverlaySettings(updated) }
         if (updated.enabled && Settings.canDrawOverlays(appContext)) {
             if (ZroStreamCoordinator.overlayVisible.value) {
                 val refreshIntent = Intent(appContext, FloatingOverlayService::class.java).apply {
@@ -1066,7 +1066,7 @@ class ZroMainViewModel(
         if (!cur.enabled) {
             val reenabled = cur.copy(enabled = true)
             ZroStreamCoordinator.currentOverlaySettings = reenabled
-            viewModelScope.launch { settingsStore.saveOverlaySettings(reenabled) }
+            viewModelScope.launch(Dispatchers.IO) { settingsStore.saveOverlaySettings(reenabled) }
         }
         ZroStreamCoordinator.requestRestoreOverlay(appContext)
         showMessage("Floating Zro Live icon restored.")
@@ -1113,7 +1113,10 @@ class ZroMainViewModel(
      * Adjusts video bitrate live while streaming (or updates saved setup target when offline).
      */
     fun updateLiveBitrate(bitrateKbps: Int) {
-        val safeKbps = bitrateKbps.coerceIn(1000, 12000)
+        val safeKbps = bitrateKbps.coerceIn(
+            DeviceTelemetryMonitor.MIN_BITRATE_KBPS,
+            DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS
+        )
         val cur = settings.value.stream
         if (cur.bitrateKbps != safeKbps) {
             updateStreamSettings(cur.copy(bitrateKbps = safeKbps))
@@ -1128,17 +1131,17 @@ class ZroMainViewModel(
     }
 
     fun updateNotificationSettings(updated: NotificationSettings) {
-        viewModelScope.launch { settingsStore.saveNotificationSettings(updated) }
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.saveNotificationSettings(updated) }
     }
 
     fun updatePerformanceSettings(updated: PerformanceSettings) {
         ZroStreamCoordinator.currentPerfSettings = updated
         ZroAudioEngine.applyPerformanceSettings(updated)
-        viewModelScope.launch { settingsStore.savePerformanceSettings(updated) }
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.savePerformanceSettings(updated) }
     }
 
     fun updateGeneralSettings(updated: GeneralSettings) {
-        viewModelScope.launch { settingsStore.saveGeneralSettings(updated) }
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.saveGeneralSettings(updated) }
     }
 
     // --- CAPTURE PREVIEW & STREAMING CONTROL (WORKS IN GUEST & SIGNED-IN MODES) ---
@@ -1722,15 +1725,18 @@ class ZroMainViewModel(
 
     fun resetEntireLayoutConfirmed() {
         val mode = activeBroadcastMode()
-        viewModelScope.launch { settingsStore.savePreviousStudioBackup(_studioState.value, mode) }
+        val prevSnapshot = _studioState.value
         val fresh = StudioWorkspaceState(
             scenes = StudioWorkspaceState.defaultFourScenes(verticalDefault = mode.isVertical),
-            autoRestoreLastLayout = _studioState.value.autoRestoreLastLayout,
-            remoteTileOrder = _studioState.value.remoteTileOrder,
-            remoteTileScale = _studioState.value.remoteTileScale
+            autoRestoreLastLayout = prevSnapshot.autoRestoreLastLayout,
+            remoteTileOrder = prevSnapshot.remoteTileOrder,
+            remoteTileScale = prevSnapshot.remoteTileScale
         )
         commitStudioState(fresh)
-        viewModelScope.launch { settingsStore.saveAuthorizedDeviceLayout(fresh, mode) }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePreviousStudioBackup(prevSnapshot, mode)
+            settingsStore.saveAuthorizedDeviceLayout(fresh, mode)
+        }
         showMessage("Reset ${mode.label} layout to defaults.")
     }
 
@@ -1850,25 +1856,31 @@ class ZroMainViewModel(
     }
 
     fun duplicateActiveSceneTo(targetSlot: SceneSlot) {
-        viewModelScope.launch { settingsStore.savePreviousStudioBackup(_studioState.value) }
-        val next = StudioWorkspaceReducer.duplicateActiveSceneTo(_studioState.value, targetSlot)
+        val backupSnap = _studioState.value
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.savePreviousStudioBackup(backupSnap) }
+        val next = StudioWorkspaceReducer.duplicateActiveSceneTo(backupSnap, targetSlot)
         commitStudioState(next)
         showMessage("Copied scene layout into ${targetSlot.shortLabel}.")
     }
 
     fun saveSceneBackupSnapshot() {
         val mode = activeBroadcastMode()
-        viewModelScope.launch {
-            settingsStore.savePreviousStudioBackup(_studioState.value, mode)
-            settingsStore.saveStudioWorkspace(_studioState.value, mode)
-            showMessage("All 4 scenes saved for ${mode.label}!")
+        val snap = _studioState.value
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePreviousStudioBackup(snap, mode)
+            settingsStore.saveStudioWorkspace(snap, mode)
+            withContext(Dispatchers.Main) {
+                showMessage("All 4 scenes saved for ${mode.label}!")
+            }
         }
     }
 
     fun restorePreviousSceneBackup() {
         val mode = activeBroadcastMode()
         viewModelScope.launch {
-            val restored = settingsStore.restorePreviousStudioBackup(mode)
+            val restored = withContext(Dispatchers.IO) {
+                settingsStore.restorePreviousStudioBackup(mode)
+            }
             if (restored != null) {
                 _studioState.value = restored
                 ZroStreamCoordinator.updateStudioWorkspace(restored)
@@ -1881,8 +1893,9 @@ class ZroMainViewModel(
 
     fun resetActiveSceneToDefault() {
         val mode = activeBroadcastMode()
-        viewModelScope.launch { settingsStore.savePreviousStudioBackup(_studioState.value, mode) }
-        val next = StudioWorkspaceReducer.resetActiveSceneToDefault(_studioState.value, verticalDefault = mode.isVertical)
+        val prevSnap = _studioState.value
+        viewModelScope.launch(Dispatchers.IO) { settingsStore.savePreviousStudioBackup(prevSnap, mode) }
+        val next = StudioWorkspaceReducer.resetActiveSceneToDefault(prevSnap, verticalDefault = mode.isVertical)
         commitStudioState(next)
         showMessage("Reset ${next.activeScene.name} to default layout.")
     }

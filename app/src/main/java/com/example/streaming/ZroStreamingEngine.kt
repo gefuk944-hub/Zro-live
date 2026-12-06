@@ -87,6 +87,37 @@ class ZroStreamingEngine(
             }
         }
 
+        const val MIN_VIDEO_BITRATE_KBPS = 1_000
+        const val MAX_VIDEO_BITRATE_KBPS = 20_000
+
+        /**
+         * Resolves the exact H.264 encoder bitrate in bits-per-second from the user's custom
+         * bitrate setting (1.0–20.0 Mbps / 1000–20000 kbps). Never locks at 2.5 Mbps or auto-resets.
+         */
+        fun resolveUserVideoBitrateBps(customBitrateKbps: Int): Int {
+            return customBitrateKbps.coerceIn(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS) * 1000
+        }
+
+        /**
+         * Parses user custom bitrate input entered either as Mbps (e.g. "8.5", "16", "20.0")
+         * or kbps (e.g. "6500", "18000") and clamps cleanly to [1000, 20000] kbps.
+         */
+        fun parseCustomBitrateInputKbps(raw: String): Int? {
+            val cleaned = raw.trim()
+                .replace("mbps", "", ignoreCase = true)
+                .replace("kbps", "", ignoreCase = true)
+                .replace(",", ".")
+                .trim()
+            val value = cleaned.toDoubleOrNull() ?: return null
+            if (!value.isFinite() || value <= 0.0) return null
+            val kbps = if (value <= 100.0) {
+                (value * 1000.0).toInt()
+            } else {
+                value.toInt()
+            }
+            return kbps.coerceIn(MIN_VIDEO_BITRATE_KBPS, MAX_VIDEO_BITRATE_KBPS)
+        }
+
         /**
          * Recommended crisp CBR bitrates:
          *  - 720p30: 4500 kbps | 720p60: 5500 kbps
@@ -515,7 +546,7 @@ class ZroStreamingEngine(
         val alignedW = alignTo16(width)
         val alignedH = alignTo16(height)
         val safeFps = fps.coerceIn(15, 90)
-        val safeBitrateBps = bitrateKbps.coerceAtLeast(1000) * 1000
+        val safeBitrateBps = resolveUserVideoBitrateBps(bitrateKbps)
 
         fun buildBaseFormat(
             encW: Int,

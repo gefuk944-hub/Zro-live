@@ -620,10 +620,9 @@ class StreamingForegroundService : Service() {
             profile = perf.profile,
             lowRamMode = perf.lowRamMode,
             lowDataMode = settings.lowDataMode
-        )
+        ).coerceAtLeast(DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS)
         val effectiveInitialBitrate = settings.bitrateKbps
-            .coerceAtMost(hardwareAllowedBitrate)
-            .coerceAtLeast(1000)
+            .coerceIn(DeviceTelemetryMonitor.MIN_BITRATE_KBPS, hardwareAllowedBitrate)
 
         activeSessionId = sessionId ?: "live_${System.currentTimeMillis()}"
         activeIsReconnect = isReconnect
@@ -1991,6 +1990,7 @@ class StreamingForegroundService : Service() {
                             val cap = minOf(
                                 selectedTargetBitrateKbps,
                                 DeviceTelemetryMonitor.maxAllowedBitrateKbps(dev, perf.profile, perf.lowRamMode, streamCfg.lowDataMode)
+                                    .coerceAtLeast(DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS)
                             )
                             if (activeBitrateKbps < cap) {
                                 val recovered = (activeBitrateKbps + 350).coerceAtMost(cap)

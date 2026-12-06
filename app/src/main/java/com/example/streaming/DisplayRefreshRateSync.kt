@@ -69,8 +69,9 @@ object DisplayRefreshRateSync {
             ) ?: return@runCatching currentMode.refreshRate
 
             val params = activity.window.attributes
-            if (params.preferredDisplayModeId != best.modeId) {
+            if (params.preferredDisplayModeId != best.modeId || params.preferredRefreshRate != best.refreshRateHz) {
                 params.preferredDisplayModeId = best.modeId
+                params.preferredRefreshRate = best.refreshRateHz
                 activity.window.attributes = params
             }
             best.refreshRateHz
