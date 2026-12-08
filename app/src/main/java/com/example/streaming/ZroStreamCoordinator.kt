@@ -97,7 +97,7 @@ object ZroStreamCoordinator {
     private val _streamStopCallback = MutableSharedFlow<StreamFinalStats>(extraBufferCapacity = 4)
     val streamStopCallback: SharedFlow<StreamFinalStats> = _streamStopCallback.asSharedFlow()
 
-    enum class AudioQuickAction { TOGGLE_MIC, TOGGLE_GAME, TOGGLE_TEAM }
+    enum class AudioQuickAction { TOGGLE_MIC, TOGGLE_GAME, TOGGLE_TEAM, TOGGLE_MUSIC }
 
     data class StreamFinalStats(
         val sessionId: String?,
@@ -116,9 +116,16 @@ object ZroStreamCoordinator {
         val errorMessage: String? = null
     )
 
+    private val _audioSettings = MutableStateFlow(AudioSettings())
+    val audioSettings: StateFlow<AudioSettings> = _audioSettings.asStateFlow()
+
     // Volatile snapshot of latest settings for Service & Overlay access
     @Volatile var currentStreamSettings: StreamSettings = StreamSettings()
-    @Volatile var currentAudioSettings: AudioSettings = AudioSettings()
+    var currentAudioSettings: AudioSettings
+        get() = _audioSettings.value
+        set(value) {
+            _audioSettings.value = value
+        }
     @Volatile var currentOverlaySettings: OverlaySettings = OverlaySettings()
     @Volatile var currentPerfSettings: PerformanceSettings = PerformanceSettings()
     @Volatile var activeSceneSlotName: String = SceneSlot.GAMEPLAY_LIVE.name
@@ -223,6 +230,17 @@ object ZroStreamCoordinator {
         _activeStudioWorkspace.value = updated
         _telemetry.update { it.copy(activeSceneName = updated.activeScene.name) }
         _sceneSwitchEvents.tryEmit(slot)
+
+        // Immediately switch exclusive background music playback to the newly active screen
+        if (context != null) {
+            val audio = currentAudioSettings
+            com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+                context = context,
+                workspace = updated,
+                musicEnabled = audio.musicEnabled,
+                musicVolume = audio.musicVolume
+            )
+        }
 
         if (context != null && (isSessionActive() || isCaptureActive())) {
             val intent = Intent(context, StreamingForegroundService::class.java).apply {

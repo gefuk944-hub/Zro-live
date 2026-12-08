@@ -50,6 +50,7 @@ import com.example.studio.SceneSlot
 import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.style.ForegroundColorSpan
+import com.example.audio.BackgroundMusicEngine
 import com.example.chat.LiveStreamStats
 import com.example.studio.StudioWorkspaceReducer
 import com.example.telemetry.DeviceTelemetryMonitor
@@ -122,9 +123,13 @@ class FloatingOverlayService : Service() {
             return hypot(touchRawX - targetCenterX, touchRawY - targetCenterY) <= hitRadiusPx
         }
 
-        /** Controls tab label replacing `Team OFF` with `Team Mute`. */
-        fun formatTeamButtonLabel(teamVoiceEnabled: Boolean): String =
-            if (teamVoiceEnabled) "Team ON" else "Team Mute"
+        /** Controls tab label strictly showing `Team Unmute` or `Team Mute`. */
+        fun formatTeamButtonLabel(teamVoiceUnmuted: Boolean): String =
+            if (teamVoiceUnmuted) "Team Unmute" else "Team Mute"
+
+        /** Controls tab label for looping background music toggle (`Music ON` / `Music OFF`). */
+        fun formatMusicButtonLabel(musicEnabled: Boolean): String =
+            if (musicEnabled) "Music ON" else "Music OFF"
 
         /**
          * Shows the `00:00:00 • 37.0°C` mini status pill underneath the `Z` icon ONLY when
@@ -208,7 +213,7 @@ class FloatingOverlayService : Service() {
     private var drawerBitrateRow: LinearLayout? = null
     private var drawerBitrateLabel: TextView? = null
     private var drawerMicBtn: TextView? = null
-    private var drawerGameBtn: TextView? = null
+    private var drawerMusicBtn: TextView? = null
     private var drawerTeamBtn: TextView? = null
     private val sceneButtons = mutableMapOf<SceneSlot, TextView>()
 
@@ -744,21 +749,21 @@ class FloatingOverlayService : Service() {
                 LinearLayout.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(6) }
         }
-        val gameBtn = createCompactTile("Game ON", "#14171D") {
-            ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_GAME)
+        val musicBtn = createCompactTile(formatMusicButtonLabel(false), "#14171D") {
+            ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_MUSIC)
             refreshControlsText()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(3) }
         }
-        val teamBtn = createCompactTile("Team ON", "#14171D") {
+        val teamBtn = createCompactTile(formatTeamButtonLabel(false), "#14171D") {
             ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_TEAM)
             refreshControlsText()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(3) }
         }
-        drawerGameBtn = gameBtn
+        drawerMusicBtn = musicBtn
         drawerTeamBtn = teamBtn
-        audioExtraRow.addView(gameBtn)
+        audioExtraRow.addView(musicBtn)
         audioExtraRow.addView(teamBtn)
         controlsSection.addView(audioExtraRow)
 
@@ -898,6 +903,16 @@ class FloatingOverlayService : Service() {
         }
         scope.launch {
             ZroStreamCoordinator.liveStreamStats.collectLatest {
+                refreshControlsText()
+            }
+        }
+        scope.launch {
+            ZroStreamCoordinator.audioSettings.collectLatest {
+                refreshControlsText()
+            }
+        }
+        scope.launch {
+            BackgroundMusicEngine.state.collectLatest {
                 refreshControlsText()
             }
         }
@@ -1706,10 +1721,13 @@ class FloatingOverlayService : Service() {
         (drawerMicBtn?.background as? GradientDrawable)?.setColor(
             Color.parseColor(if (audio.micEnabled) "#14171D" else "#7F1D1D")
         )
-        drawerGameBtn?.text = if (audio.gameAudioEnabled) "Game ON" else "Game OFF"
-        drawerTeamBtn?.text = formatTeamButtonLabel(audio.teamVoiceEnabled)
+        drawerMusicBtn?.text = formatMusicButtonLabel(audio.musicEnabled)
+        (drawerMusicBtn?.background as? GradientDrawable)?.setColor(
+            Color.parseColor(if (audio.musicEnabled) "#065F46" else "#14171D")
+        )
+        drawerTeamBtn?.text = formatTeamButtonLabel(audio.teamVoiceToLive)
         (drawerTeamBtn?.background as? GradientDrawable)?.setColor(
-            Color.parseColor(if (audio.teamVoiceEnabled) "#14171D" else "#7F1D1D")
+            Color.parseColor(if (audio.teamVoiceToLive) "#14171D" else "#7F1D1D")
         )
     }
 

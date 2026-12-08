@@ -3,6 +3,7 @@ package com.example
 import android.content.Context
 import android.media.MediaRecorder
 import androidx.test.core.app.ApplicationProvider
+import com.example.audio.BackgroundMusicEngine
 import com.example.audio.VoiceDspProcessor
 import com.example.audio.ZroAudioEngine
 import com.example.chat.YouTubeLiveChatAutoResolver
@@ -21,6 +22,7 @@ import com.example.studio.ChromaKeyPreset
 import com.example.studio.ChromaKeyProcessor
 import com.example.studio.LayerChromaKeySettings
 import com.example.studio.LayerSourceType
+import com.example.studio.RemoteControlTileId
 import com.example.studio.SceneLayer
 import com.example.studio.SceneSlot
 import com.example.studio.StudioMediaStore
@@ -339,8 +341,10 @@ class ZroLiveUpgradeVerificationTest {
 
     @Test
     fun floatingControlsTeamMuteLabel_andBroadcastVoiceDspAt48kHz() {
-        assertEquals("Team Mute", FloatingOverlayService.formatTeamButtonLabel(teamVoiceEnabled = false))
-        assertEquals("Team ON", FloatingOverlayService.formatTeamButtonLabel(teamVoiceEnabled = true))
+        assertEquals("Team Mute", FloatingOverlayService.formatTeamButtonLabel(teamVoiceUnmuted = false))
+        assertEquals("Team Unmute", FloatingOverlayService.formatTeamButtonLabel(teamVoiceUnmuted = true))
+        assertEquals("Music OFF", FloatingOverlayService.formatMusicButtonLabel(musicEnabled = false))
+        assertEquals("Music ON", FloatingOverlayService.formatMusicButtonLabel(musicEnabled = true))
 
         // 80 Hz HPF rumble cut must noticeably attenuate 30 Hz low-frequency rumble at 48 kHz
         val dsp = VoiceDspProcessor(sampleRate = 48_000)
@@ -682,5 +686,101 @@ class ZroLiveUpgradeVerificationTest {
         )
         assertEquals(3, selected?.modeId)
         assertEquals(120f, selected?.refreshRateHz ?: 0f, 0.01f)
+    }
+
+    // --- 20. Remote Control Broadcast Deck MUSIC_TOGGLE & Team Mute/Unmute Sync ---
+
+    @Test
+    fun remoteBroadcastDeck_replacesTopMiddlePauseWithMusicToggleAndMigratesLegacyOrder() {
+        val defaultOrder = RemoteControlTileId.DEFAULT_ORDER
+        assertEquals(RemoteControlTileId.START_LIVE, defaultOrder[0])
+        assertEquals(RemoteControlTileId.MUSIC_TOGGLE, defaultOrder[1])
+        assertEquals(RemoteControlTileId.STOP_LIVE, defaultOrder[2])
+        assertFalse(defaultOrder.contains(RemoteControlTileId.PAUSE_RESUME))
+
+        // Legacy saved layouts containing "PAUSE_RESUME" seamlessly migrate to MUSIC_TOGGLE
+        assertEquals(RemoteControlTileId.MUSIC_TOGGLE, RemoteControlTileId.fromName("PAUSE_RESUME"))
+        assertEquals(RemoteControlTileId.MUSIC_TOGGLE, RemoteControlTileId.fromName("MUSIC_TOGGLE"))
+    }
+
+    // --- 21. Per-Screen Exclusive Infinite-Loop Background Music & 48kHz Stereo RTMP Mix ---
+
+    @Test
+    fun perScreenBackgroundMusic_persistsAll4ScreensAndPlaysOnlyActiveScene() {
+        var ws = StudioWorkspaceState()
+        ws = StudioWorkspaceReducer.setSceneBackgroundMusic(ws, SceneSlot.GAMEPLAY_LIVE, "content://audio/s1.mp3", "BGMI Lobby.mp3")
+        ws = StudioWorkspaceReducer.setSceneBackgroundMusic(ws, SceneSlot.SHORTS_VERTICAL, "content://audio/s2.m4a", "Intro Beat.m4a")
+        ws = StudioWorkspaceReducer.setSceneBackgroundMusic(ws, SceneSlot.BRB_BREAK, "content://audio/s3.wav", "Chill BRB.wav")
+        ws = StudioWorkspaceReducer.setSceneBackgroundMusic(ws, SceneSlot.ENDING_THANKS, "content://audio/s4.ogg", "Outro Theme.ogg")
+
+        // Round-trip persistence preserves all 4 screen tracks
+        val json = StudioPersistence.serializeWorkspace(ws)
+        val restored = StudioPersistence.deserializeWorkspace(json)
+        assertEquals("content://audio/s1.mp3", restored.scenes[SceneSlot.GAMEPLAY_LIVE]?.backgroundMusicUri)
+        assertEquals("BGMI Lobby.mp3", restored.scenes[SceneSlot.GAMEPLAY_LIVE]?.backgroundMusicName)
+        assertEquals("content://audio/s2.m4a", restored.scenes[SceneSlot.SHORTS_VERTICAL]?.backgroundMusicUri)
+        assertEquals("content://audio/s3.wav", restored.scenes[SceneSlot.BRB_BREAK]?.backgroundMusicUri)
+        assertEquals("content://audio/s4.ogg", restored.scenes[SceneSlot.ENDING_THANKS]?.backgroundMusicUri)
+
+        // When Music OFF -> nothing plays on any screen
+        assertNull(BackgroundMusicEngine.resolveExclusiveActiveTrack(restored, musicEnabled = false))
+
+        // When Music ON -> ONLY active screen's track plays; switching screens switches exclusively
+        val s1Track = BackgroundMusicEngine.resolveExclusiveActiveTrack(
+            restored.copy(activeSceneSlot = SceneSlot.GAMEPLAY_LIVE),
+            musicEnabled = true
+        )
+        assertEquals(Triple(SceneSlot.GAMEPLAY_LIVE, "content://audio/s1.mp3", "BGMI Lobby.mp3"), s1Track)
+
+        val s3Track = BackgroundMusicEngine.resolveExclusiveActiveTrack(
+            restored.copy(activeSceneSlot = SceneSlot.BRB_BREAK),
+            musicEnabled = true
+        )
+        assertEquals(Triple(SceneSlot.BRB_BREAK, "content://audio/s3.wav", "Chill BRB.wav"), s3Track)
+
+        // Clearing Screen 3's track immediately yields null when Screen 3 is active
+        val clearedS3 = StudioWorkspaceReducer.setSceneBackgroundMusic(
+            restored.copy(activeSceneSlot = SceneSlot.BRB_BREAK),
+            SceneSlot.BRB_BREAK,
+            null,
+            null
+        )
+        assertNull(BackgroundMusicEngine.resolveExclusiveActiveTrack(clearedS3, musicEnabled = true))
+
+        // Resampling mono 24 kHz PCM produces exact 48 kHz Stereo interleaved PCM (2x frames, 2 channels)
+        val mono24k = ShortArray(240) { i -> (i * 50).toShort() }
+        val stereo48k = BackgroundMusicEngine.resampleTo48kStereo(
+            srcPcm = mono24k,
+            srcShortCount = mono24k.size,
+            srcSampleRate = 24_000,
+            srcChannels = 1
+        )
+        assertEquals(480 * 2, stereo48k.size)
+
+        // RTMP broadcast mixer cleanly mixes musicNormalized scaled by musicVolume (0% vs 100%) and musicEnabled flag
+        val disabledMusic = ZroAudioEngine.mixLiveBroadcastSample(
+            micNormalized = 0f,
+            gameNormalized = 0f,
+            teamNormalized = 0f,
+            settings = AudioSettings(musicEnabled = false, musicVolume = 1.0f, masterVolume = 1.0f),
+            musicNormalized = 0.5f
+        )
+        val mutedMusic = ZroAudioEngine.mixLiveBroadcastSample(
+            micNormalized = 0f,
+            gameNormalized = 0f,
+            teamNormalized = 0f,
+            settings = AudioSettings(musicEnabled = true, musicVolume = 0.0f, masterVolume = 1.0f),
+            musicNormalized = 0.5f
+        )
+        val fullMusic = ZroAudioEngine.mixLiveBroadcastSample(
+            micNormalized = 0f,
+            gameNormalized = 0f,
+            teamNormalized = 0f,
+            settings = AudioSettings(musicEnabled = true, musicVolume = 1.0f, masterVolume = 1.0f),
+            musicNormalized = 0.5f
+        )
+        assertEquals(0, disabledMusic.toInt())
+        assertEquals(0, mutedMusic.toInt())
+        assertTrue("Active music must mix directly into 48kHz RTMP PCM bus", fullMusic > 10_000)
     }
 }

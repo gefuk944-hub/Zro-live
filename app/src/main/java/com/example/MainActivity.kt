@@ -328,6 +328,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     }
     var pendingBgLayerId by remember { mutableStateOf<String?>(null) }
     var pendingReplaceLayerId by remember { mutableStateOf<String?>(null) }
+    var pendingMusicSceneSlot by remember { mutableStateOf<com.example.studio.SceneSlot?>(null) }
     val snackbarHostState = remember { SnackbarHostState() }
 
     val pushSubpage: (AppSubpage) -> Unit = { page ->
@@ -505,6 +506,38 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                 layerId = layerId,
                 uri = uri,
                 isVideoHint = mime.startsWith("video/")
+            )
+        }
+    }
+
+    // Per-screen Background Music picker (ACTION_OPEN_DOCUMENT with persistable read URI permission)
+    val sceneBackgroundMusicPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        val targetSlot = pendingMusicSceneSlot
+        pendingMusicSceneSlot = null
+        if (uri != null && targetSlot != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val displayName = runCatching {
+                context.contentResolver.query(
+                    uri,
+                    arrayOf(android.provider.OpenableColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idx = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0 && cursor.moveToFirst()) cursor.getString(idx) else null
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: uri.lastPathSegment?.substringAfterLast('/')
+                ?: "Audio Track"
+            viewModel.setSceneBackgroundMusic(
+                slot = targetSlot,
+                uri = uri.toString(),
+                displayName = displayName
             )
         }
     }
@@ -1078,6 +1111,24 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 replaceLayerMediaPicker.launch(
                                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                                 )
+                            },
+                            onPickSceneBackgroundMusic = { slot ->
+                                pendingMusicSceneSlot = slot
+                                sceneBackgroundMusicPicker.launch(
+                                    arrayOf(
+                                        "audio/mpeg",
+                                        "audio/mp4",
+                                        "audio/x-m4a",
+                                        "audio/wav",
+                                        "audio/x-wav",
+                                        "audio/aac",
+                                        "audio/ogg",
+                                        "audio/*"
+                                    )
+                                )
+                            },
+                            onClearSceneBackgroundMusic = { slot ->
+                                viewModel.setSceneBackgroundMusic(slot, null, null)
                             },
                             onUpdateWebScroll = { id, sx, sy, persist ->
                                 viewModel.updateLayerWebScroll(id, sx, sy, persist)

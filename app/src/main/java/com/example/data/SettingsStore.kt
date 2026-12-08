@@ -138,6 +138,8 @@ class SettingsStore(private val context: Context) {
         // Dual-Phone Studio & Enhanced Audio keys (additive, preserves all existing user data)
         val LOW_DATA_MODE = booleanPreferencesKey("low_data_mode")
         val TEAM_VOICE_TO_LIVE = booleanPreferencesKey("team_voice_to_live")
+        val MUSIC_ENABLED = booleanPreferencesKey("music_enabled")
+        val MUSIC_VOL = floatPreferencesKey("music_vol")
         val MASTER_VOL = floatPreferencesKey("master_vol")
         val WIND_STRENGTH = floatPreferencesKey("wind_strength")
         val MIC_SENSITIVITY = floatPreferencesKey("mic_sensitivity")
@@ -237,6 +239,8 @@ class SettingsStore(private val context: Context) {
                     gameAudioEnabled = p[Keys.GAME_ENABLED] ?: true,
                     teamVoiceEnabled = p[Keys.TEAM_ENABLED] ?: true,
                     teamVoiceToLive = p[Keys.TEAM_VOICE_TO_LIVE] ?: false,
+                    musicEnabled = p[Keys.MUSIC_ENABLED] ?: false,
+                    musicVolume = (p[Keys.MUSIC_VOL] ?: 0.65f).coerceIn(0f, 1f),
                     micVolume = p[Keys.MIC_VOL] ?: 0.88f,
                     gameVolume = p[Keys.GAME_VOL] ?: 0.65f,
                     teamVolume = p[Keys.TEAM_VOL] ?: 0.85f,
@@ -441,6 +445,8 @@ class SettingsStore(private val context: Context) {
             p[Keys.GAME_ENABLED] = a.gameAudioEnabled
             p[Keys.TEAM_ENABLED] = a.teamVoiceEnabled
             p[Keys.TEAM_VOICE_TO_LIVE] = a.teamVoiceToLive
+            p[Keys.MUSIC_ENABLED] = a.musicEnabled
+            p[Keys.MUSIC_VOL] = a.musicVolume.coerceIn(0f, 1f)
             p[Keys.MIC_VOL] = a.micVolume
             p[Keys.GAME_VOL] = a.gameVolume
             p[Keys.TEAM_VOL] = a.teamVolume

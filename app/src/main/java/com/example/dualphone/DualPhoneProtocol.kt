@@ -45,6 +45,8 @@ object DualPhoneProtocol {
     const val CMD_SET_TEAM_VOL = "SET_TEAM_VOL"
     const val CMD_SET_MASTER_VOL = "SET_MASTER_VOL"
     const val CMD_SET_TEAM_VOICE_LIVE = "SET_TEAM_VOICE_LIVE"
+    const val CMD_TOGGLE_MUSIC = "TOGGLE_MUSIC"
+    const val CMD_SET_MUSIC_VOL = "SET_MUSIC_VOL"
     const val CMD_SWITCH_SCENE = "SWITCH_SCENE"
     const val CMD_TOGGLE_OVERLAYS = "TOGGLE_OVERLAYS"
     const val CMD_SCREENSHOT = "SCREENSHOT"

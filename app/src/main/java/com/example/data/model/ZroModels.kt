@@ -403,6 +403,8 @@ data class AudioSettings(
     val teamVoiceEnabled: Boolean = true,
     // Dedicated live routing switch: OFF = friends stay private; ON = friends mixed into live stream when permitted
     val teamVoiceToLive: Boolean = false,
+    val musicEnabled: Boolean = false,
+    val musicVolume: Float = 0.65f,
     val micVolume: Float = 0.88f,
     val gameVolume: Float = 0.65f,
     val teamVolume: Float = 0.85f,

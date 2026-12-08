@@ -129,6 +129,8 @@ object StudioPersistence {
         obj.put("sceneLocked", scene.sceneLocked)
         obj.put("transitionType", scene.transitionType.name)
         obj.put("transitionDurationMs", scene.transitionDurationMs)
+        obj.put("backgroundMusicUri", scene.backgroundMusicUri ?: "")
+        obj.put("backgroundMusicName", scene.backgroundMusicName ?: "")
         val layersArr = JSONArray()
         scene.layers.sortedBy { it.zIndex }.forEach { layer ->
             layersArr.put(serializeLayer(layer))
@@ -155,7 +157,9 @@ object StudioPersistence {
                 sceneLocked = obj.optBoolean("sceneLocked", false),
                 transitionType = SceneTransitionType.fromName(obj.optString("transitionType")),
                 transitionDurationMs = obj.optInt("transitionDurationMs", 300).coerceIn(0, 2000),
-                layers = layers
+                layers = layers,
+                backgroundMusicUri = obj.optString("backgroundMusicUri", "").takeIf { it.isNotBlank() },
+                backgroundMusicName = obj.optString("backgroundMusicName", "").takeIf { it.isNotBlank() }
             )
         )
     }

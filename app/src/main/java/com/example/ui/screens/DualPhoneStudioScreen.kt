@@ -51,6 +51,8 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.MusicOff
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -850,6 +852,9 @@ fun DualPhoneStudioScreen(
                                                 RemoteControlTileId.START_LIVE -> {
                                                     if (!isActiveStream) onStartLiveFlow()
                                                 }
+                                                RemoteControlTileId.MUSIC_TOGGLE -> {
+                                                    onDispatchRemote(DualRemoteCommand(DualPhoneProtocol.CMD_TOGGLE_MUSIC))
+                                                }
                                                 RemoteControlTileId.PAUSE_RESUME -> {
                                                     onDispatchRemote(DualRemoteCommand(DualPhoneProtocol.CMD_PAUSE_RESUME))
                                                 }
@@ -1010,6 +1015,48 @@ fun DualPhoneStudioScreen(
                             valueRange = 0f..1.5f,
                             colors = SliderDefaults.colors(thumbColor = ZroCobalt, activeTrackColor = ZroCobalt),
                             modifier = Modifier.testTag("remote_master_volume_slider")
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (audioSettings.musicEnabled) Icons.Rounded.MusicNote else Icons.Rounded.MusicOff,
+                                    contentDescription = "Music Volume",
+                                    tint = if (audioSettings.musicEnabled) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Music Volume",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White
+                                )
+                            }
+                            Text(
+                                text = "${(audioSettings.musicVolume.coerceIn(0f, 1f) * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                color = ZroEmerald,
+                                modifier = Modifier.testTag("remote_music_volume_label")
+                            )
+                        }
+                        Slider(
+                            value = audioSettings.musicVolume.coerceIn(0f, 1f),
+                            onValueChange = { vol ->
+                                val clamped = vol.coerceIn(0f, 1f)
+                                onUpdateAudioSettings(audioSettings.copy(musicVolume = clamped))
+                                onDispatchRemote(DualRemoteCommand(DualPhoneProtocol.CMD_SET_MUSIC_VOL, floatArg = clamped))
+                            },
+                            valueRange = 0f..1f,
+                            colors = SliderDefaults.colors(thumbColor = ZroEmerald, activeTrackColor = ZroEmerald),
+                            modifier = Modifier.testTag("remote_music_volume_slider")
                         )
 
                         Spacer(modifier = Modifier.height(4.dp))
@@ -1512,6 +1559,7 @@ private fun RemoteDeckButton(
 ) {
     val isActiveState = when (tileId) {
         RemoteControlTileId.START_LIVE -> isLive
+        RemoteControlTileId.MUSIC_TOGGLE -> audioSettings.musicEnabled
         RemoteControlTileId.PAUSE_RESUME -> isPaused
         RemoteControlTileId.STOP_LIVE -> isActiveStream
         RemoteControlTileId.MUTE_MIC -> !audioSettings.micEnabled
@@ -1529,6 +1577,7 @@ private fun RemoteDeckButton(
     val semanticColor = when (tileId) {
         RemoteControlTileId.START_LIVE -> if (isLive) ZroLiveRed else ZroEmerald
         RemoteControlTileId.STOP_LIVE -> if (isActiveStream) ZroLiveRed else MaterialTheme.colorScheme.onSurfaceVariant
+        RemoteControlTileId.MUSIC_TOGGLE -> if (audioSettings.musicEnabled) ZroEmerald else MaterialTheme.colorScheme.onSurface
         RemoteControlTileId.PAUSE_RESUME -> if (isPaused) ZroAmber else MaterialTheme.colorScheme.onSurface
         RemoteControlTileId.MUTE_MIC -> if (!audioSettings.micEnabled) ZroLiveRed else ZroEmerald
         RemoteControlTileId.TEAM_VOICE_LIVE -> if (audioSettings.teamVoiceToLive) ZroEmerald else ZroAmber
@@ -1542,6 +1591,7 @@ private fun RemoteDeckButton(
     val bgColor = when {
         tileId == RemoteControlTileId.START_LIVE && isLive -> ZroLiveRed.copy(alpha = 0.22f)
         tileId == RemoteControlTileId.STOP_LIVE && isActiveStream -> ZroLiveRed.copy(alpha = 0.16f)
+        tileId == RemoteControlTileId.MUSIC_TOGGLE && audioSettings.musicEnabled -> ZroEmerald.copy(alpha = 0.20f)
         tileId == RemoteControlTileId.BRB_PRIVACY && workspace.brbActive -> ZroAmber.copy(alpha = 0.2f)
         tileId == RemoteControlTileId.MUTE_MIC && !audioSettings.micEnabled -> ZroLiveRed.copy(alpha = 0.18f)
         isActiveState -> semanticColor.copy(alpha = 0.16f)
@@ -1556,6 +1606,7 @@ private fun RemoteDeckButton(
 
     val icon: ImageVector = when (tileId) {
         RemoteControlTileId.START_LIVE -> Icons.Rounded.PlayArrow
+        RemoteControlTileId.MUSIC_TOGGLE -> if (audioSettings.musicEnabled) Icons.Rounded.MusicNote else Icons.Rounded.MusicOff
         RemoteControlTileId.PAUSE_RESUME -> Icons.Rounded.Pause
         RemoteControlTileId.STOP_LIVE -> Icons.Rounded.Stop
         RemoteControlTileId.MUTE_MIC -> if (audioSettings.micEnabled) Icons.Rounded.Mic else Icons.Rounded.MicOff
@@ -1581,9 +1632,10 @@ private fun RemoteDeckButton(
     val displayLabel = when (tileId) {
         RemoteControlTileId.START_LIVE -> if (isLive) "LIVE $timerText" else "START LIVE"
         RemoteControlTileId.STOP_LIVE -> if (isActiveStream) "STOP $timerText" else "STOP LIVE"
+        RemoteControlTileId.MUSIC_TOGGLE -> if (audioSettings.musicEnabled) "MUSIC ON" else "MUSIC OFF"
         RemoteControlTileId.PAUSE_RESUME -> if (isPaused) "RESUME" else "PAUSE"
         RemoteControlTileId.MUTE_MIC -> if (audioSettings.micEnabled) "MIC ON" else "MIC MUTED"
-        RemoteControlTileId.TEAM_VOICE_LIVE -> if (audioSettings.teamVoiceToLive) "TEAM LIVE" else "TEAM MUTE"
+        RemoteControlTileId.TEAM_VOICE_LIVE -> if (audioSettings.teamVoiceToLive) "TEAM UNMUTE" else "TEAM MUTE"
         RemoteControlTileId.CAM_TOGGLE -> if (workspace.cameraEnabled) "CAM ON" else "CAM OFF"
         RemoteControlTileId.BRB_PRIVACY -> if (workspace.brbActive) "BRB ON" else "BRB"
         else -> tileId.shortLabel

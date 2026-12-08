@@ -303,24 +303,26 @@ data class StudioScene(
     val sceneLocked: Boolean = false,
     val transitionType: SceneTransitionType = SceneTransitionType.FADE,
     val transitionDurationMs: Int = 300,
-    val layers: List<SceneLayer> = emptyList()
+    val layers: List<SceneLayer> = emptyList(),
+    val backgroundMusicUri: String? = null,
+    val backgroundMusicName: String? = null
 )
 
 /**
  * 3-column compact Remote Control Deck buttons.
  * Default order produces a clean 5×3 broadcast switcher grid:
- *   [ START LIVE ] [ PAUSE ]      [ STOP ]
- *   [ MIC MUTE ]   [ TEAM MUTE ]  [ CAM ON/OFF ]
- *   [ SCENE 1 ]    [ SCENE 2 ]    [ SCENE 3 ]
- *   [ SCENE 4 ]    [ CHAT ]       [ BRB ]
- *   [ VOLUME - ]   [ VOLUME + ]   [ SCREENSHOT ]
+ *   [ START LIVE ] [ MUSIC ON/OFF ] [ STOP ]
+ *   [ MIC MUTE ]   [ TEAM MUTE ]    [ CAM ON/OFF ]
+ *   [ SCENE 1 ]    [ SCENE 2 ]      [ SCENE 3 ]
+ *   [ SCENE 4 ]    [ CHAT ]         [ BRB ]
+ *   [ VOLUME - ]   [ VOLUME + ]     [ SCREENSHOT ]
  */
 enum class RemoteControlTileId(val label: String, val shortLabel: String) {
     START_LIVE("Start Live", "START LIVE"),
-    PAUSE_RESUME("Pause / Resume", "PAUSE"),
+    MUSIC_TOGGLE("Music On/Off", "MUSIC OFF"),
     STOP_LIVE("Stop Live", "STOP"),
     MUTE_MIC("Mic Mute", "MIC MUTE"),
-    TEAM_VOICE_LIVE("Team Voice Mute", "TEAM MUTE"),
+    TEAM_VOICE_LIVE("Team Mute", "TEAM MUTE"),
     CAM_TOGGLE("Camera On/Off", "CAM"),
     SCENE_1("Scene 1", "SCENE 1"),
     SCENE_2("Scene 2", "SCENE 2"),
@@ -332,13 +334,14 @@ enum class RemoteControlTileId(val label: String, val shortLabel: String) {
     VOL_UP("Volume +", "VOL +"),
     SCREENSHOT("Screenshot", "SHOT"),
     // Optional extra supported actions users can add in Deck Customization
+    PAUSE_RESUME("Pause / Resume", "PAUSE"),
     TOGGLE_OVERLAYS("Overlays", "OVERLAYS"),
     SWITCH_CAMERA("Flip Camera", "FLIP CAM"),
     OPEN_STUDIO("Open Studio", "STUDIO");
 
     companion object {
         val DEFAULT_ORDER: List<RemoteControlTileId> = listOf(
-            START_LIVE, PAUSE_RESUME, STOP_LIVE,
+            START_LIVE, MUSIC_TOGGLE, STOP_LIVE,
             MUTE_MIC, TEAM_VOICE_LIVE, CAM_TOGGLE,
             SCENE_1, SCENE_2, SCENE_3,
             SCENE_4, OPEN_CHAT, BRB_PRIVACY,
@@ -347,9 +350,10 @@ enum class RemoteControlTileId(val label: String, val shortLabel: String) {
 
         fun fromName(raw: String?): RemoteControlTileId? {
             if (raw.isNullOrBlank()) return null
-            // Clean backward-compatible migration from earlier tile IDs
+            // Clean backward-compatible migration: replace legacy top-middle PAUSE tile with MUSIC_TOGGLE
             return when (raw) {
                 "START_STOP_LIVE" -> START_LIVE
+                "PAUSE_RESUME" -> MUSIC_TOGGLE
                 "SCENE_SWITCH" -> SCENE_1
                 "VOL_MASTER" -> VOL_UP
                 "VOL_MIC", "VOL_GAME", "VOL_TEAM" -> null

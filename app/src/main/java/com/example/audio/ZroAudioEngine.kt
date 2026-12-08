@@ -139,6 +139,7 @@ object ZroAudioEngine {
     fun updateSettings(context: Context, settings: AudioSettings) {
         val prev = settingsRef.getAndSet(settings)
         applyHardwareEffects(settings)
+        BackgroundMusicEngine.setVolume(settings.musicVolume)
         if (prev.outputRoute != settings.outputRoute) {
             applyOutputRoute(context, settings.outputRoute)
         }
@@ -355,6 +356,7 @@ object ZroAudioEngine {
                 val gameBuf = ShortArray(FRAME_SAMPLES)
                 val teamPlaybackBuf = ShortArray(FRAME_SAMPLES)
                 val teamBroadcastBuf = ShortArray(FRAME_SAMPLES)
+                val musicStereoBuf = ShortArray(FRAME_SAMPLES * 2)
                 val masterStereoBytes = ByteArray(FRAME_SAMPLES * 4)
                 val masterMonoBytes = ByteArray(FRAME_SAMPLES * 2)
                 val stereoByteBuf = ByteBuffer.wrap(masterStereoBytes).order(ByteOrder.LITTLE_ENDIAN)
@@ -425,6 +427,10 @@ object ZroAudioEngine {
                         }
                     }
 
+                    // Pull 48 kHz stereo PCM from active screen's looping background music track (if Music ON)
+                    val hasActiveMusic = currentSettings.musicEnabled &&
+                        BackgroundMusicEngine.readBroadcastStereoFrame(musicStereoBuf, read)
+
                     // Mix Master Livestream Bus (only allocate/encode bytes when consumer is attached or UI meter due)
                     val consumer = broadcastConsumer.get()
                     val shouldEmitMeter = isUiForeground.get() && (nowMs - lastMeterEmitMs >= meterEmitIntervalMs)
@@ -443,19 +449,49 @@ object ZroAudioEngine {
                                 teamBroadcastBuf[i] / 32768f
                             } else 0f
 
-                            val mixedShort = mixLiveBroadcastSample(
-                                micNormalized = micVal,
-                                gameNormalized = gameVal,
-                                teamNormalized = teamVal,
-                                settings = currentSettings
-                            )
-                            if (shouldEmitMeter && (!isLight || (i and 1) == 0)) {
-                                val normMixed = mixedShort / 32768f
-                                masterSumSq += normMixed * normMixed
-                            }
-                            if (consumer != null) {
-                                byteBuf.putShort(mixedShort)
-                                if (stereo) byteBuf.putShort(mixedShort)
+                            if (stereo) {
+                                val musicL = if (hasActiveMusic) musicStereoBuf[i * 2] / 32768f else 0f
+                                val musicR = if (hasActiveMusic) musicStereoBuf[i * 2 + 1] / 32768f else 0f
+                                val mixedL = mixLiveBroadcastSample(
+                                    micNormalized = micVal,
+                                    gameNormalized = gameVal,
+                                    teamNormalized = teamVal,
+                                    settings = currentSettings,
+                                    musicNormalized = musicL
+                                )
+                                val mixedR = mixLiveBroadcastSample(
+                                    micNormalized = micVal,
+                                    gameNormalized = gameVal,
+                                    teamNormalized = teamVal,
+                                    settings = currentSettings,
+                                    musicNormalized = musicR
+                                )
+                                if (shouldEmitMeter && (!isLight || (i and 1) == 0)) {
+                                    val normMixed = ((mixedL.toInt() + mixedR.toInt()) * 0.5f) / 32768f
+                                    masterSumSq += normMixed * normMixed
+                                }
+                                if (consumer != null) {
+                                    byteBuf.putShort(mixedL)
+                                    byteBuf.putShort(mixedR)
+                                }
+                            } else {
+                                val musicMono = if (hasActiveMusic) {
+                                    ((musicStereoBuf[i * 2].toInt() + musicStereoBuf[i * 2 + 1].toInt()) * 0.5f) / 32768f
+                                } else 0f
+                                val mixedShort = mixLiveBroadcastSample(
+                                    micNormalized = micVal,
+                                    gameNormalized = gameVal,
+                                    teamNormalized = teamVal,
+                                    settings = currentSettings,
+                                    musicNormalized = musicMono
+                                )
+                                if (shouldEmitMeter && (!isLight || (i and 1) == 0)) {
+                                    val normMixed = mixedShort / 32768f
+                                    masterSumSq += normMixed * normMixed
+                                }
+                                if (consumer != null) {
+                                    byteBuf.putShort(mixedShort)
+                                }
                             }
                         }
 
@@ -781,18 +817,22 @@ object ZroAudioEngine {
      * - Applies masterVolume scaling and soft-clipping.
      * - Enforces TEAM VOICE TO LIVE strictly: when settings.teamVoiceToLive is false,
      *   teammate voice is excluded from the live RTMP bus even if teamNormalized != 0.
+     * - Mixes active screen's background music scaled by `settings.musicVolume` (`0.0f..1.0f`)
+     *   only when `settings.musicEnabled` is true.
      */
     fun mixLiveBroadcastSample(
         micNormalized: Float,
         gameNormalized: Float,
         teamNormalized: Float,
-        settings: AudioSettings
+        settings: AudioSettings,
+        musicNormalized: Float = 0f
     ): Short {
         val mic = if (settings.micEnabled) micNormalized else 0f
         val game = if (settings.gameAudioEnabled) gameNormalized else 0f
         val team = if (settings.teamVoiceEnabled && settings.teamVoiceToLive) teamNormalized else 0f
+        val music = if (settings.musicEnabled) musicNormalized * settings.musicVolume.coerceIn(0f, 1f) else 0f
         val master = settings.masterVolume.coerceIn(0f, 1.5f)
-        return VoiceDspProcessor.softClipMix((mic + game + team) * master)
+        return VoiceDspProcessor.softClipMix((mic + game + team + music) * master)
     }
 
     private fun releaseCaptureResources() {

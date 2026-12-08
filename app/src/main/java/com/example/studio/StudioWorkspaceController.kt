@@ -69,6 +69,31 @@ object StudioWorkspaceReducer {
     }
 
     /**
+     * Assigns or clears the per-screen infinite-loop Background Music track for one of the 4 scenes
+     * (`Screen 1 • Live`, `Screen 2 • Start`, `Screen 3 • BRB`, `Screen 4 • End`).
+     */
+    fun setSceneBackgroundMusic(
+        state: StudioWorkspaceState,
+        slot: SceneSlot,
+        uri: String?,
+        displayName: String?
+    ): StudioWorkspaceState {
+        val scene = state.scenes[slot] ?: StudioWorkspaceState.defaultSceneFor(slot)
+        val cleanUri = uri?.trim()?.takeIf { it.isNotBlank() }
+        val cleanName = if (cleanUri != null) {
+            displayName?.trim()?.takeIf { it.isNotBlank() } ?: "Audio Track"
+        } else {
+            null
+        }
+        val updatedScene = scene.copy(
+            backgroundMusicUri = cleanUri,
+            backgroundMusicName = cleanName
+        )
+        val updatedScenes = state.scenes.toMutableMap().apply { put(slot, updatedScene) }
+        return state.copy(scenes = updatedScenes)
+    }
+
+    /**
      * One-Touch BRB / Privacy Switch:
      * Preserves the exact current gameplay scene without modifying or resetting it,
      * and switches immediately to the saved BRB / Privacy scene.

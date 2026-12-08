@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.ScreenRotation
@@ -220,7 +221,9 @@ fun ObsSceneStudioScreen(
     onReorderLayerTopToBottom: (Int, Int) -> Unit = { _, _ -> },
     onReplaceLayerSource: (SceneLayer) -> Unit = {},
     onUpdateWebScroll: (String, Int, Int, Boolean) -> Unit = { _, _, _, _ -> },
-    localCapturedFrame: Bitmap? = null
+    localCapturedFrame: Bitmap? = null,
+    onPickSceneBackgroundMusic: (SceneSlot) -> Unit = {},
+    onClearSceneBackgroundMusic: (SceneSlot) -> Unit = {}
 ) {
     val activeScene = workspace.activeScene
     val selectedLayer = activeScene.layers.firstOrNull { it.id == workspace.selectedLayerId }
@@ -567,7 +570,9 @@ fun ObsSceneStudioScreen(
             ) {
                 SceneSlot.entries.forEach { slot ->
                     val selected = workspace.activeSceneSlot == slot
-                    val sceneName = workspace.scenes[slot]?.name ?: slot.defaultName
+                    val sceneObj = workspace.scenes[slot]
+                    val sceneName = sceneObj?.name ?: slot.defaultName
+                    val hasMusic = !sceneObj?.backgroundMusicUri.isNullOrBlank()
                     Surface(
                         shape = RoundedCornerShape(6.dp),
                         color = if (selected) ZroCobalt.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
@@ -584,13 +589,26 @@ fun ObsSceneStudioScreen(
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text(
-                                text = slot.shortLabel,
-                                fontSize = 9.sp,
-                                lineHeight = 11.sp,
-                                fontFamily = JetBrainsMonoFontFamily,
-                                color = if (selected) ZroCobalt else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = slot.shortLabel,
+                                    fontSize = 9.sp,
+                                    lineHeight = 11.sp,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = if (selected) ZroCobalt else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (hasMusic) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MusicNote,
+                                        contentDescription = "Has background music",
+                                        tint = ZroEmerald,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                }
+                            }
                             Text(
                                 text = sceneName,
                                 fontSize = 11.sp,
@@ -599,6 +617,75 @@ fun ObsSceneStudioScreen(
                                 color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Compact Per-Screen Background Music Bar for active Screen 1 / 2 / 3 / 4
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(
+                    1.dp,
+                    if (!activeScene.backgroundMusicUri.isNullOrBlank()) ZroEmerald.copy(alpha = 0.5f)
+                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("scene_bg_music_bar_${activeScene.slot.name.lowercase()}")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = "Background Music",
+                        tint = if (!activeScene.backgroundMusicUri.isNullOrBlank()) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = if (!activeScene.backgroundMusicUri.isNullOrBlank()) {
+                            "${activeScene.slot.shortLabel} Music: ${activeScene.backgroundMusicName ?: "Audio Track"}"
+                        } else {
+                            "${activeScene.slot.shortLabel} Background Music: None"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (!activeScene.backgroundMusicUri.isNullOrBlank()) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    OutlinedButton(
+                        onClick = { onPickSceneBackgroundMusic(activeScene.slot) },
+                        shape = RoundedCornerShape(6.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier
+                            .height(28.dp)
+                            .testTag("pick_scene_music_btn_${activeScene.slot.name.lowercase()}")
+                    ) {
+                        Text(
+                            text = if (activeScene.backgroundMusicUri.isNullOrBlank()) "Pick Audio" else "Change",
+                            fontSize = 10.sp
+                        )
+                    }
+                    if (!activeScene.backgroundMusicUri.isNullOrBlank()) {
+                        IconButton(
+                            onClick = { onClearSceneBackgroundMusic(activeScene.slot) },
+                            modifier = Modifier
+                                .size(28.dp)
+                                .testTag("clear_scene_music_btn_${activeScene.slot.name.lowercase()}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Remove screen music",
+                                tint = ZroLiveRed,
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     }
@@ -2153,7 +2240,47 @@ fun ObsSceneStudioScreen(
                                     )
                                 }
                             }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            SectionHeader(
+                                title = "Background Music (Infinite Loop)",
+                                subtitle = "Plays exclusively when ${activeScene.slot.shortLabel} is active (.mp3, .m4a, .wav, .aac, .ogg)"
+                            )
                             Spacer(modifier = Modifier.height(6.dp))
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Button(
+                                    onClick = { onPickSceneBackgroundMusic(activeScene.slot) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = if (!activeScene.backgroundMusicUri.isNullOrBlank()) ZroEmerald else ZroCobalt,
+                                        contentColor = Color.White
+                                    ),
+                                    shape = RoundedCornerShape(6.dp),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("scene_settings_pick_music_btn")
+                                ) {
+                                    Icon(Icons.Rounded.MusicNote, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = activeScene.backgroundMusicName ?: "Select Audio File",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (!activeScene.backgroundMusicUri.isNullOrBlank()) {
+                                    OutlinedButton(
+                                        onClick = { onClearSceneBackgroundMusic(activeScene.slot) },
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier.testTag("scene_settings_clear_music_btn")
+                                    ) {
+                                        Text("Remove", color = ZroLiveRed)
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
                             OutlinedButton(
                                 onClick = onResetActiveScene,
                                 shape = RoundedCornerShape(6.dp),

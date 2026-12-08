@@ -348,11 +348,18 @@ class ZroMainViewModel(
 
         // Hydrate persisted Studio workspace for the active broadcast mode (16:9 Live, Shorts Live, or Dual Live)
         viewModelScope.launch(Dispatchers.IO) {
-            val initialMode = settingsStore.settingsFlow.first().stream.broadcastMode
+            val initialSettings = settingsStore.settingsFlow.first()
+            val initialMode = initialSettings.stream.broadcastMode
             val loaded = settingsStore.loadStudioWorkspaceForMode(initialMode)
             if (!userEditedStudioBeforeHydrate.get()) {
                 _studioState.value = loaded
                 ZroStreamCoordinator.updateStudioWorkspace(loaded)
+                com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+                    context = appContext,
+                    workspace = loaded,
+                    musicEnabled = initialSettings.audio.musicEnabled,
+                    musicVolume = initialSettings.audio.musicVolume
+                )
             }
             // Auto-clean orphaned leftover studio media files on app launch to prevent storage bloat
             runOrphanedMediaCleanup(loaded)
@@ -364,8 +371,15 @@ class ZroMainViewModel(
                 val next = StudioWorkspaceReducer.switchScene(_studioState.value, slot)
                 _studioState.value = next
                 ZroStreamCoordinator.updateStudioWorkspace(next)
+                val audioNow = settings.value.audio
+                com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+                    context = appContext,
+                    workspace = next,
+                    musicEnabled = audioNow.musicEnabled,
+                    musicVolume = audioNow.musicVolume
+                )
                 val mode = activeBroadcastMode()
-                settingsStore.saveStudioWorkspace(next, mode)
+                withContext(Dispatchers.IO) { settingsStore.saveStudioWorkspace(next, mode) }
                 if (dualTelemetry.value.role == DualPhoneRole.PHONE2_STUDIO &&
                     dualTelemetry.value.linkState == DualLinkState.CONNECTED
                 ) {
@@ -498,12 +512,21 @@ class ZroMainViewModel(
         viewModelScope.launch {
             ZroStreamCoordinator.audioQuickToggleEvents.collect { action ->
                 val cur = settings.value.audio
-                val updated = when (action) {
-                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_MIC -> cur.copy(micEnabled = !cur.micEnabled)
-                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_GAME -> cur.copy(gameAudioEnabled = !cur.gameAudioEnabled)
-                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_TEAM -> cur.copy(teamVoiceEnabled = !cur.teamVoiceEnabled)
+                when (action) {
+                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_MIC -> {
+                        updateAudioSettings(cur.copy(micEnabled = !cur.micEnabled))
+                    }
+                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_GAME -> {
+                        updateAudioSettings(cur.copy(gameAudioEnabled = !cur.gameAudioEnabled))
+                    }
+                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_TEAM -> {
+                        val nextTeamLive = !cur.teamVoiceToLive
+                        updateAudioSettings(cur.copy(teamVoiceToLive = nextTeamLive, teamVoiceEnabled = nextTeamLive))
+                    }
+                    ZroStreamCoordinator.AudioQuickAction.TOGGLE_MUSIC -> {
+                        toggleBackgroundMusic()
+                    }
                 }
-                updateAudioSettings(updated)
             }
         }
 
@@ -1007,6 +1030,12 @@ class ZroMainViewModel(
     fun updateAudioSettings(updated: AudioSettings) {
         ZroStreamCoordinator.currentAudioSettings = updated
         ZroAudioEngine.updateSettings(appContext, updated)
+        com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+            context = appContext,
+            workspace = _studioState.value,
+            musicEnabled = updated.musicEnabled,
+            musicVolume = updated.musicVolume
+        )
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveAudioSettings(updated)
             val roomId = _activeRoomId.value
@@ -1638,6 +1667,13 @@ class ZroMainViewModel(
         }
         _studioState.value = newState
         ZroStreamCoordinator.updateStudioWorkspace(newState)
+        val audioNow = settings.value.audio
+        com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+            context = appContext,
+            workspace = newState,
+            musicEnabled = audioNow.musicEnabled,
+            musicVolume = audioNow.musicVolume
+        )
         if (persist) {
             val mode = activeBroadcastMode()
             viewModelScope.launch(Dispatchers.IO) {
@@ -1649,6 +1685,46 @@ class ZroMainViewModel(
         }
     }
 
+    fun setSceneBackgroundMusic(slot: SceneSlot, uri: String?, displayName: String?) {
+        val next = StudioWorkspaceReducer.setSceneBackgroundMusic(
+            state = _studioState.value,
+            slot = slot,
+            uri = uri,
+            displayName = displayName
+        )
+        commitStudioState(next)
+        if (uri.isNullOrBlank()) {
+            showMessage("Cleared background music for ${slot.shortLabel}.")
+        } else {
+            val label = displayName?.takeIf { it.isNotBlank() } ?: "Audio track"
+            showMessage("${slot.shortLabel} music set: $label")
+        }
+    }
+
+    fun toggleBackgroundMusic() {
+        val cur = settings.value.audio
+        val nextEnabled = !cur.musicEnabled
+        val activeScene = _studioState.value.activeScene
+        updateAudioSettings(cur.copy(musicEnabled = nextEnabled))
+        if (nextEnabled) {
+            if (activeScene.backgroundMusicUri.isNullOrBlank()) {
+                showMessage("Music ON — select a song for ${activeScene.slot.shortLabel} in Studio.")
+            } else {
+                val track = activeScene.backgroundMusicName ?: "${activeScene.slot.shortLabel} track"
+                showMessage("Music ON • Looping $track")
+            }
+        } else {
+            showMessage("Music OFF")
+        }
+    }
+
+    fun setMusicVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        val cur = settings.value.audio
+        com.example.audio.BackgroundMusicEngine.setVolume(clamped)
+        updateAudioSettings(cur.copy(musicVolume = clamped))
+    }
+
     fun undoStudio() {
         val prev = undoStack.removeLastOrNull() ?: return
         redoStack.addLast(_studioState.value)
@@ -1656,6 +1732,13 @@ class ZroMainViewModel(
         _canRedo.value = redoStack.isNotEmpty()
         _studioState.value = prev
         ZroStreamCoordinator.updateStudioWorkspace(prev)
+        val audioNow = settings.value.audio
+        com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+            context = appContext,
+            workspace = prev,
+            musicEnabled = audioNow.musicEnabled,
+            musicVolume = audioNow.musicVolume
+        )
         val mode = activeBroadcastMode()
         viewModelScope.launch(Dispatchers.IO) { settingsStore.saveStudioWorkspace(prev, mode) }
         showMessage("Undid last Studio change")
@@ -1668,6 +1751,13 @@ class ZroMainViewModel(
         _canRedo.value = redoStack.isNotEmpty()
         _studioState.value = next
         ZroStreamCoordinator.updateStudioWorkspace(next)
+        val audioNow = settings.value.audio
+        com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
+            context = appContext,
+            workspace = next,
+            musicEnabled = audioNow.musicEnabled,
+            musicVolume = audioNow.musicVolume
+        )
         val mode = activeBroadcastMode()
         viewModelScope.launch(Dispatchers.IO) { settingsStore.saveStudioWorkspace(next, mode) }
         showMessage("Redid Studio change")
@@ -2834,6 +2924,12 @@ class ZroMainViewModel(
             DualPhoneProtocol.CMD_SET_TEAM_VOICE_LIVE -> {
                 setTeamVoiceToLive(cmd.boolArg)
             }
+            DualPhoneProtocol.CMD_TOGGLE_MUSIC -> {
+                toggleBackgroundMusic()
+            }
+            DualPhoneProtocol.CMD_SET_MUSIC_VOL -> {
+                setMusicVolume(cmd.floatArg)
+            }
             DualPhoneProtocol.CMD_SWITCH_SCENE -> {
                 val slot = SceneSlot.fromName(cmd.stringArg)
                 val next = StudioWorkspaceReducer.switchScene(_studioState.value, slot)
@@ -2905,10 +3001,10 @@ class ZroMainViewModel(
 
     fun setTeamVoiceToLive(enabled: Boolean) {
         val cur = settings.value.audio
-        updateAudioSettings(cur.copy(teamVoiceToLive = enabled))
+        updateAudioSettings(cur.copy(teamVoiceToLive = enabled, teamVoiceEnabled = enabled))
         showMessage(
-            if (enabled) "TEAM VOICE TO LIVE: ON — Consented squad voice now mixed into broadcast."
-            else "TEAM VOICE TO LIVE: OFF — Squad stays private in your headphones."
+            if (enabled) "Team Unmute — Consented squad voice now mixed into broadcast."
+            else "Team Mute — Squad voice muted from stream."
         )
     }
 
