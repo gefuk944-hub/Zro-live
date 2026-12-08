@@ -66,6 +66,8 @@ class GlLiveStreamCompositor(
     companion object {
         private const val TAG = "GlLiveStreamCompositor"
         const val DEFAULT_FPS = 30
+        const val IN_APP_PREVIEW_MAX_FPS = 30
+        const val IN_APP_PREVIEW_MIN_INTERVAL_MS = 33L // Clean 30 FPS throttle for in-app preview
         const val WEB_OVERLAY_UPLOAD_INTERVAL_MS = 80L // ~12.5 FPS (within 10–15 FPS budget)
         private const val MAX_OVERLAY_SLOTS = 12
         private const val EGL_RECORDABLE_ANDROID = 0x3142
@@ -228,8 +230,14 @@ class GlLiveStreamCompositor(
     }
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglConfig: EGLConfig? = null
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+
+    // Optional secondary zero-copy EGL window surface for in-app Live Studio Preview (30fps throttled)
+    private var boundPreviewSurface: Surface? = null
+    private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var previewLastSwapMs: Long = 0L
 
     private var oesProgram = 0
     private var oesPosLoc = -1
@@ -245,6 +253,11 @@ class GlLiveStreamCompositor(
     private var floatingPreviewLastCaptureMs = 0L
     private var floatingPreviewReadBuf: ByteBuffer? = null
     private var floatingPreviewFullBitmap: Bitmap? = null
+    // Pre-allocated double-buffered thumbnail bitmaps + Canvas + Matrix (ZERO per-frame allocations)
+    private val floatingThumbBuffers = arrayOfNulls<Bitmap>(2)
+    private val floatingThumbCanvases = arrayOfNulls<Canvas>(2)
+    private var floatingThumbIdx = 0
+    private val floatingThumbMatrix = android.graphics.Matrix()
     private var overlayTexLoc = -1
     private var overlayMvpLoc = -1
     private var overlaySamplerLoc = -1
@@ -339,6 +352,7 @@ class GlLiveStreamCompositor(
                 return false
             }
             val config = configs[0]!!
+            eglConfig = config
 
             val contextAttribs = intArrayOf(
                 EGL14.EGL_CONTEXT_CLIENT_VERSION, 2,
@@ -655,15 +669,25 @@ class GlLiveStreamCompositor(
                 floatingPreviewLastCaptureMs = nowElapsedMs
                 captureFloatingPreviewThumbnail()
             }
-            return submitFrame(presentationTimeNs)
+            val submitted = submitFrame(presentationTimeNs)
+            renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
+            return submitted
         }
 
         // 2. Non-Gameplay Scenes (Screen 2 • Start, Screen 3 • BRB, Screen 4 • End) or BRB mode:
-        //    Render the exact saved scene layers immediately into live RTMP output + floating Preview!
+        //    Render live OES Screen Capture if visible & not BRB, then composite saved scene layers & WebView overlays!
         if (workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE || workspace.brbActive) {
+            val sceneLayers = workspace.activeScene.layers
+            if (!workspace.brbActive) {
+                for (i in 0 until sceneLayers.size) {
+                    val layer = sceneLayers[i]
+                    if (layer.visible && layer.type == LayerSourceType.GAMEPLAY_SCREEN) {
+                        drawGameplayLayer(layer, remoteGameplayBitmap)
+                    }
+                }
+            }
             drawFullSceneViaCanvas(workspace, remoteGameplayBitmap, nowElapsedMs)
             // Also draw any live WebView overlays placed on Screen 2/3/4
-            val sceneLayers = workspace.activeScene.layers
             for (i in 0 until sceneLayers.size) {
                 val layer = sceneLayers[i]
                 if (layer.visible && layer.type == LayerSourceType.BROWSER_WEB) {
@@ -676,7 +700,9 @@ class GlLiveStreamCompositor(
                 floatingPreviewLastCaptureMs = nowElapsedMs
                 captureFloatingPreviewThumbnail()
             }
-            return submitFrame(presentationTimeNs)
+            val submitted = submitFrame(presentationTimeNs)
+            renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
+            return submitted
         }
 
         val activeScene = workspace.activeScene
@@ -732,7 +758,88 @@ class GlLiveStreamCompositor(
             captureFloatingPreviewThumbnail()
         }
 
-        return submitFrame(presentationTimeNs)
+        val submitted = submitFrame(presentationTimeNs)
+        renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
+        return submitted
+    }
+
+    /**
+     * Zero-copy shared OpenGL ES rendering directly to the in-app `Live Studio Preview` TextureView
+     * Surface (throttled cleanly to 30 FPS with zero Bitmap allocations and zero recursive lag).
+     * Automatically releases the secondary EGLSurface when the app moves to background (0ms GPU cost while gaming).
+     */
+    private fun renderToInAppPreviewSurfaceIfAttached(nowElapsedMs: Long) {
+        val target = ZroStreamCoordinator.liveStudioPreviewTarget.get()
+        if (target == null || !target.surface.isValid) {
+            destroyPreviewEglSurface()
+            return
+        }
+        if ((nowElapsedMs - previewLastSwapMs) < IN_APP_PREVIEW_MIN_INTERVAL_MS) {
+            return
+        }
+        val cfg = eglConfig ?: return
+        runCatching {
+            if (boundPreviewSurface !== target.surface || previewEglSurface == EGL14.EGL_NO_SURFACE) {
+                destroyPreviewEglSurface()
+                val created = EGL14.eglCreateWindowSurface(
+                    eglDisplay,
+                    cfg,
+                    target.surface,
+                    intArrayOf(EGL14.EGL_NONE),
+                    0
+                )
+                if (created == null || created == EGL14.EGL_NO_SURFACE) {
+                    return
+                }
+                previewEglSurface = created
+                boundPreviewSurface = target.surface
+            }
+
+            if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
+                val pw = target.width.coerceAtLeast(1)
+                val ph = target.height.coerceAtLeast(1)
+                GLES20.glViewport(0, 0, pw, ph)
+                GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
+                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                computeAspectLockMatrix(
+                    srcWidth = sourceWidth.get(),
+                    srcHeight = sourceHeight.get(),
+                    dstWidth = pw,
+                    dstHeight = ph,
+                    fillMode = false,
+                    outMatrix = mvpMatrix
+                )
+                drawOesQuad(
+                    mvp = mvpMatrix,
+                    texMat = stMatrix,
+                    cropLeft = 0f,
+                    cropTop = 0f,
+                    cropRight = 0f,
+                    cropBottom = 0f,
+                    alpha = 1f
+                )
+                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                previewLastSwapMs = nowElapsedMs
+            }
+        }.onFailure {
+            destroyPreviewEglSurface()
+        }
+        // Always restore primary MediaCodec encoder EGLSurface before returning
+        runCatching {
+            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+            GLES20.glViewport(0, 0, outputWidth, outputHeight)
+        }
+    }
+
+    private fun destroyPreviewEglSurface() {
+        if (previewEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            runCatching {
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
+            }
+        }
+        previewEglSurface = EGL14.EGL_NO_SURFACE
+        boundPreviewSurface = null
     }
 
     private fun captureFloatingPreviewThumbnail() {
@@ -756,16 +863,23 @@ class GlLiveStreamCompositor(
                 floatingPreviewFullBitmap = fullBmp
             }
             fullBmp.copyPixelsFromBuffer(buf)
-            // Downscale & vertically flip (OpenGL bottom-left origin -> Android top-left origin)
+            // Downscale & vertically flip using pre-allocated double-buffered Bitmaps + Canvas + Matrix (zero GC churn)
             val thumbW = if (w >= h) 320 else 180
             val thumbH = if (w >= h) 180 else 320
-            val matrix = android.graphics.Matrix().apply {
-                postScale(thumbW.toFloat() / w.toFloat(), -(thumbH.toFloat() / h.toFloat()))
-                postTranslate(0f, thumbH.toFloat())
+            val nextIdx = (floatingThumbIdx + 1) % 2
+            var thumb = floatingThumbBuffers[nextIdx]
+            if (thumb == null || thumb.isRecycled || thumb.width != thumbW || thumb.height != thumbH) {
+                runCatching { thumb?.recycle() }
+                thumb = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.RGB_565)
+                floatingThumbBuffers[nextIdx] = thumb
+                floatingThumbCanvases[nextIdx] = Canvas(thumb)
             }
-            val thumb = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.RGB_565)
-            val canvas = android.graphics.Canvas(thumb)
-            canvas.drawBitmap(fullBmp, matrix, null)
+            val canvas = floatingThumbCanvases[nextIdx] ?: Canvas(thumb).also { floatingThumbCanvases[nextIdx] = it }
+            floatingThumbMatrix.reset()
+            floatingThumbMatrix.postScale(thumbW.toFloat() / w.toFloat(), -(thumbH.toFloat() / h.toFloat()))
+            floatingThumbMatrix.postTranslate(0f, thumbH.toFloat())
+            canvas.drawBitmap(fullBmp, floatingThumbMatrix, null)
+            floatingThumbIdx = nextIdx
             ZroStreamCoordinator.updateLocalCapturedFrame(thumb)
         }
     }
@@ -1158,6 +1272,11 @@ class GlLiveStreamCompositor(
                 runCatching { GLES20.glDeleteProgram(overlayProgram) }
                 overlayProgram = 0
             }
+            if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(eglDisplay, previewEglSurface) }
+                previewEglSurface = EGL14.EGL_NO_SURFACE
+            }
+            boundPreviewSurface = null
             if (eglSurface != EGL14.EGL_NO_SURFACE) {
                 runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
                 eglSurface = EGL14.EGL_NO_SURFACE
@@ -1168,6 +1287,7 @@ class GlLiveStreamCompositor(
             }
             runCatching { EGL14.eglTerminate(eglDisplay) }
             eglDisplay = EGL14.EGL_NO_DISPLAY
+            eglConfig = null
         }
         overlaySlots.clear()
         failedImageKeys.clear()
@@ -1182,5 +1302,10 @@ class GlLiveStreamCompositor(
         floatingPreviewReadBuf = null
         runCatching { floatingPreviewFullBitmap?.recycle() }
         floatingPreviewFullBitmap = null
+        for (i in floatingThumbBuffers.indices) {
+            runCatching { floatingThumbBuffers[i]?.recycle() }
+            floatingThumbBuffers[i] = null
+            floatingThumbCanvases[i] = null
+        }
     }
 }

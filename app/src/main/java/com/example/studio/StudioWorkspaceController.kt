@@ -711,9 +711,9 @@ object StudioWorkspaceReducer {
         }
         val baseCaptureLayer = SceneLayer(
             id = "${scene.slot.name.lowercase()}_gameplay_base",
-            name = "Gameplay Capture",
+            name = if (scene.slot == SceneSlot.GAMEPLAY_LIVE) "Gameplay Capture" else "Screen Capture",
             type = LayerSourceType.GAMEPLAY_SCREEN,
-            visible = scene.slot == SceneSlot.GAMEPLAY_LIVE,
+            visible = true,
             locked = false,
             zIndex = 0,
             x = 0f,

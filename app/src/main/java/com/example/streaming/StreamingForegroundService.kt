@@ -1616,6 +1616,21 @@ class StreamingForegroundService : Service() {
                     width = activeStreamWidth,
                     height = activeStreamHeight
                 )
+                val nextFps = ZroStreamingEngine.computeThermalTargetFps(
+                    baseFps = baseSessionFps,
+                    thermalStatus = status
+                )
+                val fpsChanged = nextFps != activeSessionFps
+                if (fpsChanged) {
+                    activeSessionFps = nextFps
+                    thermalFpsThrottledFlag = nextFps < baseSessionFps
+                    ZroStreamCoordinator.updateTelemetry { prev ->
+                        prev.copy(
+                            targetFps = activeSessionFps,
+                            thermalFpsThrottled = thermalFpsThrottledFlag
+                        )
+                    }
+                }
                 if (nextBitrate != activeBitrateKbps) {
                     applyDynamicVideoBitrate(nextBitrate)
                     StreamStateManager.updateNetworkMetrics(

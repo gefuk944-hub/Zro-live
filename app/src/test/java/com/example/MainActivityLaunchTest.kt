@@ -70,19 +70,20 @@ class MainActivityLaunchTest {
         composeRule.onNodeWithTag("studio_back_button").performClick()
         composeRule.onNodeWithText("Remote Control").assertIsDisplayed()
 
-        // 4. Remote Control Deck: 3-column button grid, Master Volume + Team Voice Mute, One-Touch BRB/Resume, Chat -> Back to Remote
+        // 4. Remote Control Deck: 3-column button grid, Master Volume + Music Volume + Team Voice Mute, One-Touch BRB, Chat -> Back to Remote
+        composeRule.onNodeWithTag("dual_studio_list")
+            .performScrollToNode(hasTestTag("remote_tile_start_live"))
         composeRule.onNodeWithTag("remote_tile_start_live").assertIsDisplayed()
+        composeRule.onNodeWithTag("remote_tile_music_toggle").assertIsDisplayed()
         // Scroll to Row 4 (BRB & Chat) on compact screen and trigger One-Touch BRB
         composeRule.onNodeWithTag("dual_studio_list")
             .performScrollToNode(hasTestTag("remote_tile_brb_privacy"))
         composeRule.onNodeWithTag("remote_tile_brb_privacy").assertIsDisplayed()
         composeRule.onNodeWithTag("remote_tile_open_chat").assertIsDisplayed()
         composeRule.onNodeWithTag("remote_tile_brb_privacy").performClick()
-        // Scroll up to Resume Game Scene banner & restore saved gameplay scene
-        composeRule.onNodeWithTag("dual_studio_list")
-            .performScrollToNode(hasTestTag("brb_resume_game_scene_btn"))
-        composeRule.onNodeWithTag("brb_resume_game_scene_btn").assertIsDisplayed()
-        composeRule.onNodeWithTag("brb_resume_game_scene_btn").performClick()
+        // Verify removed BRB/PRIVACY banner never appears (no layout jumping) & toggle BRB back off cleanly
+        composeRule.onNodeWithTag("brb_resume_game_scene_btn").assertDoesNotExist()
+        composeRule.onNodeWithTag("remote_tile_brb_privacy").performClick()
         // Open Chat from Remote Deck -> Back returns directly to Remote Control (not Home!)
         composeRule.onNodeWithTag("dual_studio_list")
             .performScrollToNode(hasTestTag("remote_tile_open_chat"))
@@ -90,10 +91,11 @@ class MainActivityLaunchTest {
         composeRule.onNodeWithText("Live Chat").assertIsDisplayed()
         composeRule.onNodeWithTag("chat_back_button").performClick()
         composeRule.onNodeWithText("Remote Control").assertIsDisplayed()
-        // Verify Master Volume slider and single Team Voice Mute button exist
+        // Verify Master Volume slider, Music Volume slider, and single Team Voice Mute button exist
         composeRule.onNodeWithTag("dual_studio_list")
             .performScrollToNode(hasTestTag("remote_team_voice_mute_btn"))
         composeRule.onNodeWithTag("remote_master_volume_slider").assertIsDisplayed()
+        composeRule.onNodeWithTag("remote_music_volume_slider").assertIsDisplayed()
         composeRule.onNodeWithTag("remote_team_voice_mute_btn").assertIsDisplayed()
 
         // 5. Camera Settings subpage & Back button

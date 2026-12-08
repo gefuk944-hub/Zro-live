@@ -783,4 +783,54 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(0, mutedMusic.toInt())
         assertTrue("Active music must mix directly into 48kHz RTMP PCM bus", fullMusic > 10_000)
     }
+
+    // --- 22. Permanent Non-Deletable Screen Capture Layer on ALL 4 Scenes (Scenes 1, 2, 3 & 4) ---
+
+    @Test
+    fun allFourScenes_containPermanentNonDeletableScreenCaptureBaseLayerAtZIndexZero() {
+        val ws = StudioWorkspaceState()
+        for (slot in SceneSlot.entries) {
+            val scene = ws.scenes[slot]
+            assertNotNull("Scene $slot must exist", scene)
+            val baseLayer = scene!!.layers.firstOrNull { it.type == LayerSourceType.GAMEPLAY_SCREEN }
+            assertNotNull("Scene $slot must include a Screen Capture base layer", baseLayer)
+            assertEquals("Scene $slot Screen Capture must sit at zIndex = 0", 0, baseLayer!!.zIndex)
+            assertTrue("Scene $slot Screen Capture must be protected", baseLayer.isProtectedScreenCapture)
+
+            // Attempting to delete Screen Capture on ANY of the 4 scenes MUST be ignored
+            val activeWs = ws.copy(activeSceneSlot = slot)
+            val afterDelete = StudioWorkspaceReducer.deleteLayer(activeWs, baseLayer.id)
+            assertTrue(
+                "Scene $slot Screen Capture layer must never be deleted",
+                afterDelete.activeScene.layers.any { it.id == baseLayer.id }
+            )
+
+            // Auto-recreate safeguard restores missing Screen Capture at zIndex = 0 for every scene slot
+            val strippedScene = scene.copy(layers = scene.layers.filterNot { it.type == LayerSourceType.GAMEPLAY_SCREEN })
+            val restoredScene = StudioWorkspaceReducer.ensureProtectedScreenCaptureLayer(strippedScene)
+            val restoredBase = restoredScene.layers.firstOrNull { it.type == LayerSourceType.GAMEPLAY_SCREEN }
+            assertNotNull("Safeguard must recreate Screen Capture for $slot", restoredBase)
+            assertEquals(0, restoredBase!!.zIndex)
+            assertTrue(restoredBase.visible)
+        }
+    }
+
+    // --- 23. Low-End Anti-Heating Thermal FPS Throttling & Zero-Copy 30fps Preview Cap ---
+
+    @Test
+    fun thermalAdaptiveFpsScaling_andZeroCopyPreviewThrottle() {
+        // Normal / Light thermal status keeps full requested FPS
+        assertEquals(60, ZroStreamingEngine.computeThermalTargetFps(baseFps = 60, thermalStatus = 0))
+        assertEquals(60, ZroStreamingEngine.computeThermalTargetFps(baseFps = 60, thermalStatus = 1))
+        // Moderate thermal status gently caps 60fps -> 45fps while keeping 30fps intact
+        assertEquals(45, ZroStreamingEngine.computeThermalTargetFps(baseFps = 60, thermalStatus = 2))
+        assertEquals(30, ZroStreamingEngine.computeThermalTargetFps(baseFps = 30, thermalStatus = 2))
+        // Severe thermal status smoothly caps to 30fps; Critical caps to 24fps
+        assertEquals(30, ZroStreamingEngine.computeThermalTargetFps(baseFps = 60, thermalStatus = 3))
+        assertEquals(24, ZroStreamingEngine.computeThermalTargetFps(baseFps = 60, thermalStatus = 4))
+
+        // Shared zero-copy GL in-app preview strictly throttled to 30fps (~33ms)
+        assertEquals(30, com.example.streaming.GlLiveStreamCompositor.IN_APP_PREVIEW_MAX_FPS)
+        assertTrue(com.example.streaming.GlLiveStreamCompositor.IN_APP_PREVIEW_MIN_INTERVAL_MS >= 33L)
+    }
 }

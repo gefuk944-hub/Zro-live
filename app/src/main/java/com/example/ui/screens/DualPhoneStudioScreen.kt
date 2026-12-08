@@ -405,44 +405,6 @@ fun DualPhoneStudioScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (activeSection == DualStudioSection.REMOTE_DECK) {
-                // One-Touch BRB Active Recovery Banner
-                if (workspace.brbActive) {
-                    item {
-                        GlassCard(accentBorder = ZroAmber) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "BRB / PRIVACY ACTIVE",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontFamily = JetBrainsMonoFontFamily,
-                                        fontWeight = FontWeight.Bold,
-                                        color = ZroAmber
-                                    )
-                                    Text(
-                                        text = "Gameplay & Facecam are hidden. Saved Gameplay scene is untouched.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Button(
-                                    onClick = onResumeFromBrb,
-                                    colors = ButtonDefaults.buttonColors(containerColor = ZroEmerald, contentColor = Color.Black),
-                                    shape = RoundedCornerShape(6.dp),
-                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                    modifier = Modifier.testTag("brb_resume_game_scene_btn")
-                                ) {
-                                    Text("RESUME GAME", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold)
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // Full Live Interactive Studio Preview (mirrors Studio canvas & supports Scene 1-4 switching + live layer editing)
                 item {
                     val activeScene = workspace.activeScene

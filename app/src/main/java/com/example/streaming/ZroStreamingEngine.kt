@@ -172,6 +172,23 @@ class ZroStreamingEngine(
         }
 
         /**
+         * Proactive thermal FPS scaling driven by `PowerManager.addThermalStatusListener` (API 29+):
+         * - `THERMAL_STATUS_NONE` / `LIGHT` (0..1): full requested FPS.
+         * - `THERMAL_STATUS_MODERATE` (2): gently caps high-FPS sessions (60/90 -> 45 FPS).
+         * - `THERMAL_STATUS_SEVERE` (3): smoothly steps down to 30 FPS to prevent thermal shutdown.
+         * - `THERMAL_STATUS_CRITICAL`+ (>= 4): caps to 24 FPS for emergency heat dissipation.
+         */
+        fun computeThermalTargetFps(baseFps: Int, thermalStatus: Int): Int {
+            val safeBase = baseFps.coerceIn(15, 90)
+            return when {
+                thermalStatus >= 4 -> minOf(safeBase, 24).coerceAtLeast(15)
+                thermalStatus == 3 -> minOf(safeBase, 30).coerceAtLeast(15)
+                thermalStatus == 2 -> if (safeBase >= 60) 45 else safeBase
+                else -> safeBase
+            }
+        }
+
+        /**
          * Computes the 1-second BGMI Ping Guard ABR step:
          * - When RTMP socket write latency exceeds 120ms, lowers bitrate by 25% (floor 1800 kbps at 720p).
          * - When network stays healthy (< 80ms for >= 4 ticks), gradually restores toward target.

@@ -136,6 +136,14 @@ object ZroStreamCoordinator {
     // Live pre-stream capture preview surface (bound by LiveStudioScreen SurfaceView)
     val previewSurfaceRef = AtomicReference<Surface?>(null)
 
+    // Shared zero-copy OpenGL ES in-app preview Surface target (bound by StudioCanvasPreview TextureView)
+    data class LivePreviewSurfaceTarget(
+        val surface: Surface,
+        val width: Int,
+        val height: Int
+    )
+    val liveStudioPreviewTarget = AtomicReference<LivePreviewSurfaceTarget?>(null)
+
     private val sessionLock = AtomicBoolean(false)
     private val captureLock = AtomicBoolean(false)
 
@@ -262,6 +270,22 @@ object ZroStreamCoordinator {
                 action = StreamingForegroundService.ACTION_UPDATE_PREVIEW_SURFACE
             }
             runCatching { context.startService(intent) }
+        }
+    }
+
+    fun setLiveStudioPreviewSurface(surface: Surface?, width: Int, height: Int) {
+        if (surface == null || !surface.isValid || width <= 0 || height <= 0) {
+            liveStudioPreviewTarget.set(null)
+        } else {
+            liveStudioPreviewTarget.set(LivePreviewSurfaceTarget(surface, width, height))
+        }
+    }
+
+    fun clearLiveStudioPreviewSurfaceIfMatches(surface: Surface?) {
+        if (surface == null) return
+        val current = liveStudioPreviewTarget.get()
+        if (current?.surface === surface) {
+            liveStudioPreviewTarget.compareAndSet(current, null)
         }
     }
 

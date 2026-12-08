@@ -2,7 +2,10 @@ package com.example.ui.components
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
@@ -311,58 +314,8 @@ fun StudioCanvasPreview(
                     }
                 }
 
-                // Selectable Grid Overlay (2x6 default, 4x4, or Grid Off) + Safe Area + Illuminated 1dp Center Snap Guides
+                // Keep preview clean (no inner grid or blue cross lines); only show active selection/crop handles when dragging/resizing
                 val selectedLayer = sortedLayers.firstOrNull { it.id == workspace.selectedLayerId && it.visible }
-                val snapGuideState = remember(selectedLayer, isActivelyDraggingLayer, workspace.showSnapGuides) {
-                    if (selectedLayer != null && isActivelyDraggingLayer && workspace.showSnapGuides) {
-                        StudioWorkspaceReducer.computeCenterSnapGuides(selectedLayer)
-                    } else {
-                        com.example.studio.SnapGuideState()
-                    }
-                }
-                val gridMode = if (workspace.showGrid) workspace.gridMode else CanvasGridMode.OFF
-                if (gridMode != CanvasGridMode.OFF || workspace.showSafeArea || workspace.showSnapGuides) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
-                        if (gridMode != CanvasGridMode.OFF && gridMode.cols > 0 && gridMode.rows > 0) {
-                            val gridColor = Color.White.copy(alpha = 0.14f)
-                            for (c in 1 until gridMode.cols) {
-                                val x = size.width * (c.toFloat() / gridMode.cols)
-                                drawLine(gridColor, Offset(x, 0f), Offset(x, size.height), strokeWidth = 1f)
-                            }
-                            for (r in 1 until gridMode.rows) {
-                                val y = size.height * (r.toFloat() / gridMode.rows)
-                                drawLine(gridColor, Offset(0f, y), Offset(size.width, y), strokeWidth = 1f)
-                            }
-                        }
-                        if (workspace.showSnapGuides) {
-                            val oneDpPx = 1.dp.toPx()
-                            val vGuideColor = if (snapGuideState.snappedCenterX) ZroCobalt else ZroCobalt.copy(alpha = 0.24f)
-                            val hGuideColor = if (snapGuideState.snappedCenterY) ZroCobalt else ZroCobalt.copy(alpha = 0.24f)
-                            drawLine(
-                                vGuideColor,
-                                Offset(size.width / 2f, 0f),
-                                Offset(size.width / 2f, size.height),
-                                strokeWidth = if (snapGuideState.snappedCenterX) oneDpPx * 1.35f else oneDpPx
-                            )
-                            drawLine(
-                                hGuideColor,
-                                Offset(0f, size.height / 2f),
-                                Offset(size.width, size.height / 2f),
-                                strokeWidth = if (snapGuideState.snappedCenterY) oneDpPx * 1.35f else oneDpPx
-                            )
-                        }
-                        if (workspace.showSafeArea) {
-                            val insetX = size.width * 0.05f
-                            val insetY = size.height * 0.05f
-                            drawRect(
-                                color = ZroAmber.copy(alpha = 0.55f),
-                                topLeft = Offset(insetX, insetY),
-                                size = Size(size.width - insetX * 2f, size.height - insetY * 2f),
-                                style = Stroke(width = 1.5f)
-                            )
-                        }
-                    }
-                }
 
                 // Top-most OBS Selection Box & 8 Draggable Transform Handles OR 4-Edge Crop Handles
                 // Completely hidden when deselected (selectedLayerId == null) or when interacting directly inside a WebView
@@ -399,38 +352,6 @@ fun StudioCanvasPreview(
                                 )
                             },
                             onDragFinished = onDragFinished
-                        )
-                    }
-                }
-
-                // Compact top-left Scene & Grid status pill
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp),
-                    shape = RoundedCornerShape(4.dp),
-                    color = Color(0xCC0C0E12),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        if (scene.sceneLocked) {
-                            Icon(
-                                imageVector = Icons.Rounded.Lock,
-                                contentDescription = "Scene Locked",
-                                tint = ZroAmber,
-                                modifier = Modifier.size(10.dp)
-                            )
-                        }
-                        Text(
-                            text = "${scene.name} • ${if (scene.isVertical) "9:16 (1080×1920)" else "16:9 (1920×1080)"}" +
-                                if (gridMode != CanvasGridMode.OFF) " • ${gridMode.label}" else "",
-                            fontSize = 9.sp,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            color = Color(0xFFD1D5DB)
                         )
                     }
                 }
@@ -1053,16 +974,47 @@ private fun LayerContentVisual(
             ) {
                 val isPhone2 = dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
                 val isConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
+                val liveTelemetry by ZroStreamCoordinator.telemetry.collectAsStateWithLifecycle()
+                val isLiveStreamingNow = liveTelemetry.state.isActive
                 // Real gameplay frame priority:
                 // 1) Connected 2nd Phone mirrored feed
-                // 2) Streaming phone's real MediaProjection screen capture (Solo mode OR Auto Solo fallback)
+                // 2) Active zero-copy OpenGL ES live capture TextureView (immediate on Go Live, 30fps throttled, zero Bitmap churn)
+                // 3) Pre-stream MediaProjection Bitmap preview (or fallback)
                 val activeGameplayBitmap: Bitmap? = when {
                     isPhone2 && isConnected -> mirroredFrame
                     isPhone2 && !isConnected -> if (isAutoSoloFallback) localCapturedFrame else null
                     else -> mirroredFrame ?: localCapturedFrame
                 }
+                val useZeroCopyGlPreview = isLiveStreamingNow &&
+                    (!isPhone2 || isAutoSoloFallback) &&
+                    mirroredFrame == null &&
+                    !chromaActive
 
-                if (activeGameplayBitmap != null && !activeGameplayBitmap.isRecycled) {
+                if (useZeroCopyGlPreview) {
+                    LiveGlCapturePreviewSurface(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("live_gl_capture_preview_surface")
+                    )
+                    if (isPhone2 && !isConnected && isAutoSoloFallback) {
+                        Surface(
+                            shape = RoundedCornerShape(4.dp),
+                            color = ZroAmber.copy(alpha = 0.88f),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(6.dp)
+                        ) {
+                            Text(
+                                text = "AUTO SOLO • LOCAL SCREEN",
+                                fontSize = 8.sp,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.Black,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                } else if (activeGameplayBitmap != null && !activeGameplayBitmap.isRecycled) {
                     val displayFrame = remember(activeGameplayBitmap, chromaActive, layer.graphicAdjustment.chromaKey) {
                         if (chromaActive) {
                             ChromaKeyProcessor.applyChromaKey(activeGameplayBitmap, layer.graphicAdjustment.chromaKey)
@@ -2018,3 +1970,72 @@ fun FullScreen16x9PreviewDialog(
         }
     }
 }
+
+/**
+ * Zero-copy OpenGL ES live capture preview host bound directly to [ZroStreamCoordinator.liveStudioPreviewTarget].
+ * Wrapped inside [NonTouchInterceptingPreviewContainer] so dragging/selecting layers on the canvas works smoothly,
+ * and cleans up its EGL window Surface immediately on detach/background for zero GPU cost while gaming.
+ */
+@Composable
+private fun LiveGlCapturePreviewSurface(
+    modifier: Modifier = Modifier
+) {
+    val activeSurfaceHolder = remember { arrayOfNulls<Surface>(1) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val prev = activeSurfaceHolder[0]
+            activeSurfaceHolder[0] = null
+            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
+            runCatching { prev?.release() }
+        }
+    }
+
+    AndroidView(
+        modifier = modifier,
+        factory = { ctx ->
+            NonTouchInterceptingPreviewContainer(ctx).apply {
+                val tv = TextureView(ctx).apply {
+                    isOpaque = false
+                    isClickable = false
+                    isFocusable = false
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            val prev = activeSurfaceHolder[0]
+                            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
+                            runCatching { prev?.release() }
+                            val surface = runCatching { Surface(st) }.getOrNull()
+                            activeSurfaceHolder[0] = surface
+                            ZroStreamCoordinator.setLiveStudioPreviewSurface(surface, width, height)
+                        }
+
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                            val surface = activeSurfaceHolder[0]
+                            if (surface != null && surface.isValid) {
+                                ZroStreamCoordinator.setLiveStudioPreviewSurface(surface, width, height)
+                            }
+                        }
+
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            val prev = activeSurfaceHolder[0]
+                            activeSurfaceHolder[0] = null
+                            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
+                            runCatching { prev?.release() }
+                            return true
+                        }
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                    }
+                }
+                addView(
+                    tv,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    )
+                )
+            }
+        }
+    )
+}
+
