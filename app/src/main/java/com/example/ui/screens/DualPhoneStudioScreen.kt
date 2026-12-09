@@ -396,7 +396,21 @@ fun DualPhoneStudioScreen(
             }
         }
 
+        val dualListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        androidx.compose.runtime.LaunchedEffect(dualListState) {
+            androidx.compose.runtime.snapshotFlow { dualListState.isScrollInProgress }
+                .collect { scrolling ->
+                    com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                }
+        }
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose {
+                com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false)
+            }
+        }
+
         LazyColumn(
+            state = dualListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -406,7 +420,7 @@ fun DualPhoneStudioScreen(
         ) {
             if (activeSection == DualStudioSection.REMOTE_DECK) {
                 // Full Live Interactive Studio Preview (mirrors Studio canvas & supports Scene 1-4 switching + live layer editing)
-                item {
+                item(key = "remote_live_preview_card") {
                     val activeScene = workspace.activeScene
                     val selectedLayer = activeScene.layers.firstOrNull { it.id == workspace.selectedLayerId }
                     Surface(
@@ -740,7 +754,7 @@ fun DualPhoneStudioScreen(
                 }
 
                 // 3-Column Broadcast Control Deck
-                item {
+                item(key = "remote_broadcast_deck_grid") {
                     SectionHeader(
                         title = "Broadcast Deck (3-Column)",
                         trailing = {
@@ -918,7 +932,7 @@ fun DualPhoneStudioScreen(
                 }
 
                 // Simplified Broadcast Audio Mixer (Single Combined Master Volume + ONE Team Voice Mute Button)
-                item {
+                item(key = "remote_quick_audio_mixer") {
                     GlassCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -943,11 +957,8 @@ fun DualPhoneStudioScreen(
                         }
 
                         Spacer(modifier = Modifier.height(8.dp))
-                        AudioLevelMeter(
-                            level = audioMeters.micLevel,
-                            peak = audioMeters.micPeak,
-                            label = "Master Output Meter",
-                            dbText = "${"%.0f".format(audioMeters.micDb)} dB",
+                        RemoteLiveAudioMeterLeaf(
+                            fallbackMeters = audioMeters,
                             muted = !audioSettings.micEnabled
                         )
 
@@ -1087,7 +1098,7 @@ fun DualPhoneStudioScreen(
                 }
             } else {
                 // 2-PHONE PAIRING SECTION
-                item {
+                item(key = "pairing_device_role") {
                     GlassCard {
                         SectionHeader(
                             title = "Device Role",
@@ -1132,7 +1143,7 @@ fun DualPhoneStudioScreen(
                 }
 
                 // Connection Status & Controls
-                item {
+                item(key = "pairing_connection_telemetry") {
                     val connected = dualTelemetry.linkState == DualLinkState.CONNECTED
                     GlassCard(
                         accentBorder = when (dualTelemetry.linkState) {
@@ -1263,7 +1274,7 @@ fun DualPhoneStudioScreen(
                 }
 
                 // Separate Network, Server & Streaming Connectivity Status + ICE/STUN Check
-                item {
+                item(key = "pairing_connectivity_status") {
                     ConnectivityStatusBar(
                         snapshot = connectivitySnapshot,
                         onCheckConnectivity = onProbeStunServer,
@@ -1273,7 +1284,7 @@ fun DualPhoneStudioScreen(
 
                 // Role-specific QR / Manual Address Pairing (ONLY QR Code & Manual Address)
                 if (dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO) {
-                    item {
+                    item(key = "pairing_phone2_host_card") {
                         GlassCard {
                             SectionHeader(
                                 title = "Phone 2 Studio Host",
@@ -1379,7 +1390,7 @@ fun DualPhoneStudioScreen(
                         }
                     }
                 } else {
-                    item {
+                    item(key = "pairing_phone1_connect_card") {
                         GlassCard {
                             SectionHeader(
                                 title = "Connect Phone 1 to Phone 2 Studio",
@@ -1478,7 +1489,7 @@ fun DualPhoneStudioScreen(
                 }
 
                 // Concise Dual-Phone Setup Guide
-                item {
+                item(key = "pairing_setup_guide") {
                     GlassCard(onClick = { showSetupGuide = !showSetupGuide }) {
                         SectionHeader(
                             title = "Dual-Phone Setup Guide",
@@ -1501,6 +1512,26 @@ fun DualPhoneStudioScreen(
         }
     }
     }
+}
+
+/**
+ * Dedicated tiny leaf composable collecting 12Hz audio meter ticks so parent cards and the
+ * 3-column Broadcast Deck NEVER recompose while scrolling or tapping buttons.
+ */
+@Composable
+private fun RemoteLiveAudioMeterLeaf(
+    fallbackMeters: AudioMeterState,
+    muted: Boolean
+) {
+    val liveMeters by com.example.audio.ZroAudioEngine.meterState.collectAsStateWithLifecycle()
+    val effective = if (fallbackMeters.micLevel > 0f || fallbackMeters.micPeak > 0f) fallbackMeters else liveMeters
+    AudioLevelMeter(
+        level = effective.micLevel,
+        peak = effective.micPeak,
+        label = "Master Output Meter",
+        dbText = "${"%.0f".format(effective.micDb)} dB",
+        muted = muted
+    )
 }
 
 @Composable

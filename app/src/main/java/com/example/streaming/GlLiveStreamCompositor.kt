@@ -774,6 +774,11 @@ class GlLiveStreamCompositor(
             destroyPreviewEglSurface()
             return
         }
+        // Keep touch scrolling locked at 120fps by skipping in-app preview redraws while scrolling;
+        // RTMP MediaCodec encoding is completely unaffected and keeps running at full FPS.
+        if (ZroStreamCoordinator.uiScrollInProgress.get()) {
+            return
+        }
         if ((nowElapsedMs - previewLastSwapMs) < IN_APP_PREVIEW_MIN_INTERVAL_MS) {
             return
         }

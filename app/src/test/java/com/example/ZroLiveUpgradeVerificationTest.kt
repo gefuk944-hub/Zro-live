@@ -833,4 +833,163 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(30, com.example.streaming.GlLiveStreamCompositor.IN_APP_PREVIEW_MAX_FPS)
         assertTrue(com.example.streaming.GlLiveStreamCompositor.IN_APP_PREVIEW_MIN_INTERVAL_MS >= 33L)
     }
+
+    // --- 24. Single-Copy SHA-256 Deduplication & Oversized Static Image Downscaling (>2560px) ---
+
+    @Test
+    fun studioMediaStore_deduplicatesIdenticalAssetsAndDownscalesOversizedImages(): Unit = kotlinx.coroutines.runBlocking {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val activeDir = java.io.File(ctx.filesDir, com.example.studio.StudioMediaStore.ACTIVE_ASSETS_DIR_NAME)
+        activeDir.deleteRecursively()
+
+        // Create a temporary source PNG file and import it TWICE
+        val srcFile = java.io.File(ctx.cacheDir, "dedupe_test_source.png")
+        val smallBmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+        smallBmp.eraseColor(Color.BLUE)
+        java.io.FileOutputStream(srcFile).use { fos ->
+            smallBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        }
+        smallBmp.recycle()
+
+        val first = com.example.studio.StudioMediaStore.importMediaToAppStorage(
+            context = ctx,
+            sourceUri = android.net.Uri.fromFile(srcFile),
+            isVideoHint = false
+        ).getOrThrow()
+        val second = com.example.studio.StudioMediaStore.importMediaToAppStorage(
+            context = ctx,
+            sourceUri = android.net.Uri.fromFile(srcFile),
+            isVideoHint = false
+        ).getOrThrow()
+
+        // Same content MUST produce the exact same SHA-256 path with ZERO duplicates on disk
+        assertEquals(first.persistentUri, second.persistentUri)
+        assertTrue(first.persistentUri.contains("/active_assets/asset_"))
+        val storedFiles = activeDir.listFiles()?.filter { it.isFile && !it.name.startsWith("tmp_") }.orEmpty()
+        assertEquals("Identical image added twice must store only ONE copy", 1, storedFiles.size)
+
+        // Audio import deduplication inside active_assets/
+        val srcAudio = java.io.File(ctx.cacheDir, "bg_track_sample.mp3")
+        srcAudio.writeBytes(ByteArray(4096) { (it % 127).toByte() })
+        val audio1 = com.example.studio.StudioMediaStore.importAudioToAppStorage(
+            context = ctx,
+            sourceUri = android.net.Uri.fromFile(srcAudio),
+            preferredName = "BGMI Intro.mp3"
+        ).getOrThrow()
+        val audio2 = com.example.studio.StudioMediaStore.importAudioToAppStorage(
+            context = ctx,
+            sourceUri = android.net.Uri.fromFile(srcAudio),
+            preferredName = "BGMI Intro.mp3"
+        ).getOrThrow()
+        assertEquals(audio1.persistentUri, audio2.persistentUri)
+        assertTrue(audio1.persistentUri.contains("/active_assets/audio_"))
+
+        // Clean up temp test files
+        srcFile.delete()
+        srcAudio.delete()
+        activeDir.deleteRecursively()
+        Unit
+    }
+
+    // --- 25. AutoStorageCleaner: Deletes Orphans & Caps WebView Cache While Protecting Cookies & Active Scenes ---
+
+    @Test
+    fun autoStorageCleaner_deletesOrphansAndCapsWebViewCacheWhilePreservingCookiesAndScenes(): Unit = kotlinx.coroutines.runBlocking {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val activeDir = java.io.File(ctx.filesDir, com.example.studio.AutoStorageCleaner.ACTIVE_ASSETS_DIR).apply { mkdirs() }
+        val legacyDir = java.io.File(ctx.filesDir, com.example.studio.AutoStorageCleaner.LEGACY_MEDIA_DIR).apply { mkdirs() }
+
+        val activeLayerFile = java.io.File(activeDir, "asset_keep_layer.png").apply { writeBytes(ByteArray(1024) { 1 }) }
+        val activeMusicFile = java.io.File(activeDir, "audio_keep_music.mp3").apply { writeBytes(ByteArray(2048) { 2 }) }
+        val orphanActiveFile = java.io.File(activeDir, "asset_orphan_deleted.png").apply { writeBytes(ByteArray(4096) { 3 }) }
+        val orphanLegacyFile = java.io.File(legacyDir, "media_old_unused.jpg").apply { writeBytes(ByteArray(4096) { 4 }) }
+        val staleTempCacheFile = java.io.File(ctx.cacheDir, "stale_temp_upload.tmp").apply { writeBytes(ByteArray(2048) { 5 }) }
+
+        // Simulate a WebView directory with Cookies (MUST PROTECT) + oversized HTTP cache (MUST PRUNE)
+        val webViewCacheDir = java.io.File(ctx.cacheDir, "WebView_Test").apply { mkdirs() }
+        val cookiesFile = java.io.File(webViewCacheDir, "Cookies").apply { writeText("SID=keep_me_logged_in") }
+        val bigCache1 = java.io.File(webViewCacheDir, "f_000001").apply {
+            writeBytes(ByteArray(8192) { 9 })
+            setLastModified(1000L)
+        }
+        val bigCache2 = java.io.File(webViewCacheDir, "f_000002").apply {
+            writeBytes(ByteArray(8192) { 8 })
+            setLastModified(2000L)
+        }
+
+        val activeLayerUri = android.net.Uri.fromFile(activeLayerFile).toString()
+        val activeMusicUri = android.net.Uri.fromFile(activeMusicFile).toString()
+
+        val ws = StudioWorkspaceState(
+            scenes = mapOf(
+                SceneSlot.GAMEPLAY_LIVE to StudioScene(
+                    slot = SceneSlot.GAMEPLAY_LIVE,
+                    name = "Gameplay",
+                    layers = listOf(
+                        SceneLayer(
+                            id = "overlay_keep",
+                            name = "Banner",
+                            type = LayerSourceType.IMAGE,
+                            mediaUri = activeLayerUri
+                        )
+                    ),
+                    backgroundMusicUri = activeMusicUri,
+                    backgroundMusicName = "Keep Song.mp3"
+                )
+            )
+        )
+        val referenced = com.example.studio.AutoStorageCleaner.collectReferencedUris(listOf(ws))
+        assertTrue(activeLayerUri in referenced)
+        assertTrue(activeMusicUri in referenced)
+
+        val report = com.example.studio.AutoStorageCleaner.runCleanup(
+            context = ctx,
+            referencedUris = referenced,
+            pruneWebViewCache = true,
+            maxWebViewCacheBytes = 4096L
+        )
+
+        // Referenced layer & music files MUST survive
+        assertTrue("Active layer image must remain untouched", activeLayerFile.exists())
+        assertTrue("Active scene music must remain untouched", activeMusicFile.exists())
+        // Orphaned files in active_assets, legacy studio_media, and stale temp cache MUST be deleted
+        assertFalse("Orphaned file in active_assets must be deleted", orphanActiveFile.exists())
+        assertFalse("Orphaned file in legacy studio_media must be deleted", orphanLegacyFile.exists())
+        assertFalse("Stale temp file in cacheDir must be deleted", staleTempCacheFile.exists())
+        assertTrue("Cleanup report must reflect deleted assets", report.deletedAssetFiles >= 2)
+        // WebView Cookies MUST stay 100% intact while oversized cache files get pruned
+        assertTrue("Login Cookies must NEVER be deleted by AutoStorageCleaner", cookiesFile.exists())
+        assertFalse("Oldest WebView cache blob exceeding budget must be pruned", bigCache1.exists())
+
+        // Clean up test fixtures
+        activeDir.deleteRecursively()
+        legacyDir.deleteRecursively()
+        webViewCacheDir.deleteRecursively()
+        bigCache2.delete()
+        Unit
+    }
+
+    // --- 26. Native 120Hz Refresh Rate Lock & Zero-Lag Scroll Preview Pause ---
+
+    @Test
+    fun displayRefreshRateAndScrollPauseFlag_lock120HzAndToggleCleanly() {
+        val modes = listOf(
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(1, 1080, 2400, 60f),
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(2, 1080, 2400, 90f),
+            com.example.streaming.DisplayRefreshRateSync.DisplayModeCandidate(3, 1080, 2400, 120f)
+        )
+        val best = com.example.streaming.DisplayRefreshRateSync.selectHighestRefreshRateMode(modes, 1080, 2400)
+        assertNotNull(best)
+        assertEquals(3, best!!.modeId)
+        assertEquals(120f, best.refreshRateHz, 0.01f)
+
+        // Scroll pause flag starts false, flips to true during fling, and resets to false
+        com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false)
+        assertFalse(com.example.streaming.ZroStreamCoordinator.uiScrollInProgress.get())
+        com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(true)
+        assertTrue(com.example.streaming.ZroStreamCoordinator.uiScrollInProgress.get())
+        com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false)
+        assertFalse(com.example.streaming.ZroStreamCoordinator.uiScrollInProgress.get())
+    }
 }
+

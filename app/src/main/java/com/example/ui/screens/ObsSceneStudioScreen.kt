@@ -892,7 +892,21 @@ fun ObsSceneStudioScreen(
             }
         }
 
+        val studioListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        androidx.compose.runtime.LaunchedEffect(studioListState) {
+            androidx.compose.runtime.snapshotFlow { studioListState.isScrollInProgress }
+                .collect { scrolling ->
+                    com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                }
+        }
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose {
+                com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false)
+            }
+        }
+
         LazyColumn(
+            state = studioListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -901,7 +915,7 @@ fun ObsSceneStudioScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // 3. Compact Canvas Toolbar: Live Mode (16:9 / Shorts / Dual), Grid Mode, Snap, Safe Area, Lock, Crop, Orientation, Zoom
-            item {
+            item(key = "studio_canvas_toolbar") {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1029,7 +1043,7 @@ fun ObsSceneStudioScreen(
             }
 
             // 4. Dock Tabs: Sources / Transform / Scene & Media
-            item {
+            item(key = "studio_dock_tabs") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1476,7 +1490,7 @@ fun ObsSceneStudioScreen(
                 }
 
                 StudioDockTab.TRANSFORM -> {
-                    item {
+                    item(key = "studio_transform_panel") {
                         if (selectedLayer == null) {
                             GlassCard {
                                 Text(
@@ -2152,7 +2166,7 @@ fun ObsSceneStudioScreen(
                 }
 
                 StudioDockTab.CUSTOMIZE -> {
-                    item {
+                    item(key = "studio_customize_layout") {
                         GlassCard {
                             SectionHeader(
                                 title = "Save Screen Layout & Auto-Restore",
@@ -2213,7 +2227,7 @@ fun ObsSceneStudioScreen(
                         }
                     }
 
-                    item {
+                    item(key = "studio_customize_scene_settings") {
                         GlassCard {
                             SectionHeader(title = "Scene Settings — ${activeScene.name}")
                             Spacer(modifier = Modifier.height(8.dp))

@@ -51,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.StreamLifecycleState
 import com.example.data.model.StreamRuntimeTelemetry
 import com.example.data.model.YouTubeChatMessage
@@ -134,9 +135,11 @@ fun ChatControlScreen(
                         .background(Color(0xFF0A0D13)),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (mirroredFrame != null && !workspace.brbActive) {
+                    val liveMirrored by com.example.dualphone.DualPhoneEngine.shared.mirroredFrame.collectAsStateWithLifecycle()
+                    val effectiveFrame = mirroredFrame ?: liveMirrored
+                    if (effectiveFrame != null && !effectiveFrame.isRecycled && !workspace.brbActive) {
                         Image(
-                            bitmap = mirroredFrame.asImageBitmap(),
+                            bitmap = effectiveFrame.asImageBitmap(),
                             contentDescription = "Live stream mini preview",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

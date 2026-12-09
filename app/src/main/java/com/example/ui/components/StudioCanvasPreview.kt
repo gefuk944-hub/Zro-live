@@ -975,19 +975,23 @@ private fun LayerContentVisual(
                 val isPhone2 = dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
                 val isConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
                 val liveTelemetry by ZroStreamCoordinator.telemetry.collectAsStateWithLifecycle()
+                val liveMirroredFrame by com.example.dualphone.DualPhoneEngine.shared.mirroredFrame.collectAsStateWithLifecycle()
+                val liveLocalCapturedFrame by ZroStreamCoordinator.localCapturedFrame.collectAsStateWithLifecycle()
+                val effectiveMirrored = mirroredFrame ?: liveMirroredFrame
+                val effectiveLocal = localCapturedFrame ?: liveLocalCapturedFrame
                 val isLiveStreamingNow = liveTelemetry.state.isActive
                 // Real gameplay frame priority:
                 // 1) Connected 2nd Phone mirrored feed
                 // 2) Active zero-copy OpenGL ES live capture TextureView (immediate on Go Live, 30fps throttled, zero Bitmap churn)
                 // 3) Pre-stream MediaProjection Bitmap preview (or fallback)
                 val activeGameplayBitmap: Bitmap? = when {
-                    isPhone2 && isConnected -> mirroredFrame
-                    isPhone2 && !isConnected -> if (isAutoSoloFallback) localCapturedFrame else null
-                    else -> mirroredFrame ?: localCapturedFrame
+                    isPhone2 && isConnected -> effectiveMirrored
+                    isPhone2 && !isConnected -> if (isAutoSoloFallback) effectiveLocal else null
+                    else -> effectiveMirrored ?: effectiveLocal
                 }
                 val useZeroCopyGlPreview = isLiveStreamingNow &&
                     (!isPhone2 || isAutoSoloFallback) &&
-                    mirroredFrame == null &&
+                    effectiveMirrored == null &&
                     !chromaActive
 
                 if (useZeroCopyGlPreview) {
@@ -1469,7 +1473,9 @@ private fun LayerContentVisual(
         }
 
         LayerSourceType.AUDIO_VISUALIZER -> {
-            val level = audioMeters.micLevel.coerceIn(0f, 1f)
+            val liveMeters by com.example.audio.ZroAudioEngine.meterState.collectAsStateWithLifecycle()
+            val effectiveMeters = if (audioMeters.micLevel > 0f) audioMeters else liveMeters
+            val level = effectiveMeters.micLevel.coerceIn(0f, 1f)
             Row(
                 modifier = Modifier
                     .fillMaxSize()

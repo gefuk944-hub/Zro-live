@@ -135,16 +135,22 @@ fun HomeDashboardScreen(
         streamTelemetry.state == StreamLifecycleState.CONNECTED ||
         streamTelemetry.state == StreamLifecycleState.SENDING_VIDEO
     val reducedMotion = settings.performance.reduceAnimationsDuringGameplay || settings.performance.lowRamMode
-    val liveTimerState by StreamStateManager.state.collectAsStateWithLifecycle()
-    val liveTimerText = if (liveTimerState.isStreaming || isActiveSession) {
-        liveTimerState.formattedDuration
-    } else {
-        ZroStreamCoordinator.formatDuration(streamTelemetry.durationSec)
+    val phoneConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
+    val homeListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.compose.runtime.LaunchedEffect(homeListState) {
+        androidx.compose.runtime.snapshotFlow { homeListState.isScrollInProgress }
+            .collect { scrolling ->
+                ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+            }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose {
+            ZroStreamCoordinator.setUiScrollInProgress(false)
+        }
     }
 
-    val phoneConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
-
     LazyColumn(
+        state = homeListState,
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
@@ -153,7 +159,7 @@ fun HomeDashboardScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Minimal Broadcast Header with Custom Zro Brand Logo & Real Phone Temperature
-        item {
+        item(key = "home_header") {
             val tempLabel = DeviceTelemetryMonitor.formatTemperature(deviceTelemetry)
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -192,7 +198,7 @@ fun HomeDashboardScreen(
                         tempText = tempLabel,
                         isOverheating = deviceTelemetry.isOverheating || streamTelemetry.thermalThrottled
                     )
-                    LiveStatusBadge(
+                    HomeLiveStatusBadgeLeaf(
                         isLive = isLive,
                         isPaused = isPaused,
                         isReconnecting = isReconnecting,
@@ -200,14 +206,14 @@ fun HomeDashboardScreen(
                         brbActive = workspace.brbActive,
                         reducedMotion = reducedMotion,
                         lifecycleState = streamTelemetry.state,
-                        durationText = if (isLive || isPaused) liveTimerText else ""
+                        fallbackDurationSec = streamTelemetry.durationSec
                     )
                 }
             }
         }
 
         // 1a. Separate Network / Server / Streaming Connectivity Status Bar
-        item {
+        item(key = "home_connectivity_bar") {
             ConnectivityStatusBar(
                 snapshot = connectivitySnapshot,
                 onCheckConnectivity = onProbeStunServer,
@@ -217,7 +223,7 @@ fun HomeDashboardScreen(
 
         // 1b. Crash Recovery Banner (rejoins exact previous session without duplicates)
         if (recoverableSession != null && !isActiveSession) {
-            item {
+            item(key = "home_recovery_banner") {
                 GlassCard(
                     accentBorder = ZroAmber,
                     modifier = Modifier.testTag("home_reconnect_banner")
@@ -263,7 +269,7 @@ fun HomeDashboardScreen(
         }
 
         // 1c. YouTube Standard 16:9 Live Output Preview Card
-        item {
+        item(key = "home_16x9_preview") {
             GlassCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -370,7 +376,7 @@ fun HomeDashboardScreen(
         }
 
         // 2. Primary Broadcast Control Dock (LIVE SETUP + START/STOP LIVE)
-        item {
+        item(key = "home_broadcast_dock") {
             GlassCard(
                 accentBorder = when {
                     workspace.brbActive -> ZroAmber
@@ -433,18 +439,12 @@ fun HomeDashboardScreen(
                             modifier = Modifier.size(18.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = when {
-                                isPaused -> "STOP LIVE (PAUSED • $liveTimerText)"
-                                isLive -> "STOP LIVE • $liveTimerText"
-                                isReconnecting -> "RECONNECTING • $liveTimerText"
-                                isActiveSession -> "CONNECTING… • STOP"
-                                else -> "START LIVE"
-                            },
-                            style = MaterialTheme.typography.labelLarge,
-                            fontFamily = if (isActiveSession) JetBrainsMonoFontFamily else MaterialTheme.typography.labelLarge.fontFamily,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
+                        HomeStartStopTimerLabelLeaf(
+                            isLive = isLive,
+                            isPaused = isPaused,
+                            isReconnecting = isReconnecting,
+                            isActiveSession = isActiveSession,
+                            fallbackDurationSec = streamTelemetry.durationSec
                         )
                     }
                 }
@@ -452,7 +452,7 @@ fun HomeDashboardScreen(
         }
 
         // 3. Compact Broadcast Status Grid (Connected Phone, Current Scene, Audio, Camera)
-        item {
+        item(key = "home_status_grid") {
             SectionHeader(title = "Studio Status")
             Spacer(modifier = Modifier.height(6.dp))
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -510,7 +510,7 @@ fun HomeDashboardScreen(
         }
 
         // 4. Compact Broadcast Shortcuts (Studio, Remote Deck, Chat, Voice)
-        item {
+        item(key = "home_quick_access") {
             SectionHeader(title = "Quick Access")
             Spacer(modifier = Modifier.height(6.dp))
             Row(
@@ -554,7 +554,7 @@ fun HomeDashboardScreen(
         }
 
         // 5. Recent Stream Info
-        item {
+        item(key = "home_recent_header") {
             SectionHeader(
                 title = "Recent Broadcasts",
                 subtitle = if (recentSessions.isEmpty()) "Recommended: ${smartRecommendation.resolution.shortLabel} ${smartRecommendation.fps} FPS" else "${recentSessions.size} recorded locally",
@@ -570,7 +570,7 @@ fun HomeDashboardScreen(
         }
 
         if (recentSessions.isEmpty()) {
-            item {
+            item(key = "home_recent_empty") {
                 GlassCard {
                     Text(
                         text = "No recent broadcasts yet. Tap LIVE SETUP to configure your RTMP destination, scene, and audio.",
@@ -580,7 +580,7 @@ fun HomeDashboardScreen(
                 }
             }
         } else {
-            item {
+            item(key = "home_recent_list") {
                 GlassCard {
                     recentSessions.take(4).forEachIndexed { idx, session ->
                         if (idx > 0) {
@@ -703,6 +703,64 @@ private fun CompactShortcutButton(
             )
         }
     }
+}
+
+@Composable
+private fun HomeLiveStatusBadgeLeaf(
+    isLive: Boolean,
+    isPaused: Boolean,
+    isReconnecting: Boolean,
+    privacyShield: Boolean,
+    brbActive: Boolean,
+    reducedMotion: Boolean,
+    lifecycleState: StreamLifecycleState,
+    fallbackDurationSec: Long
+) {
+    val liveTimerState by StreamStateManager.state.collectAsStateWithLifecycle()
+    val liveTimerText = if (liveTimerState.isStreaming || isLive || isPaused || isReconnecting) {
+        liveTimerState.formattedDuration
+    } else {
+        ZroStreamCoordinator.formatDuration(fallbackDurationSec)
+    }
+    LiveStatusBadge(
+        isLive = isLive,
+        isPaused = isPaused,
+        isReconnecting = isReconnecting,
+        privacyShield = privacyShield,
+        brbActive = brbActive,
+        reducedMotion = reducedMotion,
+        lifecycleState = lifecycleState,
+        durationText = if (isLive || isPaused) liveTimerText else ""
+    )
+}
+
+@Composable
+private fun HomeStartStopTimerLabelLeaf(
+    isLive: Boolean,
+    isPaused: Boolean,
+    isReconnecting: Boolean,
+    isActiveSession: Boolean,
+    fallbackDurationSec: Long
+) {
+    val liveTimerState by StreamStateManager.state.collectAsStateWithLifecycle()
+    val liveTimerText = if (liveTimerState.isStreaming || isActiveSession) {
+        liveTimerState.formattedDuration
+    } else {
+        ZroStreamCoordinator.formatDuration(fallbackDurationSec)
+    }
+    Text(
+        text = when {
+            isPaused -> "STOP LIVE (PAUSED • $liveTimerText)"
+            isLive -> "STOP LIVE • $liveTimerText"
+            isReconnecting -> "RECONNECTING • $liveTimerText"
+            isActiveSession -> "CONNECTING… • STOP"
+            else -> "START LIVE"
+        },
+        style = MaterialTheme.typography.labelLarge,
+        fontFamily = if (isActiveSession) JetBrainsMonoFontFamily else MaterialTheme.typography.labelLarge.fontFamily,
+        fontWeight = FontWeight.SemiBold,
+        color = Color.White
+    )
 }
 
 private fun formatHomeDuration(seconds: Long): String {

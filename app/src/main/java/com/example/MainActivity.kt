@@ -275,6 +275,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                     isActivityForeground = false
                     viewModel.onAppForegroundChanged(false)
                 }
+                Lifecycle.Event.ON_DESTROY -> {
+                    viewModel.onAppClosingCleanup()
+                }
                 else -> Unit
             }
         }
@@ -294,15 +297,15 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     val deviceTelemetry by viewModel.deviceTelemetry.collectAsStateWithLifecycle()
     val smartRec by viewModel.smartRecommendation.collectAsStateWithLifecycle()
     val streamTelemetry by viewModel.streamTelemetry.collectAsStateWithLifecycle()
-    val audioMeters by viewModel.audioMeters.collectAsStateWithLifecycle()
+    // High-frequency flows (12Hz audioMeters, 15-30Hz localCapturedFrame & mirroredFrame) are
+    // collected ONLY inside dedicated leaf composables so ZroMainShell NEVER recomposes on frame/meter ticks.
+    val idleAudioMeters = remember { com.example.data.model.AudioMeterState() }
     val chatState by viewModel.chatState.collectAsStateWithLifecycle()
     val snackbarMsg by viewModel.snackbarMessage.collectAsStateWithLifecycle()
     val studioWorkspace by viewModel.studioState.collectAsStateWithLifecycle()
     val canUndo by viewModel.canUndo.collectAsStateWithLifecycle()
     val canRedo by viewModel.canRedo.collectAsStateWithLifecycle()
     val dualTelemetry by viewModel.dualTelemetry.collectAsStateWithLifecycle()
-    val mirroredFrame by viewModel.mirroredFrame.collectAsStateWithLifecycle()
-    val localCapturedFrame by viewModel.localCapturedFrame.collectAsStateWithLifecycle()
     val screenshotCount by viewModel.localScreenshotCount.collectAsStateWithLifecycle()
     val rtmpTestResult by viewModel.rtmpTestResult.collectAsStateWithLifecycle()
     val isTestingRtmp by viewModel.isTestingRtmp.collectAsStateWithLifecycle()
@@ -533,9 +536,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
             }.getOrNull()?.takeIf { it.isNotBlank() }
                 ?: uri.lastPathSegment?.substringAfterLast('/')
                 ?: "Audio Track"
-            viewModel.setSceneBackgroundMusic(
+            viewModel.importAndSetSceneBackgroundMusic(
                 slot = targetSlot,
-                uri = uri.toString(),
+                uri = uri,
                 displayName = displayName
             )
         }
@@ -850,9 +853,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
         }
         FullScreen16x9PreviewDialog(
             workspace = studioWorkspace,
-            mirroredFrame = mirroredFrame,
-            localCapturedFrame = localCapturedFrame,
-            audioMeters = audioMeters,
+            mirroredFrame = null,
+            localCapturedFrame = null,
+            audioMeters = idleAudioMeters,
             chatMessages = connectedChatMessages,
             dualTelemetry = dualTelemetry,
             cameraPermissionGranted = cameraPermGranted,
@@ -1003,9 +1006,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
 
                         AppSubpage.LAYERS_PANEL -> ObsSceneStudioScreen(
                             workspace = studioWorkspace,
-                            mirroredFrame = mirroredFrame,
-                            localCapturedFrame = localCapturedFrame,
-                            audioMeters = audioMeters,
+                            mirroredFrame = null,
+                            localCapturedFrame = null,
+                            audioMeters = idleAudioMeters,
                             chatMessages = connectedChatMessages,
                             dualTelemetry = dualTelemetry,
                             cameraPermissionGranted = cameraPermGranted,
@@ -1137,7 +1140,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             chatState = chatState,
                             workspace = studioWorkspace,
                             streamTelemetry = streamTelemetry,
-                            mirroredFrame = mirroredFrame,
+                            mirroredFrame = null,
                             onBack = popBack,
                             onConnectChat = { viewModel.connectYouTubeLiveChat() },
                             onRefreshChat = { viewModel.refreshYouTubeLiveChat() },
@@ -1173,7 +1176,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             performanceSettings = settings.performance,
                             streamTelemetry = streamTelemetry,
                             deviceTelemetry = deviceTelemetry,
-                            audioMeters = audioMeters,
+                            audioMeters = idleAudioMeters,
                             chatState = chatState,
                             onUpdateStreamSettings = { viewModel.updateStreamSettings(it) },
                             onSelectCaptureMode = { mode ->
@@ -1208,11 +1211,11 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             initialSection = DualStudioSection.PAIRING,
                             dualTelemetry = dualTelemetry,
                             pairingUri = viewModel.currentPhone2PairingUri(),
-                            mirroredFrame = mirroredFrame,
+                            mirroredFrame = null,
                             workspace = studioWorkspace,
                             streamTelemetry = streamTelemetry,
                             audioSettings = settings.audio,
-                            audioMeters = audioMeters,
+                            audioMeters = idleAudioMeters,
                             screenshotCount = screenshotCount,
                             reducedMotion = reducedMotion,
                             onBack = popBack,
@@ -1262,7 +1265,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             onStopWifiDirectHost = { viewModel.stopWifiDirectHost() },
                             onProbeStunServer = { viewModel.probeStunAndRefreshConnectivity() },
                             onSharePhone1Screen = requestSelectGameCapture,
-                            localCapturedFrame = localCapturedFrame,
+                            localCapturedFrame = null,
                             onSetRelayServerUrl = { viewModel.setDualRelayServerUrl(it) },
                             onStartPhone2RelayHost = { viewModel.startPhone2RelayHost(it) },
                             onConnectPhone1ViaRelay = { url, tok -> viewModel.connectPhone1ViaRelay(url, tok) }
@@ -1321,9 +1324,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 onOpenChat = { pushSubpage(AppSubpage.CHAT) },
                                 onOpenVoiceRoom = { pushSubpage(AppSubpage.VOICE_ROOM) },
                                 recoverableSession = recoverableSession,
-                                mirroredFrame = mirroredFrame,
-                                localCapturedFrame = localCapturedFrame,
-                                audioMeters = audioMeters,
+                                mirroredFrame = null,
+                                localCapturedFrame = null,
+                                audioMeters = idleAudioMeters,
                                 cameraPermissionGranted = cameraPermGranted,
                                 onReconnectPreviousLive = handleReconnectPreviousLive,
                                 onDismissRecovery = { viewModel.dismissRecoverableSession() },
@@ -1341,11 +1344,11 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 initialSection = DualStudioSection.REMOTE_DECK,
                                 dualTelemetry = dualTelemetry,
                                 pairingUri = viewModel.currentPhone2PairingUri(),
-                                mirroredFrame = mirroredFrame,
+                                mirroredFrame = null,
                                 workspace = studioWorkspace,
                                 streamTelemetry = streamTelemetry,
                                 audioSettings = settings.audio,
-                                audioMeters = audioMeters,
+                                audioMeters = idleAudioMeters,
                                 screenshotCount = screenshotCount,
                                 reducedMotion = reducedMotion,
                                 onSelectRole = { viewModel.setDualPhoneRole(it) },
@@ -1394,7 +1397,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 onStopWifiDirectHost = { viewModel.stopWifiDirectHost() },
                                 onProbeStunServer = { viewModel.probeStunAndRefreshConnectivity() },
                                 onSharePhone1Screen = requestSelectGameCapture,
-                                localCapturedFrame = localCapturedFrame,
+                                localCapturedFrame = null,
                                 onSetRelayServerUrl = { viewModel.setDualRelayServerUrl(it) },
                                 onStartPhone2RelayHost = { viewModel.startPhone2RelayHost(it) },
                                 onConnectPhone1ViaRelay = { url, tok -> viewModel.connectPhone1ViaRelay(url, tok) }
@@ -1408,7 +1411,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 performanceSettings = settings.performance,
                                 streamTelemetry = streamTelemetry,
                                 deviceTelemetry = deviceTelemetry,
-                                audioMeters = audioMeters,
+                                audioMeters = idleAudioMeters,
                                 chatState = chatState,
                                 onUpdateStreamSettings = { viewModel.updateStreamSettings(it) },
                                 onSelectCaptureMode = { mode ->

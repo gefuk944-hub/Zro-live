@@ -1300,15 +1300,17 @@ private fun AudioMixerTabContent(
     onToggleTeamVoiceToLive: () -> Unit,
     onApplyCloseVoiceFocus: (Boolean) -> Unit
 ) {
+    val liveAudioMeters by com.example.audio.ZroAudioEngine.meterState.collectAsStateWithLifecycle()
+    val effectiveMeters = if (audioMeters.isTestingMic || audioMeters.masterLevel > 0f) audioMeters else liveAudioMeters
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        item(key = "audio_master_card") {
             GlassCard(
                 modifier = Modifier.fillMaxWidth(),
-                accentBorder = if (audioMeters.isTestingMic) ZroEmerald else ZroCobalt
+                accentBorder = if (effectiveMeters.isTestingMic) ZroEmerald else ZroCobalt
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1327,26 +1329,26 @@ private fun AudioMixerTabContent(
                         onClick = onToggleMicTest,
                         shape = RoundedCornerShape(14.dp),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = if (audioMeters.isTestingMic) ZroLiveRed else ZroEmerald
+                            containerColor = if (effectiveMeters.isTestingMic) ZroLiveRed else ZroEmerald
                         ),
                         modifier = Modifier.testTag("mic_test_button")
                     ) {
                         Icon(
-                            imageVector = if (audioMeters.isTestingMic) Icons.Rounded.Stop else Icons.Rounded.Mic,
+                            imageVector = if (effectiveMeters.isTestingMic) Icons.Rounded.Stop else Icons.Rounded.Mic,
                             contentDescription = null,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (audioMeters.isTestingMic) "Stop Test" else "Mic Test")
+                        Text(if (effectiveMeters.isTestingMic) "Stop Test" else "Mic Test")
                     }
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
                 AudioLevelMeter(
-                    level = audioMeters.masterLevel,
-                    peak = audioMeters.masterPeak,
+                    level = effectiveMeters.masterLevel,
+                    peak = effectiveMeters.masterPeak,
                     label = "MASTER BROADCAST OUTPUT (${if (audioSettings.stereoOutput) "STEREO" else "MONO"})",
-                    dbText = "${String.format(Locale.US, "%.1f", audioMeters.masterDb)} dBFS"
+                    dbText = "${String.format(Locale.US, "%.1f", effectiveMeters.masterDb)} dBFS"
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
@@ -1357,14 +1359,14 @@ private fun AudioMixerTabContent(
             }
         }
 
-        item {
+        item(key = "audio_bus_faders") {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 MixerChannelControl(
                     title = "Microphone (Stream + Squad)",
                     enabled = audioSettings.micEnabled,
                     volume = audioSettings.micVolume,
-                    meterLevel = audioMeters.micLevel,
-                    meterDb = audioMeters.micDb,
+                    meterLevel = effectiveMeters.micLevel,
+                    meterDb = effectiveMeters.micDb,
                     accent = ZroCobalt,
                     onToggle = { onUpdateAudioSettings(audioSettings.copy(micEnabled = it)) },
                     onVolumeChange = { onUpdateAudioSettings(audioSettings.copy(micVolume = it)) }
@@ -1374,8 +1376,8 @@ private fun AudioMixerTabContent(
                     title = "Game Audio (Internal Capture)",
                     enabled = audioSettings.gameAudioEnabled,
                     volume = audioSettings.gameVolume,
-                    meterLevel = audioMeters.gameLevel,
-                    meterDb = audioMeters.gameDb,
+                    meterLevel = effectiveMeters.gameLevel,
+                    meterDb = effectiveMeters.gameDb,
                     accent = ZroViolet,
                     onToggle = { onUpdateAudioSettings(audioSettings.copy(gameAudioEnabled = it)) },
                     onVolumeChange = { onUpdateAudioSettings(audioSettings.copy(gameVolume = it)) }
@@ -1385,8 +1387,8 @@ private fun AudioMixerTabContent(
                     title = "Teammate Voice Bus (Consented)",
                     enabled = audioSettings.teamVoiceEnabled,
                     volume = audioSettings.teamVolume,
-                    meterLevel = audioMeters.teamLevel,
-                    meterDb = audioMeters.teamDb,
+                    meterLevel = effectiveMeters.teamLevel,
+                    meterDb = effectiveMeters.teamDb,
                     accent = ZroEmerald,
                     onToggle = { onUpdateAudioSettings(audioSettings.copy(teamVoiceEnabled = it)) },
                     onVolumeChange = { onUpdateAudioSettings(audioSettings.copy(teamVolume = it)) }
@@ -1428,11 +1430,11 @@ private fun AudioMixerTabContent(
             }
         }
 
-        item {
+        item(key = "audio_noise_cancellation") {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 SectionHeader(
                     title = "Noise Cancellation Level",
-                    subtitle = if (audioMeters.hardwareNsSupported) {
+                    subtitle = if (effectiveMeters.hardwareNsSupported) {
                         "Hardware NoiseSuppressor + CPU-optimized Soft-Wiener DSP"
                     } else {
                         "CPU-optimized Soft-Wiener DSP active (natural vocal preservation)"
@@ -1460,7 +1462,7 @@ private fun AudioMixerTabContent(
             }
         }
 
-        item {
+        item(key = "audio_dsp_quality") {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 SectionHeader(title = "Broadcast Audio Quality & Clarity DSP")
                 Spacer(modifier = Modifier.height(10.dp))
@@ -1524,13 +1526,13 @@ private fun AudioMixerTabContent(
                 )
                 DspToggleRow(
                     title = "Acoustic Echo Cancellation (AEC)",
-                    subtitle = if (audioMeters.hardwareAecSupported) "Hardware AEC supported & active" else "Not exposed by hardware HAL",
+                    subtitle = if (effectiveMeters.hardwareAecSupported) "Hardware AEC supported & active" else "Not exposed by hardware HAL",
                     checked = audioSettings.echoCancellation,
                     onCheckedChange = { onUpdateAudioSettings(audioSettings.copy(echoCancellation = it)) }
                 )
                 DspToggleRow(
                     title = "Automatic Gain Control (AGC)",
-                    subtitle = if (audioMeters.hardwareAgcSupported) "Balances soft callouts and loud reactions" else "Fast software limiter active",
+                    subtitle = if (effectiveMeters.hardwareAgcSupported) "Balances soft callouts and loud reactions" else "Fast software limiter active",
                     checked = audioSettings.automaticGainControl,
                     onCheckedChange = { onUpdateAudioSettings(audioSettings.copy(automaticGainControl = it)) }
                 )
@@ -1541,10 +1543,10 @@ private fun AudioMixerTabContent(
                     onCheckedChange = onApplyCloseVoiceFocus
                 )
                 Text(
-                    text = "Voice Gate Status: ${if (audioMeters.gateOpen) "OPEN (VOICE DETECTED)" else "CLOSED (BACKGROUND SUPPRESSED)"} • Mic DSP never alters game or team audio.",
+                    text = "Voice Gate Status: ${if (effectiveMeters.gateOpen) "OPEN (VOICE DETECTED)" else "CLOSED (BACKGROUND SUPPRESSED)"} • Mic DSP never alters game or team audio.",
                     style = MaterialTheme.typography.labelSmall,
                     fontFamily = JetBrainsMonoFontFamily,
-                    color = if (audioMeters.gateOpen) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                    color = if (effectiveMeters.gateOpen) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(8.dp))
 

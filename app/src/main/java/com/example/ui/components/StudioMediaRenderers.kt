@@ -68,12 +68,16 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.ImageLoader
+import coil.annotation.ExperimentalCoilApi
 import coil.compose.SubcomposeAsyncImage
 import coil.decode.GifDecoder
 import coil.decode.ImageDecoderDecoder
+import coil.disk.DiskCache
+import coil.memory.MemoryCache
 import coil.request.ImageRequest
 import com.example.streaming.GlChromaShaderSpec
 import com.example.streaming.GlTextureSurfaceRenderer
+import com.example.studio.AutoStorageCleaner
 import com.example.studio.ChromaKeyProcessor
 import com.example.studio.LayerChromaKeySettings
 import com.example.studio.LayerScaleMode
@@ -92,7 +96,8 @@ import java.io.File
 import java.util.concurrent.Executors
 
 /**
- * Shared Coil ImageLoader configured with animated GIF + WebP decoding for Studio layers.
+ * Shared Coil ImageLoader configured with animated GIF + WebP decoding, bounded RAM/disk caches,
+ * and instant cache eviction when an asset is deleted.
  */
 object StudioImageLoaderProvider {
     @Volatile
@@ -101,8 +106,20 @@ object StudioImageLoaderProvider {
     fun get(context: Context): ImageLoader {
         val existing = cachedLoader
         if (existing != null) return existing
+        val appCtx = context.applicationContext
         return synchronized(this) {
-            cachedLoader ?: ImageLoader.Builder(context.applicationContext)
+            cachedLoader ?: ImageLoader.Builder(appCtx)
+                .memoryCache {
+                    MemoryCache.Builder(appCtx)
+                        .maxSizePercent(0.15)
+                        .build()
+                }
+                .diskCache {
+                    DiskCache.Builder()
+                        .directory(File(appCtx.cacheDir, AutoStorageCleaner.COIL_CACHE_DIR))
+                        .maxSizeBytes(AutoStorageCleaner.MAX_COIL_DISK_CACHE_BYTES)
+                        .build()
+                }
                 .components {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                         add(ImageDecoderDecoder.Factory())
@@ -122,6 +139,28 @@ object StudioImageLoaderProvider {
      */
     fun clearMemoryCache() {
         runCatching { cachedLoader?.memoryCache?.clear() }
+    }
+
+    /**
+     * Evicts a deleted asset (or all stale entries if null) from Coil memory cache, Coil disk
+     * cache, and ChromaKeyProcessor bitmap cache so storage and RAM drop immediately.
+     */
+    @OptIn(ExperimentalCoilApi::class)
+    fun evictAssetCaches(context: Context, uriString: String? = null) {
+        runCatching {
+            val loader = cachedLoader
+            loader?.memoryCache?.clear()
+            if (uriString.isNullOrBlank()) {
+                loader?.diskCache?.clear()
+            } else {
+                loader?.diskCache?.remove(uriString)
+                AutoStorageCleaner.resolveLocalFilePath(uriString)?.let { localPath ->
+                    loader?.diskCache?.remove(localPath)
+                    loader?.diskCache?.remove(Uri.fromFile(File(localPath)).toString())
+                }
+            }
+            ChromaKeyProcessor.clearCache()
+        }
     }
 }
 

@@ -144,6 +144,17 @@ object ZroStreamCoordinator {
     )
     val liveStudioPreviewTarget = AtomicReference<LivePreviewSurfaceTarget?>(null)
 
+    /**
+     * Tracks whether a primary Compose LazyColumn is actively scrolling so the in-app
+     * preview surface pauses texture swaps during touch flings (locking 120fps UI smoothness
+     * while RTMP encoding continues uninterrupted at full FPS).
+     */
+    val uiScrollInProgress = AtomicBoolean(false)
+
+    fun setUiScrollInProgress(scrolling: Boolean) {
+        uiScrollInProgress.set(scrolling)
+    }
+
     private val sessionLock = AtomicBoolean(false)
     private val captureLock = AtomicBoolean(false)
 

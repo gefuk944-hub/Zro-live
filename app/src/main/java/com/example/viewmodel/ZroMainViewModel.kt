@@ -124,6 +124,7 @@ class ZroMainViewModel(
     companion object {
         private const val TAG = "ZroMainViewModel"
         private const val STOP_TIMEOUT_MS = 5000L
+        private const val STUDIO_PERSIST_DEBOUNCE_MS = 300L
     }
 
     val isGuest: Boolean = currentUserId.isNullOrBlank() || repository == null
@@ -336,6 +337,8 @@ class ZroMainViewModel(
     @Volatile private var pendingReuseSessionId: String? = null
     private var wasSecondPhoneConnected: Boolean = false
     private val userEditedStudioBeforeHydrate = AtomicBoolean(false)
+    private var debouncedStudioPersistJob: Job? = null
+    @Volatile private var pendingPersistSnapshot: Pair<StudioWorkspaceState, LiveBroadcastMode>? = null
 
     init {
         connectivityMonitor.startMonitoring()
@@ -612,6 +615,14 @@ class ZroMainViewModel(
     fun onAppForegroundChanged(inForeground: Boolean) {
         _isUiForeground.value = inForeground
         ZroAudioEngine.setUiForeground(inForeground)
+        if (!inForeground) {
+            // Flush any debounced layout edits and sweep orphaned files/caches when backgrounding
+            flushPendingStudioPersist(runCleanupAfter = true)
+        }
+    }
+
+    fun onAppClosingCleanup() {
+        flushPendingStudioPersist(runCleanupAfter = true)
     }
 
     fun clearSnackbar() {
@@ -1111,8 +1122,13 @@ class ZroMainViewModel(
             val oldUri = cur.customLogoUri
             updateOverlaySettings(cur.copy(customLogoUri = finalUri))
             if (!oldUri.isNullOrBlank() && oldUri != finalUri) {
+                com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, oldUri)
                 withContext(Dispatchers.IO) {
-                    StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                    val referenced = collectAllReferencedMediaUris(_studioState.value, overrideLogoUri = finalUri)
+                    if (oldUri !in referenced) {
+                        StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                    }
+                    com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
                 }
             }
             showMessage("Custom floating icon logo applied.")
@@ -1124,8 +1140,13 @@ class ZroMainViewModel(
         val oldUri = cur.customLogoUri
         updateOverlaySettings(cur.copy(customLogoUri = null))
         if (!oldUri.isNullOrBlank()) {
+            com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, oldUri)
             viewModelScope.launch(Dispatchers.IO) {
-                StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                val referenced = collectAllReferencedMediaUris(_studioState.value, overrideLogoUri = "")
+                if (oldUri !in referenced) {
+                    StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                }
+                com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
             }
         }
         showMessage("Restored default Zro Live floating logo.")
@@ -1655,10 +1676,52 @@ class ZroMainViewModel(
 
     private fun activeBroadcastMode(): LiveBroadcastMode = settings.value.stream.broadcastMode
 
+    private fun scheduleDebouncedStudioPersist(
+        state: StudioWorkspaceState,
+        mode: LiveBroadcastMode,
+        immediate: Boolean = false
+    ) {
+        pendingPersistSnapshot = state to mode
+        debouncedStudioPersistJob?.cancel()
+        debouncedStudioPersistJob = viewModelScope.launch(Dispatchers.IO) {
+            if (!immediate) {
+                kotlinx.coroutines.delay(STUDIO_PERSIST_DEBOUNCE_MS)
+            }
+            settingsStore.saveStudioWorkspace(state, mode)
+            if (state.autoRestoreLastLayout) {
+                settingsStore.saveAuthorizedDeviceLayout(state, mode)
+            }
+            if (pendingPersistSnapshot?.first === state) {
+                pendingPersistSnapshot = null
+            }
+        }
+    }
+
+    private fun flushPendingStudioPersist(runCleanupAfter: Boolean = false) {
+        val pending = pendingPersistSnapshot
+        debouncedStudioPersistJob?.cancel()
+        debouncedStudioPersistJob = null
+        val snapshot = pending?.first ?: _studioState.value
+        val mode = pending?.second ?: activeBroadcastMode()
+        pendingPersistSnapshot = null
+        viewModelScope.launch(Dispatchers.IO) {
+            if (pending != null) {
+                settingsStore.saveStudioWorkspace(snapshot, mode)
+                if (snapshot.autoRestoreLastLayout) {
+                    settingsStore.saveAuthorizedDeviceLayout(snapshot, mode)
+                }
+            }
+            if (runCleanupAfter) {
+                runOrphanedMediaCleanup(snapshot)
+            }
+        }
+    }
+
     private fun commitStudioState(
         newState: StudioWorkspaceState,
         persist: Boolean = true,
-        recordUndo: Boolean = true
+        recordUndo: Boolean = true,
+        immediatePersist: Boolean = false
     ) {
         userEditedStudioBeforeHydrate.set(true)
         val prev = _studioState.value
@@ -1675,24 +1738,44 @@ class ZroMainViewModel(
             musicVolume = audioNow.musicVolume
         )
         if (persist) {
-            val mode = activeBroadcastMode()
-            viewModelScope.launch(Dispatchers.IO) {
-                settingsStore.saveStudioWorkspace(newState, mode)
-                if (newState.autoRestoreLastLayout) {
-                    settingsStore.saveAuthorizedDeviceLayout(newState, mode)
-                }
+            scheduleDebouncedStudioPersist(newState, activeBroadcastMode(), immediate = immediatePersist)
+        }
+    }
+
+    /**
+     * Imports a user-picked song into deduped `filesDir/active_assets/` on Dispatchers.IO,
+     * attaches it to [slot], and immediately hard-deletes any unreferenced previous track.
+     */
+    fun importAndSetSceneBackgroundMusic(slot: SceneSlot, uri: Uri, displayName: String?) {
+        viewModelScope.launch {
+            val imported = withContext(Dispatchers.IO) {
+                StudioMediaStore.importAudioToAppStorage(appContext, uri, preferredName = displayName).getOrNull()
             }
+            val finalUri = imported?.persistentUri ?: uri.toString()
+            val finalName = imported?.displayName ?: displayName
+            setSceneBackgroundMusic(slot = slot, uri = finalUri, displayName = finalName)
         }
     }
 
     fun setSceneBackgroundMusic(slot: SceneSlot, uri: String?, displayName: String?) {
+        val oldUri = _studioState.value.scenes[slot]?.backgroundMusicUri
         val next = StudioWorkspaceReducer.setSceneBackgroundMusic(
             state = _studioState.value,
             slot = slot,
             uri = uri,
             displayName = displayName
         )
-        commitStudioState(next)
+        commitStudioState(next, immediatePersist = true)
+        if (!oldUri.isNullOrBlank() && oldUri != uri) {
+            viewModelScope.launch(Dispatchers.IO) {
+                settingsStore.saveStudioWorkspace(next, activeBroadcastMode())
+                val referenced = collectAllReferencedMediaUris(next)
+                if (oldUri !in referenced) {
+                    StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                }
+                com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
+            }
+        }
         if (uri.isNullOrBlank()) {
             showMessage("Cleared background music for ${slot.shortLabel}.")
         } else {
@@ -1797,11 +1880,14 @@ class ZroMainViewModel(
         )
         _studioState.value = stamped
         ZroStreamCoordinator.updateStudioWorkspace(stamped)
+        debouncedStudioPersistJob?.cancel()
+        pendingPersistSnapshot = null
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveStudioWorkspace(stamped, mode)
             settingsStore.saveAuthorizedDeviceLayout(stamped, mode)
             settingsStore.savePreviousStudioBackup(stamped, mode)
             CrashRecoveryStore.saveEmergencyWorkspaceBackup(appContext, stamped)
+            runOrphanedMediaCleanup(stamped)
             withContext(Dispatchers.Main) {
                 runCatching { Toast.makeText(appContext, "Saved", Toast.LENGTH_SHORT).show() }
                 showMessage("Saved")
@@ -1822,10 +1908,13 @@ class ZroMainViewModel(
             remoteTileOrder = prevSnapshot.remoteTileOrder,
             remoteTileScale = prevSnapshot.remoteTileScale
         )
-        commitStudioState(fresh)
+        commitStudioState(fresh, immediatePersist = true)
+        com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, null)
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.savePreviousStudioBackup(prevSnapshot, mode)
+            settingsStore.saveStudioWorkspace(fresh, mode)
             settingsStore.saveAuthorizedDeviceLayout(fresh, mode)
+            runOrphanedMediaCleanup(fresh)
         }
         showMessage("Reset ${mode.label} layout to defaults.")
     }
@@ -1906,7 +1995,18 @@ class ZroMainViewModel(
 
     fun setStreamThumbnailUri(uri: String?) {
         val cur = settings.value.stream
+        val oldUri = cur.thumbnailUri
         updateStreamSettings(cur.copy(thumbnailUri = uri))
+        if (!oldUri.isNullOrBlank() && oldUri != uri) {
+            com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, oldUri)
+            viewModelScope.launch(Dispatchers.IO) {
+                val referenced = collectAllReferencedMediaUris(_studioState.value, overrideThumbnailUri = uri.orEmpty())
+                if (oldUri !in referenced) {
+                    StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                }
+                com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
+            }
+        }
         showMessage(if (uri != null) "Stream thumbnail selected." else "Stream thumbnail cleared.")
     }
 
@@ -1984,9 +2084,14 @@ class ZroMainViewModel(
     fun resetActiveSceneToDefault() {
         val mode = activeBroadcastMode()
         val prevSnap = _studioState.value
-        viewModelScope.launch(Dispatchers.IO) { settingsStore.savePreviousStudioBackup(prevSnap, mode) }
         val next = StudioWorkspaceReducer.resetActiveSceneToDefault(prevSnap, verticalDefault = mode.isVertical)
-        commitStudioState(next)
+        commitStudioState(next, immediatePersist = true)
+        com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, null)
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.savePreviousStudioBackup(prevSnap, mode)
+            settingsStore.saveStudioWorkspace(next, mode)
+            runOrphanedMediaCleanup(next)
+        }
         showMessage("Reset ${next.activeScene.name} to default layout.")
     }
 
@@ -2118,15 +2223,17 @@ class ZroMainViewModel(
                 isGif = isGif,
                 isVideo = isVideo
             )
-            commitStudioState(next)
+            commitStudioState(next, immediatePersist = true)
             ZroStreamCoordinator.notifyLayerEvicted(layerId, oldUri)
-            com.example.ui.components.StudioImageLoaderProvider.clearMemoryCache()
+            com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, oldUri)
             if (!oldUri.isNullOrBlank() && oldUri != finalUri) {
                 withContext(Dispatchers.IO) {
+                    settingsStore.saveStudioWorkspace(next, activeBroadcastMode())
                     val referenced = collectAllReferencedMediaUris(next)
                     if (oldUri !in referenced) {
                         StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
                     }
+                    com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
                 }
             }
             showMessage("Replaced source for '${target.name}'.")
@@ -2263,6 +2370,8 @@ class ZroMainViewModel(
 
     fun persistCurrentStudioState() {
         dragSnapshotPushed = false
+        debouncedStudioPersistJob?.cancel()
+        pendingPersistSnapshot = null
         val snapshot = _studioState.value
         val mode = activeBroadcastMode()
         viewModelScope.launch(Dispatchers.IO) {
@@ -2275,22 +2384,25 @@ class ZroMainViewModel(
     }
 
     private suspend fun collectAllReferencedMediaUris(
-        currentWorkspace: StudioWorkspaceState = _studioState.value
+        currentWorkspace: StudioWorkspaceState = _studioState.value,
+        overrideLogoUri: String? = null,
+        overrideThumbnailUri: String? = null
     ): Set<String> {
-        val referenced = HashSet<String>()
-        fun addWorkspaceUris(ws: StudioWorkspaceState) {
-            ws.scenes.values.forEach { scene ->
-                scene.layers.forEach { layer ->
-                    layer.mediaUri?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
-                }
+        val activeMode = activeBroadcastMode()
+        val workspaces = ArrayList<StudioWorkspaceState>(LiveBroadcastMode.entries.size + 1)
+        workspaces.add(currentWorkspace)
+        LiveBroadcastMode.entries.forEach { mode ->
+            // Use the live in-memory workspace for the active mode so just-deleted assets aren't revived by stale disk reads
+            if (mode != activeMode) {
+                runCatching { workspaces.add(settingsStore.loadStudioWorkspaceForMode(mode)) }
             }
         }
-        addWorkspaceUris(currentWorkspace)
-        LiveBroadcastMode.entries.forEach { mode ->
-            runCatching { addWorkspaceUris(settingsStore.loadStudioWorkspaceForMode(mode)) }
-        }
-        settings.value.overlay.customLogoUri?.takeIf { it.isNotBlank() }?.let { referenced.add(it) }
-        return referenced
+        val logoUri = overrideLogoUri ?: settings.value.overlay.customLogoUri
+        val thumbUri = overrideThumbnailUri ?: settings.value.stream.thumbnailUri
+        return com.example.studio.AutoStorageCleaner.collectReferencedUris(
+            workspaces = workspaces,
+            extraUris = listOf(logoUri, thumbUri)
+        )
     }
 
     private suspend fun runOrphanedMediaCleanup(
@@ -2298,7 +2410,11 @@ class ZroMainViewModel(
     ) {
         runCatching {
             val referenced = collectAllReferencedMediaUris(currentWorkspace)
-            StudioMediaStore.cleanupOrphanedMediaFiles(appContext, referenced)
+            com.example.studio.AutoStorageCleaner.runCleanup(
+                context = appContext,
+                referencedUris = referenced,
+                pruneWebViewCache = true
+            )
         }
     }
 
@@ -2499,21 +2615,34 @@ class ZroMainViewModel(
             return
         }
         val next = StudioWorkspaceReducer.deleteLayer(cur, layerId)
-        commitStudioState(next)
-        val removedUri = target?.mediaUri
-        // Immediately destroy WebView (if browser layer) and evict OpenGL/Bitmap textures
+        commitStudioState(next, immediatePersist = true)
+        val removedUris = buildSet {
+            target?.mediaUri?.takeIf { it.isNotBlank() }?.let { add(it) }
+            target?.mergedChildren?.forEach { child ->
+                child.mediaUri?.takeIf { it.isNotBlank() }?.let { add(it) }
+            }
+        }
+        // Immediately destroy WebView (if browser layer) and evict OpenGL/Bitmap/Coil caches
         if (target?.type == LayerSourceType.BROWSER_WEB) {
             WebLayerManager.releaseLayer(layerId)
         }
-        ZroStreamCoordinator.notifyLayerEvicted(layerId, removedUri)
-        com.example.ui.components.StudioImageLoaderProvider.clearMemoryCache()
-        if (!removedUri.isNullOrBlank()) {
-            viewModelScope.launch(Dispatchers.IO) {
-                val referenced = collectAllReferencedMediaUris(next)
-                if (removedUri !in referenced) {
-                    StudioMediaStore.deleteIfAppManaged(appContext, removedUri)
+        ZroStreamCoordinator.notifyLayerEvicted(layerId, target?.mediaUri)
+        if (removedUris.isEmpty()) {
+            com.example.ui.components.StudioImageLoaderProvider.clearMemoryCache()
+        } else {
+            removedUris.forEach { uriStr ->
+                com.example.ui.components.StudioImageLoaderProvider.evictAssetCaches(appContext, uriStr)
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveStudioWorkspace(next, activeBroadcastMode())
+            val referenced = collectAllReferencedMediaUris(next)
+            removedUris.forEach { uriStr ->
+                if (uriStr !in referenced) {
+                    StudioMediaStore.deleteIfAppManaged(appContext, uriStr)
                 }
             }
+            com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
         }
     }
 
@@ -3102,6 +3231,7 @@ class ZroMainViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        debouncedStudioPersistJob?.cancel()
         chatPollJob?.cancel()
         connectivityMonitor.stopMonitoring()
     }
