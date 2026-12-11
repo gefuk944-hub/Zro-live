@@ -257,7 +257,19 @@ fun ChatControlScreen(
         }
 
         // Messages Feed
+        val chatListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        androidx.compose.runtime.LaunchedEffect(chatListState) {
+            androidx.compose.runtime.snapshotFlow { chatListState.isScrollInProgress }
+                .collect { scrolling ->
+                    com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                }
+        }
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose { com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false) }
+        }
+
         LazyColumn(
+            state = chatListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -266,7 +278,7 @@ fun ChatControlScreen(
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (connectedMessages.isEmpty()) {
-                item {
+                item(key = "chat_empty_status") {
                     GlassCard {
                         Text(
                             text = when (chatState) {

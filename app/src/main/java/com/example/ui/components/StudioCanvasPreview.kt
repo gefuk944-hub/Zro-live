@@ -1139,8 +1139,8 @@ private fun LayerContentVisual(
                 val density = LocalDensity.current
                 layer.mergedChildren.sortedBy { it.zIndex }.forEach { child ->
                     if (!child.visible) return@forEach
-                    val cx = (child.x * groupW).roundToInt()
-                    val cy = (child.y * groupH).roundToInt()
+                    val cx = child.x * groupW
+                    val cy = child.y * groupH
                     val cwDp = with(density) { (child.width * groupW).toDp() }
                     val chDp = with(density) { (child.height * groupH).toDp() }
                     val childShape = when {
@@ -1158,10 +1158,13 @@ private fun LayerContentVisual(
 
                     Box(
                         modifier = Modifier
-                            .offset { IntOffset(cx, cy) }
+                            .graphicsLayer {
+                                translationX = cx
+                                translationY = cy
+                                rotationZ = child.rotationDeg
+                                alpha = child.opacity.coerceIn(0.05f, 1f)
+                            }
                             .size(width = cwDp, height = chDp)
-                            .rotate(child.rotationDeg)
-                            .alpha(child.opacity.coerceIn(0.05f, 1f))
                             .applyLayerOuterEffects(
                                 adjustment = child.graphicAdjustment,
                                 shape = childShape,

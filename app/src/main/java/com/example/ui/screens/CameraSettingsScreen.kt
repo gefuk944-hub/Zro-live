@@ -129,7 +129,19 @@ fun CameraSettingsScreen(
             }
         )
 
+        val cameraListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        androidx.compose.runtime.LaunchedEffect(cameraListState) {
+            androidx.compose.runtime.snapshotFlow { cameraListState.isScrollInProgress }
+                .collect { scrolling ->
+                    com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                }
+        }
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose { com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false) }
+        }
+
         LazyColumn(
+            state = cameraListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -138,7 +150,7 @@ fun CameraSettingsScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // 1. Master Camera ON/OFF & Live Preview
-            item {
+            item(key = "camera_master_preview") {
                 GlassCard(
                     accentBorder = if (workspace.cameraEnabled) ZroEmerald else null
                 ) {
@@ -324,7 +336,7 @@ fun CameraSettingsScreen(
             }
 
             // 2. Camera Source Selector (Phone + DJI USB/UVC + HDMI Capture Card + Wireless)
-            item {
+            item(key = "camera_source_selector") {
                 GlassCard {
                     SectionHeader(
                         title = "Camera Source",
@@ -394,7 +406,7 @@ fun CameraSettingsScreen(
             }
 
             // 2b. DJI Camera Compatibility & Connection Instructions
-            item {
+            item(key = "camera_dji_guide") {
                 GlassCard(
                     modifier = Modifier.testTag("dji_setup_guide_card")
                 ) {
@@ -463,7 +475,7 @@ fun CameraSettingsScreen(
             }
 
             // 3. Per-Scene Facecam Frame, Shape, Size, Border, Shadow, Opacity & Lock
-            item {
+            item(key = "camera_facecam_overlay_style") {
                 val locked = camLayer?.locked == true
                 GlassCard {
                     Row(

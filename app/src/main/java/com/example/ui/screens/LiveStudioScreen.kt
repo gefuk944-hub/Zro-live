@@ -396,13 +396,25 @@ private fun BroadcastTabContent(
         }
     }
 
+    val broadcastListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.compose.runtime.LaunchedEffect(broadcastListState) {
+        androidx.compose.runtime.snapshotFlow { broadcastListState.isScrollInProgress }
+            .collect { scrolling ->
+                ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+            }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { ZroStreamCoordinator.setUiScrollInProgress(false) }
+    }
+
     LazyColumn(
+        state = broadcastListState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Real Live Captured Source Preview & Telemetry HUD
-        item {
+        item(key = "studio_broadcast_hud") {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -608,7 +620,7 @@ private fun BroadcastTabContent(
 
         // Honest Overheating / Thermal Step-Down Banner
         if (deviceTelemetry.isOverheating || streamTelemetry.thermalThrottled || streamTelemetry.thermalFpsThrottled) {
-            item {
+            item(key = "studio_thermal_banner") {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = ZroAmber.copy(alpha = 0.14f),
@@ -641,12 +653,12 @@ private fun BroadcastTabContent(
         }
 
         // Live Bitrate Control Card (works live mid-stream without restarting broadcast!)
-        item {
+        item(key = "studio_live_bitrate_control") {
             val selectedTargetKbps = (if (isRunning && streamTelemetry.selectedBitrateKbps > 0) {
                 streamTelemetry.selectedBitrateKbps
             } else {
                 streamSettings.bitrateKbps
-            }).coerceIn(1000, 12000)
+            }).coerceIn(1000, DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS)
             val actualKbps = if (isRunning) streamTelemetry.actualBitrateKbps else 0
             val suggestedWeak = if (isRunning) streamTelemetry.weakNetworkSuggestedBitrateKbps else null
 
@@ -843,7 +855,7 @@ private fun BroadcastTabContent(
 
         // Honest Error Banner if RTMP / encoder / capture failed
         if (!streamTelemetry.errorMessage.isNullOrBlank()) {
-            item {
+            item(key = "studio_error_banner") {
                 Surface(
                     shape = RoundedCornerShape(14.dp),
                     color = ZroLiveRed.copy(alpha = 0.14f),
@@ -867,7 +879,7 @@ private fun BroadcastTabContent(
         }
 
         // Privacy-First Game / App-Only Capture Control Card
-        item {
+        item(key = "studio_capture_source_card") {
             GlassCard(
                 modifier = Modifier.fillMaxWidth(),
                 accentBorder = if (streamSettings.captureMode == CaptureMode.GAME_APP_ONLY) ZroEmerald else ZroAmber
@@ -963,7 +975,7 @@ private fun BroadcastTabContent(
         }
 
         // Primary Broadcast Controls
-        item {
+        item(key = "studio_primary_controls") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -1016,7 +1028,7 @@ private fun BroadcastTabContent(
         }
 
         // YouTube RTMP Credentials & Metadata
-        item {
+        item(key = "studio_rtmp_credentials") {
             GlassCard(modifier = Modifier.fillMaxWidth()) {
                 SectionHeader(
                     title = "YouTube Live Broadcast Setup",
@@ -1101,7 +1113,7 @@ private fun BroadcastTabContent(
         }
 
         // Video Quality & Manual Controls (720p / 1080p / 1440p / 4K • 30 / 60 / 90 FPS • 1.0–20.0+ Mbps unlocked)
-        item {
+        item(key = "studio_video_quality_card") {
             val maxBitrateKbps = remember(deviceTelemetry, performanceSettings.profile, performanceSettings.lowRamMode, streamSettings.lowDataMode) {
                 DeviceTelemetryMonitor.maxAllowedBitrateKbps(
                     telemetry = deviceTelemetry,
@@ -1285,7 +1297,7 @@ private fun BroadcastTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "studio_broadcast_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
@@ -1302,7 +1314,18 @@ private fun AudioMixerTabContent(
 ) {
     val liveAudioMeters by com.example.audio.ZroAudioEngine.meterState.collectAsStateWithLifecycle()
     val effectiveMeters = if (audioMeters.isTestingMic || audioMeters.masterLevel > 0f) audioMeters else liveAudioMeters
+    val mixerListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.compose.runtime.LaunchedEffect(mixerListState) {
+        androidx.compose.runtime.snapshotFlow { mixerListState.isScrollInProgress }
+            .collect { scrolling ->
+                ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+            }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { ZroStreamCoordinator.setUiScrollInProgress(false) }
+    }
     LazyColumn(
+        state = mixerListState,
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -1611,7 +1634,7 @@ private fun AudioMixerTabContent(
             }
         }
 
-        item { Spacer(modifier = Modifier.height(16.dp)) }
+        item(key = "audio_mixer_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
     }
 }
 
@@ -1843,7 +1866,18 @@ private fun YouTubeChatTabContent(
                             Text("Waiting for live viewer messages…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     } else {
+                        val studioChatListState = androidx.compose.foundation.lazy.rememberLazyListState()
+                        androidx.compose.runtime.LaunchedEffect(studioChatListState) {
+                            androidx.compose.runtime.snapshotFlow { studioChatListState.isScrollInProgress }
+                                .collect { scrolling ->
+                                    ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                                }
+                        }
+                        androidx.compose.runtime.DisposableEffect(Unit) {
+                            onDispose { ZroStreamCoordinator.setUiScrollInProgress(false) }
+                        }
                         LazyColumn(
+                            state = studioChatListState,
                             modifier = Modifier.fillMaxSize(),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {

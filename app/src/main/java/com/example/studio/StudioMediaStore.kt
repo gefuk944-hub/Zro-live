@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import android.os.Build
 import android.webkit.MimeTypeMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -15,22 +16,26 @@ import java.security.MessageDigest
 import java.util.UUID
 
 /**
- * Single-Copy Deduped Asset Storage for Zro live Studio media (PNG, JPG, WebP, GIF, MP4/WebM)
- * and per-screen looping audio tracks (MP3, M4A, WAV, AAC, OGG).
+ * Smart, Gallery-Safe Deduped Media Storage for Zro live Studio overlays & scene music.
  *
- * - Stores every imported asset inside `filesDir/active_assets/` under a content-hash filename
- *   (`asset_<sha256_24>.<ext>`) so re-adding the same file NEVER creates duplicate copies.
- * - Automatically downscales oversized static images above `2560px` on the long edge to keep
- *   app storage small without sacrificing 2K sharpness.
- * - Immediately hard-deletes app-managed files (in both `active_assets/` and legacy `studio_media/`)
- *   when no scene references them.
+ * - Stores every imported overlay & audio track inside `context.filesDir/overlays/` under a
+ *   SHA-256 content-hash filename so re-adding the same file NEVER creates duplicate copies,
+ *   and deleting the source photo/video from the user's Gallery never breaks overlays.
+ * - Converts imported static images (PNG/JPG/WebP, up to 2560px long edge) on [Dispatchers.IO]
+ *   into **lossless WebP** (`WEBP_LOSSLESS` on API 30+, `WEBP` 100 on API <30), preserving full
+ *   alpha transparency at ~150–300 KB.
+ * - Hardware-transcodes heavy video overlays (`> 1080p` or `> 20 MB`, e.g. 75 MB 4K) on
+ *   [Dispatchers.IO] via [VideoOverlayTranscoder] into crisp `1080p` `8 Mbps` H.264 MP4 (~10–15 MB).
+ * - Immediately hard-deletes app-managed files (`overlays/`, legacy `active_assets/` &
+ *   `studio_media/`) when no scene references them.
  */
 object StudioMediaStore {
 
+    const val OVERLAYS_DIR_NAME = AutoStorageCleaner.OVERLAYS_DIR
     const val ACTIVE_ASSETS_DIR_NAME = AutoStorageCleaner.ACTIVE_ASSETS_DIR
     const val LEGACY_MEDIA_DIR_NAME = AutoStorageCleaner.LEGACY_MEDIA_DIR
     const val MAX_STATIC_IMAGE_DIM_PX = 2560
-    private const val MAX_COPY_BYTES = 120L * 1024L * 1024L // 120 MB safety guard
+    private const val MAX_COPY_BYTES = 250L * 1024L * 1024L // 250 MB safety guard (allows heavy 4K import for transcode)
     private const val MAX_AUDIO_COPY_BYTES = 60L * 1024L * 1024L // 60 MB audio safety guard
 
     data class PersistedMediaResult(
@@ -68,33 +73,51 @@ object StudioMediaStore {
                     else -> "jpg"
                 }
 
-            val dir = File(context.filesDir, ACTIVE_ASSETS_DIR_NAME).apply { if (!exists()) mkdirs() }
+            val dir = File(context.filesDir, OVERLAYS_DIR_NAME).apply { if (!exists()) mkdirs() }
             val tempRaw = File(dir, "tmp_${UUID.randomUUID().toString().take(12)}.$ext")
+            var tempOptimized: File? = null
 
             try {
                 copyUriToFile(context, sourceUri, tempRaw, MAX_COPY_BYTES)
 
-                // Downscale oversized static photos (> 2560px) before content-hashing to save storage
                 var finalTemp = tempRaw
                 if (!isVideo && !isGif) {
-                    val downscaled = downscaleOversizedStaticImageIfNeeded(
+                    // Scale up to 2560px (preserving alpha transparency) & save as lossless WebP (~150-300 KB)
+                    val encodedWebp = encodeStaticImageToLosslessWebP(
                         rawFile = tempRaw,
                         dir = dir,
-                        preferredExt = ext,
                         maxDimPx = MAX_STATIC_IMAGE_DIM_PX
                     )
-                    if (downscaled != null) {
-                        finalTemp = downscaled.first
-                        ext = downscaled.second
-                        if (finalTemp != tempRaw) {
+                    if (encodedWebp != null && encodedWebp.exists() && encodedWebp.length() > 0L) {
+                        tempOptimized = encodedWebp
+                        finalTemp = encodedWebp
+                        ext = "webp"
+                        runCatching { tempRaw.delete() }
+                    }
+                } else if (isVideo) {
+                    // Hardware-transcode heavy video overlays (> 1080p or > 20 MB) to crisp 1080p 8 Mbps MP4
+                    val (rawW, rawH) = probeVideoDimensions(tempRaw)
+                    if (VideoOverlayTranscoder.shouldTranscodeVideo(rawW, rawH, tempRaw.length())) {
+                        val transcodedCandidate = File(dir, "tmp_1080p_${UUID.randomUUID().toString().take(12)}.mp4")
+                        val transcodeResult = VideoOverlayTranscoder.transcodeTo1080pMp4(
+                            sourceFile = tempRaw,
+                            outputFile = transcodedCandidate
+                        )
+                        val transcodedFile = transcodeResult.getOrNull()
+                        if (transcodedFile != null && transcodedFile.exists() && transcodedFile.length() > 0L) {
+                            tempOptimized = transcodedFile
+                            finalTemp = transcodedFile
+                            ext = "mp4"
                             runCatching { tempRaw.delete() }
+                        } else {
+                            runCatching { transcodedCandidate.delete() }
                         }
                     }
                 }
 
-                // Content-hash deduplication: identical assets reuse ONE single file on disk
+                // Content-hash deduplication: identical overlays reuse ONE single file on disk
                 val sha24 = computeSha256Prefix(finalTemp, 24)
-                val targetFile = File(dir, "asset_${sha24}.$ext")
+                val targetFile = File(dir, "overlay_${sha24}.$ext")
                 val storedFile = promoteTempToDedupedTarget(finalTemp, targetFile)
 
                 val (w, h) = if (isVideo) {
@@ -119,6 +142,7 @@ object StudioMediaStore {
                 )
             } catch (t: Throwable) {
                 runCatching { tempRaw.delete() }
+                runCatching { tempOptimized?.delete() }
                 throw t
             }
         }
@@ -151,7 +175,7 @@ object StudioMediaStore {
                     else -> "mp3"
                 }
 
-            val dir = File(context.filesDir, ACTIVE_ASSETS_DIR_NAME).apply { if (!exists()) mkdirs() }
+            val dir = File(context.filesDir, OVERLAYS_DIR_NAME).apply { if (!exists()) mkdirs() }
             val tempRaw = File(dir, "tmp_audio_${UUID.randomUUID().toString().take(12)}.$ext")
             try {
                 copyUriToFile(context, sourceUri, tempRaw, MAX_AUDIO_COPY_BYTES)
@@ -196,18 +220,19 @@ object StudioMediaStore {
     }
 
     /**
-     * Downscales oversized static images whose long edge exceeds [maxDimPx] (`2560px`).
-     * Preserves alpha transparency as PNG when present; otherwise compresses as crisp JPEG 90%.
+     * Decodes a static image overlay (scaling down if > [maxDimPx], preserving ARGB_8888 alpha
+     * transparency) and saves it as **lossless WebP** (`WEBP_LOSSLESS` on API 30+, `WEBP` quality
+     * 100 on older APIs) so overlays remain razor-sharp and gallery-safe at tiny disk size.
      */
-    internal fun downscaleOversizedStaticImageIfNeeded(
+    @Suppress("DEPRECATION")
+    internal fun encodeStaticImageToLosslessWebP(
         rawFile: File,
         dir: File,
-        preferredExt: String,
         maxDimPx: Int = MAX_STATIC_IMAGE_DIM_PX
-    ): Pair<File, String>? {
+    ): File? {
         val (w, h) = probeImageDimensions(rawFile)
+        if (w <= 0 || h <= 0) return null
         val longEdge = maxOf(w, h)
-        if (w <= 0 || h <= 0 || longEdge <= maxDimPx) return null
 
         var sample = 1
         while ((longEdge / (sample * 2)) >= maxDimPx) {
@@ -218,25 +243,32 @@ object StudioMediaStore {
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val decoded = BitmapFactory.decodeFile(rawFile.absolutePath, opts) ?: return null
-        val scaled = try {
+        val prepared = try {
             scaleBitmapIfNeeded(decoded, maxDimPx)
         } catch (t: Throwable) {
             if (!decoded.isRecycled) decoded.recycle()
             throw t
         }
-        val keepPng = preferredExt.equals("png", ignoreCase = true) || scaled.hasAlpha()
-        val outExt = if (keepPng) "png" else "jpg"
-        val outFormat = if (keepPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-        val quality = if (keepPng) 100 else 90
-        val outFile = File(dir, "tmp_scaled_${UUID.randomUUID().toString().take(12)}.$outExt")
+        val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSLESS
+        } else {
+            Bitmap.CompressFormat.WEBP
+        }
+        val outFile = File(dir, "tmp_webp_${UUID.randomUUID().toString().take(12)}.webp")
         return try {
-            FileOutputStream(outFile).use { fos ->
-                scaled.compress(outFormat, quality, fos)
+            val ok = FileOutputStream(outFile).use { fos ->
+                val compressed = prepared.compress(webpFormat, 100, fos)
                 fos.flush()
+                compressed
             }
-            outFile to outExt
+            if (ok && outFile.exists() && outFile.length() > 0L) {
+                outFile
+            } else {
+                runCatching { outFile.delete() }
+                null
+            }
         } finally {
-            if (!scaled.isRecycled) scaled.recycle()
+            if (!prepared.isRecycled) prepared.recycle()
         }
     }
 
@@ -379,7 +411,7 @@ object StudioMediaStore {
 
     /**
      * Deletes an app-private imported media/audio file immediately if it lives inside
-     * `filesDir/active_assets/`, legacy `filesDir/studio_media/`, or `cacheDir/`.
+     * `filesDir/overlays/`, legacy `filesDir/active_assets/`, `filesDir/studio_media/`, or `cacheDir/`.
      * Never deletes external gallery files.
      */
     fun deleteIfAppManaged(context: Context, uriString: String?): Boolean {
@@ -388,13 +420,15 @@ object StudioMediaStore {
             val rawPath = AutoStorageCleaner.resolveLocalFilePath(uriString) ?: return false
             val target = File(rawPath).canonicalFile
             if (!target.exists() || !target.isFile) return false
+            val overlaysBase = File(context.filesDir, OVERLAYS_DIR_NAME).canonicalFile
             val activeBase = File(context.filesDir, ACTIVE_ASSETS_DIR_NAME).canonicalFile
             val legacyBase = File(context.filesDir, LEGACY_MEDIA_DIR_NAME).canonicalFile
             val cacheBase = context.cacheDir.canonicalFile
+            val insideOverlays = target.path.startsWith(overlaysBase.path + File.separator)
             val insideActive = target.path.startsWith(activeBase.path + File.separator)
             val insideLegacy = target.path.startsWith(legacyBase.path + File.separator)
             val insideCache = target.path.startsWith(cacheBase.path + File.separator)
-            if (insideActive || insideLegacy || insideCache) {
+            if (insideOverlays || insideActive || insideLegacy || insideCache) {
                 target.delete()
             } else {
                 false

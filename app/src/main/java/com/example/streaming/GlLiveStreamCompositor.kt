@@ -84,12 +84,13 @@ class GlLiveStreamCompositor(
             }
         """
 
-        private const val OES_FRAGMENT_SHADER = """
+        internal const val OES_FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
-            precision mediump float;
+            precision highp float;
             uniform samplerExternalOES uTexture;
             uniform vec4 uCropRect;
             uniform float uAlpha;
+            uniform vec2 uTexelSize;
             varying vec2 vTexCoord;
             void main() {
                 vec2 uv = clamp(vTexCoord, vec2(0.0), vec2(1.0));
@@ -99,8 +100,16 @@ class GlLiveStreamCompositor(
                     uCropRect.x + uv.x * visW,
                     uCropRect.y + uv.y * visH
                 );
-                vec4 c = texture2D(uTexture, croppedUv);
-                gl_FragColor = vec4(c.rgb, c.a * uAlpha);
+                vec4 center = texture2D(uTexture, croppedUv);
+                vec2 stepUv = uTexelSize * vec2(visW, visH);
+                vec3 blur = (
+                    texture2D(uTexture, clamp(croppedUv + vec2(stepUv.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
+                    texture2D(uTexture, clamp(croppedUv - vec2(stepUv.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
+                    texture2D(uTexture, clamp(croppedUv + vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb +
+                    texture2D(uTexture, clamp(croppedUv - vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb
+                ) * 0.25;
+                vec3 crispRgb = clamp(center.rgb + (center.rgb - blur) * 0.16, 0.0, 1.0);
+                gl_FragColor = vec4(crispRgb, center.a * uAlpha);
             }
         """
 
@@ -267,6 +276,7 @@ class GlLiveStreamCompositor(
     private var overlaySimLoc = -1
     private var overlaySmoothLoc = -1
     private var overlaySpillLoc = -1
+    private var oesTexelSizeLoc = -1
     private var overlayIsLumaLoc = -1
     private var overlayAlphaLoc = -1
 
@@ -1088,6 +1098,22 @@ class GlLiveStreamCompositor(
     private fun uploadBitmapToTexture(textureId: Int, bitmap: Bitmap) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
+        // Generate mipmaps for razor-sharp downscaled WebP overlays when supported (safe NPOT fallback)
+        val isPot = (bitmap.width and (bitmap.width - 1)) == 0 && (bitmap.height and (bitmap.height - 1)) == 0
+        if (isPot) {
+            GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
+            GLES20.glTexParameteri(
+                GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_MIN_FILTER,
+                GLES20.GL_LINEAR_MIPMAP_LINEAR
+            )
+        } else {
+            GLES20.glTexParameteri(
+                GLES20.GL_TEXTURE_2D,
+                GLES20.GL_TEXTURE_MIN_FILTER,
+                GLES20.GL_LINEAR
+            )
+        }
     }
 
     private fun drawOesQuad(
@@ -1113,6 +1139,13 @@ class GlLiveStreamCompositor(
         GLES20.glUniformMatrix4fv(oesTexMatrixLoc, 1, false, texMat, 0)
         GLES20.glUniform4f(oesCropLoc, cropLeft, cropTop, cropRight, cropBottom)
         GLES20.glUniform1f(oesAlphaLoc, alpha)
+        if (oesTexelSizeLoc >= 0) {
+            GLES20.glUniform2f(
+                oesTexelSizeLoc,
+                1f / outputWidth.coerceAtLeast(1).toFloat(),
+                1f / outputHeight.coerceAtLeast(1).toFloat()
+            )
+        }
 
         vertexBuffer.position(0)
         GLES20.glEnableVertexAttribArray(oesPosLoc)
@@ -1196,6 +1229,7 @@ class GlLiveStreamCompositor(
         oesCropLoc = GLES20.glGetUniformLocation(oesProgram, "uCropRect")
         oesAlphaLoc = GLES20.glGetUniformLocation(oesProgram, "uAlpha")
         oesSamplerLoc = GLES20.glGetUniformLocation(oesProgram, "uTexture")
+        oesTexelSizeLoc = GLES20.glGetUniformLocation(oesProgram, "uTexelSize")
 
         overlayPosLoc = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
         overlayTexLoc = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")

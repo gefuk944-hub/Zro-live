@@ -165,7 +165,7 @@ fun SettingsScreen(
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(SettingsCategory.entries) { cat ->
+                items(SettingsCategory.entries, key = { it.name }) { cat ->
                     val selected = cat == activeCategory
                     Surface(
                         shape = RoundedCornerShape(12.dp),
@@ -189,14 +189,26 @@ fun SettingsScreen(
                 }
             }
 
+            val settingsListState = androidx.compose.foundation.lazy.rememberLazyListState()
+            androidx.compose.runtime.LaunchedEffect(settingsListState) {
+                androidx.compose.runtime.snapshotFlow { settingsListState.isScrollInProgress }
+                    .collect { scrolling ->
+                        com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                    }
+            }
+            androidx.compose.runtime.DisposableEffect(Unit) {
+                onDispose { com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false) }
+            }
+
             LazyColumn(
+                state = settingsListState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 when (activeCategory) {
                     SettingsCategory.PERFORMANCE -> {
-                        item {
+                        item(key = "settings_performance_card") {
                             GlassCard(
                                 modifier = Modifier.fillMaxWidth(),
                                 accentBorder = if (deviceTelemetry.isOverheating) ZroLiveRed else ZroCobalt
@@ -338,7 +350,7 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.STREAMING -> {
-                        item {
+                        item(key = "settings_streaming_capture_privacy") {
                             GlassCard(modifier = Modifier.fillMaxWidth(), accentBorder = ZroEmerald) {
                                 SectionHeader(
                                     title = "Capture Mode & Privacy",
@@ -360,7 +372,7 @@ fun SettingsScreen(
                             }
                         }
 
-                        item {
+                        item(key = "settings_streaming_config") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(
                                     title = "Streaming Configuration",
@@ -405,7 +417,7 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.AUDIO -> {
-                        item {
+                        item(key = "settings_audio_dsp") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(
                                     title = "Audio & Voice Processing",
@@ -466,7 +478,7 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.OVERLAY -> {
-                        item {
+                        item(key = "settings_floating_overlay") {
                             GlassCard(modifier = Modifier.fillMaxWidth(), accentBorder = if (settings.overlay.enabled) ZroEmerald else null) {
                                 SectionHeader(
                                     title = "Floating Gaming Overlay",
@@ -740,7 +752,7 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.NOTIFICATIONS -> {
-                        item {
+                        item(key = "settings_notifications") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(
                                     title = "Stream & Capture Notifications",
@@ -776,7 +788,7 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.GENERAL -> {
-                        item {
+                        item(key = "settings_general_theme") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(title = "Appearance & Theme")
                                 Spacer(modifier = Modifier.height(8.dp))
@@ -792,7 +804,7 @@ fun SettingsScreen(
                             }
                         }
 
-                        item {
+                        item(key = "settings_general_permissions") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(
                                     title = "Permissions & Privacy Center",
@@ -850,7 +862,7 @@ fun SettingsScreen(
                         }
 
                         // About & Feedback Card
-                        item {
+                        item(key = "settings_general_about") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(
                                     title = "Zro live v1.0",
@@ -876,7 +888,7 @@ fun SettingsScreen(
                     }
                 }
 
-                item { Spacer(modifier = Modifier.height(16.dp)) }
+                item(key = "settings_bottom_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
             }
         }
     }

@@ -213,7 +213,19 @@ fun LiveSetupScreen(
             }
         )
 
+        val setupListState = androidx.compose.foundation.lazy.rememberLazyListState()
+        androidx.compose.runtime.LaunchedEffect(setupListState) {
+            androidx.compose.runtime.snapshotFlow { setupListState.isScrollInProgress }
+                .collect { scrolling ->
+                    ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                }
+        }
+        androidx.compose.runtime.DisposableEffect(Unit) {
+            onDispose { ZroStreamCoordinator.setUiScrollInProgress(false) }
+        }
+
         LazyColumn(
+            state = setupListState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
@@ -222,7 +234,7 @@ fun LiveSetupScreen(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             // 0. Separate Network / Server / Streaming Connectivity Status
-            item {
+            item(key = "live_setup_connectivity") {
                 ConnectivityStatusBar(
                     snapshot = connectivitySnapshot,
                     onCheckConnectivity = onProbeStunServer,
@@ -231,7 +243,7 @@ fun LiveSetupScreen(
             }
 
             // 1. Live Broadcast Mode (16:9 Live / Shorts Live / Dual Live)
-            item {
+            item(key = "live_setup_broadcast_mode") {
                 GlassCard {
                     SectionHeader(
                         title = "Live Broadcast Mode",
@@ -299,7 +311,7 @@ fun LiveSetupScreen(
             }
 
             // 2. Manual Stream Destination (RTMP URL + Stream Key — No Login Required)
-            item {
+            item(key = "live_setup_rtmp_destination") {
                 GlassCard {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -695,7 +707,7 @@ fun LiveSetupScreen(
             }
 
             // 2. Title, Description, Visibility & Thumbnail
-            item {
+            item(key = "live_setup_stream_details") {
                 GlassCard {
                     SectionHeader(title = "Stream Details")
                     Spacer(modifier = Modifier.height(8.dp))
@@ -795,7 +807,7 @@ fun LiveSetupScreen(
             }
 
             // 3. Video Quality (720p / 1080p / 1440p / 4K • 30 / 60 / 90 FPS • 1.0–20.0+ Mbps unlocked)
-            item {
+            item(key = "live_setup_video_encoder") {
                 val maxSupportedBitrate = remember(deviceTelemetry, streamSettings.lowDataMode) {
                     DeviceTelemetryMonitor.maxAllowedBitrateKbps(
                         telemetry = deviceTelemetry,
@@ -1062,7 +1074,7 @@ fun LiveSetupScreen(
             }
 
             // 4. Connected Sources & Subpage Shortcuts
-            item {
+            item(key = "live_setup_connected_sources") {
                 GlassCard {
                     SectionHeader(title = "Connected Sources & Scene")
                     Spacer(modifier = Modifier.height(8.dp))

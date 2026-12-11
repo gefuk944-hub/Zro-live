@@ -128,7 +128,19 @@ fun VoiceRoomScreen(
                 .fillMaxWidth(),
             contentAlignment = Alignment.TopCenter
         ) {
+            val voiceListState = androidx.compose.foundation.lazy.rememberLazyListState()
+            androidx.compose.runtime.LaunchedEffect(voiceListState) {
+                androidx.compose.runtime.snapshotFlow { voiceListState.isScrollInProgress }
+                    .collect { scrolling ->
+                        com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+                    }
+            }
+            androidx.compose.runtime.DisposableEffect(Unit) {
+                onDispose { com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false) }
+            }
+
             LazyColumn(
+                state = voiceListState,
                 modifier = Modifier
                     .fillMaxSize()
                     .widthIn(max = 840.dp),
@@ -137,7 +149,7 @@ fun VoiceRoomScreen(
             ) {
             if (activeRoom != null) {
                 // ACTIVE VOICE ROOM STAGE
-                item {
+                item(key = "voice_active_room_stage") {
                     GlassCard(
                         modifier = Modifier.fillMaxWidth(),
                         accentBorder = ZroViolet
@@ -313,7 +325,7 @@ fun VoiceRoomScreen(
                 }
 
                 // Teammates Roster
-                item {
+                item(key = "voice_roster_header") {
                     SectionHeader(
                         title = "Squad Members (${participants.size})",
                         subtitle = "Individual teammate volumes, speaking indicators & stream consent"
@@ -453,7 +465,7 @@ fun VoiceRoomScreen(
                 }
             } else {
                 // LOBBY: JOIN BY ROOM CODE + CREATE ROOM + PUBLIC ROOMS
-                item {
+                item(key = "voice_lobby_header") {
                     SectionHeader(
                         title = "Squad Voice Rooms",
                         subtitle = "Low-latency team comms that stay active while you play & stream"
@@ -461,7 +473,7 @@ fun VoiceRoomScreen(
                 }
 
                 // Join by Room ID Card
-                item {
+                item(key = "voice_join_code_card") {
                     GlassCard(modifier = Modifier.fillMaxWidth(), accentBorder = ZroCobalt) {
                         Text("Join with Room ID", style = MaterialTheme.typography.titleMedium, color = Color.White)
                         Spacer(modifier = Modifier.height(8.dp))
@@ -500,7 +512,7 @@ fun VoiceRoomScreen(
                 }
 
                 // Create Voice Room Card
-                item {
+                item(key = "voice_create_room_card") {
                     GlassCard(modifier = Modifier.fillMaxWidth(), accentBorder = ZroViolet) {
                         Text("Create a Voice Room", style = MaterialTheme.typography.titleMedium, color = Color.White)
                         Spacer(modifier = Modifier.height(10.dp))
@@ -562,7 +574,7 @@ fun VoiceRoomScreen(
                 }
 
                 // Public Active Rooms List
-                item {
+                item(key = "voice_public_rooms_header") {
                     SectionHeader(
                         title = "Public Active Rooms",
                         subtitle = "${publicRooms.size} open gaming lobbies"
@@ -570,7 +582,7 @@ fun VoiceRoomScreen(
                 }
 
                 if (publicRooms.isEmpty()) {
-                    item {
+                    item(key = "voice_public_rooms_empty") {
                         GlassCard(modifier = Modifier.fillMaxWidth()) {
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -619,7 +631,7 @@ fun VoiceRoomScreen(
                 }
             }
 
-            item { Spacer(modifier = Modifier.height(16.dp)) }
+            item(key = "voice_bottom_spacer") { Spacer(modifier = Modifier.height(16.dp)) }
             }
         }
     }

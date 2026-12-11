@@ -229,7 +229,19 @@ fun LiveManagerContent(
         )
     }
 
+    val managerListState = androidx.compose.foundation.lazy.rememberLazyListState()
+    androidx.compose.runtime.LaunchedEffect(managerListState) {
+        androidx.compose.runtime.snapshotFlow { managerListState.isScrollInProgress }
+            .collect { scrolling ->
+                ZroStreamCoordinator.setUiScrollInProgress(scrolling)
+            }
+    }
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { ZroStreamCoordinator.setUiScrollInProgress(false) }
+    }
+
     LazyColumn(
+        state = managerListState,
         modifier = Modifier
             .fillMaxSize()
             .testTag("live_manager_list"),
@@ -238,7 +250,7 @@ fun LiveManagerContent(
     ) {
         // 1. Crash / Disconnect Recovery Banner ("Reconnect to Previous Live")
         if (recoverableSession != null) {
-            item {
+            item(key = "live_manager_recovery") {
                 GlassCard(
                     accentBorder = ZroAmber,
                     modifier = Modifier.testTag("live_manager_reconnect_banner")
@@ -313,7 +325,7 @@ fun LiveManagerContent(
         }
 
         // 2. Primary Live Manager Toolbar (Create New Live / Save Profile / 16:9 Preview)
-        item {
+        item(key = "live_manager_toolbar") {
             GlassCard {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -415,14 +427,14 @@ fun LiveManagerContent(
 
         // 3. Saved Live Configuration Profiles Section
         if (activeFilter == LiveManagerFilter.PROFILES || (activeFilter == LiveManagerFilter.ALL && filteredProfiles.isNotEmpty())) {
-            item {
+            item(key = "live_manager_profiles_header") {
                 SectionHeader(
                     title = "Saved Live Profiles",
                     subtitle = "Apply saved RTMP destination, quality & scene in one tap"
                 )
             }
             if (filteredProfiles.isEmpty()) {
-                item {
+                item(key = "live_manager_profiles_empty") {
                     GlassCard {
                         Text(
                             text = "No saved profiles yet. Tap 'Save Profile' to save your current RTMP setup and scene.",
@@ -493,14 +505,14 @@ fun LiveManagerContent(
 
         // 4. Previous & Interrupted Live Sessions History
         if (activeFilter != LiveManagerFilter.PROFILES && activeFilter != LiveManagerFilter.LOGS) {
-            item {
+            item(key = "live_manager_sessions_header") {
                 SectionHeader(
                     title = "Previous Live Sessions",
                     subtitle = "Reconnect interrupted streams without duplicating broadcasts"
                 )
             }
             if (filteredSessions.isEmpty()) {
-                item {
+                item(key = "live_manager_sessions_empty") {
                     GlassCard {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -629,7 +641,7 @@ fun LiveManagerContent(
 
         // 5. Diagnostics & Crash Logs Viewer
         if (activeFilter == LiveManagerFilter.LOGS) {
-            item {
+            item(key = "live_manager_logs_header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -653,7 +665,7 @@ fun LiveManagerContent(
                 }
             }
             if (crashLogs.isEmpty()) {
-                item {
+                item(key = "live_manager_logs_empty") {
                     GlassCard {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
@@ -669,7 +681,7 @@ fun LiveManagerContent(
                     }
                 }
             } else {
-                items(crashLogs) { entry ->
+                items(crashLogs, key = { "${it.timestampMs}_${it.category}_${it.summary.hashCode()}" }) { entry ->
                     GlassCard {
                         Row(
                             modifier = Modifier.fillMaxWidth(),

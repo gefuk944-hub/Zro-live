@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object AutoStorageCleaner {
 
+    const val OVERLAYS_DIR = "overlays"
     const val ACTIVE_ASSETS_DIR = "active_assets"
     const val LEGACY_MEDIA_DIR = "studio_media"
     const val COIL_CACHE_DIR = "coil_image_cache"
@@ -121,6 +122,7 @@ object AutoStorageCleaner {
         var reclaimedBytes = 0L
 
         val assetDirs = listOf(
+            File(context.filesDir, OVERLAYS_DIR),
             File(context.filesDir, ACTIVE_ASSETS_DIR),
             File(context.filesDir, LEGACY_MEDIA_DIR)
         )

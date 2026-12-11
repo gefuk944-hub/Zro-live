@@ -1008,6 +1008,7 @@ class RtmpPublisher {
         stopWriterThread()
         sendQueue.reset()
         val t = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             while (connected.get()) {
                 val pkt = sendQueue.poll(100L) ?: continue
                 if (!connected.get()) break
@@ -1100,6 +1101,7 @@ class RtmpPublisher {
         // receives the exact target DNS hostname for SNI and SAN certificate verification.
         val plainSocket = Socket()
         plainSocket.tcpNoDelay = true
+        runCatching { plainSocket.trafficClass = 0x10 } // IPTOS_LOWDELAY for smooth live streaming
         plainSocket.sendBufferSize = RTMP_SEND_BUFFER_BYTES
         plainSocket.soTimeout = HANDSHAKE_READ_TIMEOUT_MS
         plainSocket.connect(InetSocketAddress(ep.host, ep.port), SOCKET_CONNECT_TIMEOUT_MS)
@@ -1118,6 +1120,7 @@ class RtmpPublisher {
 
         return try {
             sslSocket.tcpNoDelay = true
+            runCatching { sslSocket.trafficClass = 0x10 }
             sslSocket.sendBufferSize = RTMP_SEND_BUFFER_BYTES
             sslSocket.soTimeout = HANDSHAKE_READ_TIMEOUT_MS
 

@@ -249,7 +249,10 @@ class ZroStreamingEngine(
     )
 
     private val released = AtomicBoolean(false)
-    private val engineThread: HandlerThread = HandlerThread(threadName).apply {
+    private val engineThread: HandlerThread = HandlerThread(
+        threadName,
+        android.os.Process.THREAD_PRIORITY_DISPLAY
+    ).apply {
         start()
     }
 

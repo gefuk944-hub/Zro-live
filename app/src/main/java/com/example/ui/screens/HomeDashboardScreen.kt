@@ -160,7 +160,6 @@ fun HomeDashboardScreen(
     ) {
         // 1. Minimal Broadcast Header with Custom Zro Brand Logo & Real Phone Temperature
         item(key = "home_header") {
-            val tempLabel = DeviceTelemetryMonitor.formatTemperature(deviceTelemetry)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -194,9 +193,9 @@ fun HomeDashboardScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    DeviceTempChip(
-                        tempText = tempLabel,
-                        isOverheating = deviceTelemetry.isOverheating || streamTelemetry.thermalThrottled
+                    HomeDeviceTempChipLeaf(
+                        fallbackTempLabel = DeviceTelemetryMonitor.formatTemperature(deviceTelemetry),
+                        fallbackOverheating = deviceTelemetry.isOverheating || streamTelemetry.thermalThrottled
                     )
                     HomeLiveStatusBadgeLeaf(
                         isLive = isLive,
@@ -703,6 +702,24 @@ private fun CompactShortcutButton(
             )
         }
     }
+}
+
+@Composable
+private fun HomeDeviceTempChipLeaf(
+    fallbackTempLabel: String,
+    fallbackOverheating: Boolean
+) {
+    val liveTempLabel by ZroStreamCoordinator.deviceTemperatureLabel.collectAsStateWithLifecycle()
+    val liveTelemetry by ZroStreamCoordinator.telemetry.collectAsStateWithLifecycle()
+    val isHot by remember(fallbackOverheating) {
+        androidx.compose.runtime.derivedStateOf {
+            fallbackOverheating || liveTelemetry.thermalThrottled
+        }
+    }
+    DeviceTempChip(
+        tempText = liveTempLabel.ifBlank { fallbackTempLabel },
+        isOverheating = isHot
+    )
 }
 
 @Composable

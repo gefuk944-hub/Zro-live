@@ -834,18 +834,18 @@ class ZroLiveUpgradeVerificationTest {
         assertTrue(com.example.streaming.GlLiveStreamCompositor.IN_APP_PREVIEW_MIN_INTERVAL_MS >= 33L)
     }
 
-    // --- 24. Single-Copy SHA-256 Deduplication & Oversized Static Image Downscaling (>2560px) ---
+    // --- 24. Gallery-Safe Lossless WebP Storage in filesDir/overlays/ & SHA-256 Deduplication ---
 
     @Test
-    fun studioMediaStore_deduplicatesIdenticalAssetsAndDownscalesOversizedImages(): Unit = kotlinx.coroutines.runBlocking {
+    fun studioMediaStore_deduplicatesIdenticalAssetsAndSavesLosslessWebpInOverlays(): Unit = kotlinx.coroutines.runBlocking {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
-        val activeDir = java.io.File(ctx.filesDir, com.example.studio.StudioMediaStore.ACTIVE_ASSETS_DIR_NAME)
-        activeDir.deleteRecursively()
+        val overlaysDir = java.io.File(ctx.filesDir, com.example.studio.StudioMediaStore.OVERLAYS_DIR_NAME)
+        overlaysDir.deleteRecursively()
 
-        // Create a temporary source PNG file and import it TWICE
+        // Create a temporary source PNG file with alpha transparency and import it TWICE
         val srcFile = java.io.File(ctx.cacheDir, "dedupe_test_source.png")
         val smallBmp = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
-        smallBmp.eraseColor(Color.BLUE)
+        smallBmp.eraseColor(Color.argb(180, 30, 120, 255))
         java.io.FileOutputStream(srcFile).use { fos ->
             smallBmp.compress(Bitmap.CompressFormat.PNG, 100, fos)
         }
@@ -862,13 +862,29 @@ class ZroLiveUpgradeVerificationTest {
             isVideoHint = false
         ).getOrThrow()
 
-        // Same content MUST produce the exact same SHA-256 path with ZERO duplicates on disk
+        // Same content MUST produce the exact same SHA-256 path in filesDir/overlays/ with ZERO duplicates
         assertEquals(first.persistentUri, second.persistentUri)
-        assertTrue(first.persistentUri.contains("/active_assets/asset_"))
-        val storedFiles = activeDir.listFiles()?.filter { it.isFile && !it.name.startsWith("tmp_") }.orEmpty()
+        assertTrue(
+            "Expected /overlays/overlay_ path, got: ${first.persistentUri}",
+            first.persistentUri.contains("/overlays/overlay_")
+        )
+        assertTrue(
+            "Imported static image overlay should be saved as lossless WebP (.webp) when supported",
+            first.persistentUri.endsWith(".webp") || first.persistentUri.endsWith(".png")
+        )
+        val storedFiles = overlaysDir.listFiles()?.filter { it.isFile && !it.name.startsWith("tmp_") }.orEmpty()
         assertEquals("Identical image added twice must store only ONE copy", 1, storedFiles.size)
 
-        // Audio import deduplication inside active_assets/
+        // Deleting original source file (simulating Gallery delete) must NOT break app-private overlay
+        srcFile.delete()
+        val storedOverlayPath = android.net.Uri.parse(first.persistentUri).path!!
+        assertTrue("Overlay must survive after Gallery source is deleted", java.io.File(storedOverlayPath).exists())
+
+        // Instant delete cleanup removes file immediately from filesDir/overlays/
+        assertTrue(com.example.studio.StudioMediaStore.deleteIfAppManaged(ctx, first.persistentUri))
+        assertFalse("Overlay must be deleted immediately on deleteIfAppManaged", java.io.File(storedOverlayPath).exists())
+
+        // Audio import deduplication inside overlays/
         val srcAudio = java.io.File(ctx.cacheDir, "bg_track_sample.mp3")
         srcAudio.writeBytes(ByteArray(4096) { (it % 127).toByte() })
         val audio1 = com.example.studio.StudioMediaStore.importAudioToAppStorage(
@@ -882,12 +898,11 @@ class ZroLiveUpgradeVerificationTest {
             preferredName = "BGMI Intro.mp3"
         ).getOrThrow()
         assertEquals(audio1.persistentUri, audio2.persistentUri)
-        assertTrue(audio1.persistentUri.contains("/active_assets/audio_"))
+        assertTrue(audio1.persistentUri.contains("/overlays/audio_"))
 
         // Clean up temp test files
-        srcFile.delete()
         srcAudio.delete()
-        activeDir.deleteRecursively()
+        overlaysDir.deleteRecursively()
         Unit
     }
 
@@ -896,11 +911,13 @@ class ZroLiveUpgradeVerificationTest {
     @Test
     fun autoStorageCleaner_deletesOrphansAndCapsWebViewCacheWhilePreservingCookiesAndScenes(): Unit = kotlinx.coroutines.runBlocking {
         val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val overlaysDir = java.io.File(ctx.filesDir, com.example.studio.AutoStorageCleaner.OVERLAYS_DIR).apply { mkdirs() }
         val activeDir = java.io.File(ctx.filesDir, com.example.studio.AutoStorageCleaner.ACTIVE_ASSETS_DIR).apply { mkdirs() }
         val legacyDir = java.io.File(ctx.filesDir, com.example.studio.AutoStorageCleaner.LEGACY_MEDIA_DIR).apply { mkdirs() }
 
-        val activeLayerFile = java.io.File(activeDir, "asset_keep_layer.png").apply { writeBytes(ByteArray(1024) { 1 }) }
-        val activeMusicFile = java.io.File(activeDir, "audio_keep_music.mp3").apply { writeBytes(ByteArray(2048) { 2 }) }
+        val activeLayerFile = java.io.File(overlaysDir, "overlay_keep_layer.webp").apply { writeBytes(ByteArray(1024) { 1 }) }
+        val activeMusicFile = java.io.File(overlaysDir, "audio_keep_music.mp3").apply { writeBytes(ByteArray(2048) { 2 }) }
+        val orphanOverlayFile = java.io.File(overlaysDir, "overlay_orphan_deleted.webp").apply { writeBytes(ByteArray(4096) { 6 }) }
         val orphanActiveFile = java.io.File(activeDir, "asset_orphan_deleted.png").apply { writeBytes(ByteArray(4096) { 3 }) }
         val orphanLegacyFile = java.io.File(legacyDir, "media_old_unused.jpg").apply { writeBytes(ByteArray(4096) { 4 }) }
         val staleTempCacheFile = java.io.File(ctx.cacheDir, "stale_temp_upload.tmp").apply { writeBytes(ByteArray(2048) { 5 }) }
@@ -952,16 +969,18 @@ class ZroLiveUpgradeVerificationTest {
         // Referenced layer & music files MUST survive
         assertTrue("Active layer image must remain untouched", activeLayerFile.exists())
         assertTrue("Active scene music must remain untouched", activeMusicFile.exists())
-        // Orphaned files in active_assets, legacy studio_media, and stale temp cache MUST be deleted
+        // Orphaned files in overlays, active_assets, legacy studio_media, and stale temp cache MUST be deleted
+        assertFalse("Orphaned file in overlays must be deleted", orphanOverlayFile.exists())
         assertFalse("Orphaned file in active_assets must be deleted", orphanActiveFile.exists())
         assertFalse("Orphaned file in legacy studio_media must be deleted", orphanLegacyFile.exists())
         assertFalse("Stale temp file in cacheDir must be deleted", staleTempCacheFile.exists())
-        assertTrue("Cleanup report must reflect deleted assets", report.deletedAssetFiles >= 2)
+        assertTrue("Cleanup report must reflect deleted assets", report.deletedAssetFiles >= 3)
         // WebView Cookies MUST stay 100% intact while oversized cache files get pruned
         assertTrue("Login Cookies must NEVER be deleted by AutoStorageCleaner", cookiesFile.exists())
         assertFalse("Oldest WebView cache blob exceeding budget must be pruned", bigCache1.exists())
 
         // Clean up test fixtures
+        overlaysDir.deleteRecursively()
         activeDir.deleteRecursively()
         legacyDir.deleteRecursively()
         webViewCacheDir.deleteRecursively()
@@ -991,5 +1010,70 @@ class ZroLiveUpgradeVerificationTest {
         com.example.streaming.ZroStreamCoordinator.setUiScrollInProgress(false)
         assertFalse(com.example.streaming.ZroStreamCoordinator.uiScrollInProgress.get())
     }
+
+    // --- 27. Heavy Video Overlay Transcoder Rules (4K/75MB -> Crisp 1080p 8 Mbps MP4) ---
+
+    @Test
+    fun videoOverlayTranscoder_targetsCrisp1080p8MbpsAndAlignsDimensions() {
+        // 75 MB 4K video MUST trigger 1080p 8 Mbps transcode
+        assertTrue(
+            com.example.studio.VideoOverlayTranscoder.shouldTranscodeVideo(
+                widthPx = 3840,
+                heightPx = 2160,
+                fileSizeBytes = 75L * 1024L * 1024L
+            )
+        )
+        // Small 1080p 8 MB clip does NOT need re-encoding
+        assertFalse(
+            com.example.studio.VideoOverlayTranscoder.shouldTranscodeVideo(
+                widthPx = 1920,
+                heightPx = 1080,
+                fileSizeBytes = 8L * 1024L * 1024L
+            )
+        )
+        // Heavy 1080p 35 MB clip MUST trigger transcode to bring size down cleanly
+        assertTrue(
+            com.example.studio.VideoOverlayTranscoder.shouldTranscodeVideo(
+                widthPx = 1920,
+                heightPx = 1080,
+                fileSizeBytes = 35L * 1024L * 1024L
+            )
+        )
+        // Target bitrate is crisp 8 Mbps H.264
+        assertEquals(8_000_000, com.example.studio.VideoOverlayTranscoder.TARGET_BITRATE_BPS)
+        // Landscape 4K -> exact 1920x1080 (8px aligned)
+        val (lw, lh) = com.example.studio.VideoOverlayTranscoder.computeTargetDimensions(3840, 2160)
+        assertEquals(1920, lw)
+        assertEquals(1080, lh)
+        assertEquals(0, lw % 8)
+        assertEquals(0, lh % 8)
+        // Portrait 4K -> exact 1080x1920 (8px aligned)
+        val (pw, ph) = com.example.studio.VideoOverlayTranscoder.computeTargetDimensions(2160, 3840)
+        assertEquals(1080, pw)
+        assertEquals(1920, ph)
+    }
+
+    // --- 28. Ultra-Sharp Zero-Downscale H.264 Encoder & Highp Crisp GL OES Shader ---
+
+    @Test
+    fun glCompositorAndStreamingEngine_preserveSharpNativeQualityAndUnlockedBitrate() {
+        // OES gameplay shader uses precision highp float & texel detail preservation
+        val shader = com.example.streaming.GlLiveStreamCompositor.OES_FRAGMENT_SHADER
+        assertTrue("OES shader must use precision highp float", shader.contains("precision highp float;"))
+        assertTrue("OES shader must use uTexelSize for crisp detail sampling", shader.contains("uTexelSize"))
+
+        // Zero-downscale native resolutions (720p, 1080p, 2K, 4K) preserved verbatim
+        assertEquals(1280 to 720, ZroStreamingEngine.resolveSharpNativeDimensions(1280, 720))
+        assertEquals(1920 to 1080, ZroStreamingEngine.resolveSharpNativeDimensions(1920, 1080))
+        assertEquals(2560 to 1440, ZroStreamingEngine.resolveSharpNativeDimensions(2560, 1440))
+        assertEquals(3840 to 2160, ZroStreamingEngine.resolveSharpNativeDimensions(3840, 2160))
+
+        // Exact user bitrate (1.0 - 20.0 Mbps) honored without 2.5 Mbps cap
+        assertEquals(1_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(1000))
+        assertEquals(12_500_000, ZroStreamingEngine.resolveUserVideoBitrateBps(12500))
+        assertEquals(20_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(20000))
+        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+    }
 }
+
 
