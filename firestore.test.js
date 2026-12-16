@@ -316,4 +316,120 @@ test("VoiceRooms: create, join, update participant, leave, query alignment & Par
   await assertFails(
     bobDb.collection("voice_rooms").doc(roomCode).collection("participants").doc(ALICE_UID).get()
   );
+
+  // 10. Host closes room cleanly (active = false, memberUids = []); late joins must be rejected
+  await assertSucceeds(
+    roomRef.update({
+      active: false,
+      memberUids: [],
+      updatedAt: pastDate(200),
+    })
+  );
+  const lateJoinBatch = charlieDb.batch();
+  const charlieRoomRef = charlieDb.collection("voice_rooms").doc(roomCode);
+  lateJoinBatch.update(charlieRoomRef, {
+    memberUids: [CHARLIE_UID],
+    updatedAt: pastDate(100),
+  });
+  lateJoinBatch.set(charlieRoomRef.collection("participants").doc(CHARLIE_UID), {
+    userId: CHARLIE_UID,
+    displayName: "LateCharlie",
+    muted: false,
+    speaking: false,
+    audioLevel: 0,
+    streamConsent: false,
+    connectionQuality: "GOOD",
+    createdAt: pastDate(100),
+    updatedAt: pastDate(100),
+  });
+  await assertFails(lateJoinBatch.commit());
 });
+
+// --- 5. SECRET PROFILE ID IMMUTABILITY & OWNER-ISOLATED CLOUD BACKUPS ---
+
+test("UserCloudBackup & SecretProfileId: owner backup CRUD, 7-char immutable secretProfileId, cross-user denial", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const ts = pastDate(5000);
+
+  // Reject hyphenated or prefixed legacy IDs
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "ZroAlice",
+      secretProfileId: "ZRO-A1B2-C3D4-E5F6",
+      boundDeviceId: "dev_alice_pixel",
+      totalStreamDurationSec: 0,
+      totalSessions: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "ZroAlice",
+      secretProfileId: "A7K9P2M",
+      boundDeviceId: "dev_alice_pixel",
+      totalStreamDurationSec: 0,
+      totalSessions: 0,
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  // Cannot tamper with secretProfileId once persisted
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).update({
+      secretProfileId: "9X4B2Q8",
+      updatedAt: pastDate(1000),
+    })
+  );
+
+  // Owner can save & update cloud backup
+  const backupRef = aliceDb.collection("users").doc(ALICE_UID).collection("backups").doc("app_state");
+  await assertSucceeds(
+    backupRef.set({
+      userId: ALICE_UID,
+      secretProfileId: "A7K9P2M",
+      boundDeviceId: "dev_alice_pixel",
+      schemaVersion: 1,
+      payloadJson: "{\"version\":1,\"activeChannelId\":\"UC_MAIN\"}",
+      activeChannelId: "UC_MAIN",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+
+  await assertSucceeds(
+    backupRef.update({
+      boundDeviceId: "dev_alice_pixel_2",
+      schemaVersion: 1,
+      payloadJson: "{\"version\":1,\"activeChannelId\":\"UC_ALT\"}",
+      activeChannelId: "UC_ALT",
+      updatedAt: pastDate(500),
+    })
+  );
+
+  // Owner can read & list their backups
+  await assertSucceeds(backupRef.get());
+  await assertSucceeds(aliceDb.collection("users").doc(ALICE_UID).collection("backups").get());
+
+  // Cross-user read & write strictly rejected
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("backups").doc("app_state").get()
+  );
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("backups").doc("app_state").set({
+      userId: ALICE_UID,
+      secretProfileId: "A7K9P2M",
+      boundDeviceId: "dev_bob",
+      schemaVersion: 1,
+      payloadJson: "{}",
+      createdAt: ts,
+      updatedAt: ts,
+    })
+  );
+});
+

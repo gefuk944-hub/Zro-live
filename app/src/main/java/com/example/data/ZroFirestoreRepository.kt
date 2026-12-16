@@ -2,7 +2,9 @@ package com.example.data
 
 import android.content.Context
 import com.example.R
+import com.example.data.model.SecretProfileIdUtils
 import com.example.data.model.StreamSessionDoc
+import com.example.data.model.UserCloudBackupDoc
 import com.example.data.model.UserProfileDoc
 import com.example.data.model.VoiceParticipantDoc
 import com.example.data.model.VoiceRoomDoc
@@ -25,12 +27,15 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
-import kotlin.random.Random
+import java.security.SecureRandom
 
 class ZroFirestoreRepository(
     private val db: FirebaseFirestore,
-    private val auth: FirebaseAuth = Firebase.auth
+    private val authOverride: FirebaseAuth? = null
 ) {
+    private val auth: FirebaseAuth
+        get() = authOverride ?: Firebase.auth
+
     constructor(context: Context) : this(
         FirebaseFirestore.getInstance(
             context.applicationContext.getString(R.string.firestore_database_id)
@@ -47,7 +52,12 @@ class ZroFirestoreRepository(
 
     // --- USER PROFILE & AGGREGATE STATS ---
 
-    suspend fun ensureUserProfile(displayName: String, avatarUrl: String?): Result<Unit> {
+    suspend fun ensureUserProfile(
+        displayName: String,
+        avatarUrl: String?,
+        localSecretProfileId: String,
+        deviceInstallationId: String
+    ): Result<UserProfileDoc> {
         var path = "users/unknown"
         return try {
             val uid = requireUserId()
@@ -56,24 +66,129 @@ class ZroFirestoreRepository(
             val snap = docRef.get().await()
             val safeName = displayName.trim().ifBlank { "Streamer" }.take(60)
             val safeAvatar = avatarUrl?.takeIf { it.isNotBlank() }?.take(500)
+            val safeSecretId = localSecretProfileId.takeIf { SecretProfileIdUtils.isValidSecretProfileId(it) }
+                ?: SecretProfileIdUtils.generatePermanentId()
+            val safeDeviceId = deviceInstallationId.trim().take(128).ifBlank { SecretProfileIdUtils.generateDeviceInstallationId() }
             if (!snap.exists()) {
                 val payload = mapOf(
                     "userId" to uid,
                     "displayName" to safeName,
                     "avatarUrl" to safeAvatar,
+                    "secretProfileId" to safeSecretId,
+                    "boundDeviceId" to safeDeviceId,
                     "totalStreamDurationSec" to 0L,
                     "totalSessions" to 0L,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 ).filterValues { it != null }
                 docRef.set(payload).await()
+                Result.success(
+                    UserProfileDoc(
+                        id = uid,
+                        userId = uid,
+                        displayName = safeName,
+                        avatarUrl = safeAvatar,
+                        secretProfileId = safeSecretId,
+                        boundDeviceId = safeDeviceId
+                    )
+                )
             } else {
+                val existing = snap.toObject(UserProfileDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                val permanentId = existing?.secretProfileId?.takeIf { SecretProfileIdUtils.isValidSecretProfileId(it) }
+                    ?: safeSecretId
+                val effectiveBoundDevice = existing?.boundDeviceId?.takeIf { it.isNotBlank() } ?: safeDeviceId
                 val updates = mutableMapOf<String, Any>(
                     "displayName" to safeName,
+                    "secretProfileId" to permanentId,
+                    "boundDeviceId" to effectiveBoundDevice,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
                 if (safeAvatar != null) {
                     updates["avatarUrl"] = safeAvatar
+                }
+                docRef.update(updates).await()
+                Result.success(
+                    (existing ?: UserProfileDoc(id = uid, userId = uid)).copy(
+                        displayName = safeName,
+                        avatarUrl = safeAvatar ?: existing?.avatarUrl,
+                        secretProfileId = permanentId,
+                        boundDeviceId = effectiveBoundDevice
+                    )
+                )
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun bindDeviceSession(deviceInstallationId: String): Result<Unit> {
+        var path = "users/unknown"
+        return try {
+            val uid = requireUserId()
+            path = "users/$uid"
+            val safeDevice = deviceInstallationId.trim().take(128)
+            require(safeDevice.matches(Regex("^[a-zA-Z0-9_\\-]+$")) && safeDevice.length >= 4) {
+                "Invalid device identifier"
+            }
+            db.collection("users").document(uid)
+                .update(
+                    mapOf(
+                        "boundDeviceId" to safeDevice,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                .await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveCloudBackup(
+        secretProfileId: String,
+        boundDeviceId: String,
+        payloadJson: String,
+        activeChannelId: String?
+    ): Result<Unit> {
+        var path = "users/unknown/backups/app_state"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid)
+                .collection("backups").document("app_state")
+            path = docRef.path
+            val safeSecretId = secretProfileId.takeIf { SecretProfileIdUtils.isValidSecretProfileId(it) }
+                ?: SecretProfileIdUtils.generatePermanentId()
+            val safeDeviceId = boundDeviceId.trim().take(128).ifBlank { SecretProfileIdUtils.generateDeviceInstallationId() }
+            val safePayload = payloadJson.take(500_000)
+            val safeChannel = activeChannelId?.takeIf { it.isNotBlank() }?.take(128)
+            val existing = docRef.get().await()
+            if (!existing.exists()) {
+                val payload = mapOf(
+                    "userId" to uid,
+                    "secretProfileId" to safeSecretId,
+                    "boundDeviceId" to safeDeviceId,
+                    "schemaVersion" to 1L,
+                    "payloadJson" to safePayload,
+                    "activeChannelId" to safeChannel,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                ).filterValues { it != null }
+                docRef.set(payload).await()
+            } else {
+                val updates = mutableMapOf<String, Any>(
+                    "boundDeviceId" to safeDeviceId,
+                    "schemaVersion" to 1L,
+                    "payloadJson" to safePayload,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (safeChannel != null) {
+                    updates["activeChannelId"] = safeChannel
                 }
                 docRef.update(updates).await()
             }
@@ -82,6 +197,26 @@ class ZroFirestoreRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.WRITE, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchCloudBackup(): Result<UserCloudBackupDoc?> {
+        var path = "users/unknown/backups/app_state"
+        return try {
+            val uid = requireUserId()
+            val docRef = db.collection("users").document(uid)
+                .collection("backups").document("app_state")
+            path = docRef.path
+            val snap = docRef.get().await()
+            val backup = if (snap.exists()) {
+                snap.toObject(UserCloudBackupDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            } else null
+            Result.success(backup)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, path)
             Result.failure(e)
         }
     }
@@ -422,65 +557,65 @@ class ZroFirestoreRepository(
         return try {
             val uid = requireUserId()
             if (code.length < 4 || !code.matches(Regex("^[A-Z0-9\\-]+$"))) {
-                return Result.failure(IllegalArgumentException("Enter a valid Room ID (e.g. ZRO-4829)."))
+                return Result.failure(IllegalArgumentException("Enter a valid Room ID (e.g. ZRO-482912)."))
             }
             val roomRef = db.collection("voice_rooms").document(code)
-            val snap = roomRef.get().await()
-            if (!snap.exists()) {
-                return Result.failure(IllegalStateException("Voice room '$code' was not found."))
-            }
-            val room = snap.toObject(VoiceRoomDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                ?: return Result.failure(IllegalStateException("Unable to read voice room data."))
-            if (!room.active) {
-                return Result.failure(IllegalStateException("This voice room has ended."))
-            }
-            val alreadyMember = uid in room.memberUids
-            if (!alreadyMember && room.memberUids.size >= room.maxParticipants) {
-                return Result.failure(IllegalStateException("Voice room is full (${room.maxParticipants} max)."))
-            }
-
+            val participantRef = roomRef.collection("participants").document(uid)
             val safeDisplayName = displayName.trim().ifBlank { "Player" }.take(60)
             val safeAvatar = avatarUrl?.takeIf { it.isNotBlank() }?.take(500)
-            val participantRef = roomRef.collection("participants").document(uid)
-            val existingParticipant = participantRef.get().await()
 
-            val batch = db.batch()
-            if (!alreadyMember) {
-                batch.update(
-                    roomRef,
-                    mapOf(
-                        "memberUids" to (room.memberUids + uid),
+            val joinedRoom = db.runTransaction { tx ->
+                val snap = tx.get(roomRef)
+                if (!snap.exists()) {
+                    throw IllegalStateException("Voice room '$code' was not found.")
+                }
+                val room = snap.toObject(VoiceRoomDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                    ?: throw IllegalStateException("Unable to read voice room data.")
+                if (!room.active) {
+                    throw IllegalStateException("This voice room has ended.")
+                }
+                val alreadyMember = uid in room.memberUids
+                if (!alreadyMember && room.memberUids.size >= room.maxParticipants) {
+                    throw IllegalStateException("Voice room is full (${room.maxParticipants} max).")
+                }
+                val existingParticipant = tx.get(participantRef)
+                if (!alreadyMember) {
+                    tx.update(
+                        roomRef,
+                        mapOf(
+                            "memberUids" to (room.memberUids + uid),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                if (!existingParticipant.exists()) {
+                    val participantPayload = mapOf(
+                        "userId" to uid,
+                        "displayName" to safeDisplayName,
+                        "avatarUrl" to safeAvatar,
+                        "muted" to false,
+                        "speaking" to false,
+                        "audioLevel" to 0L,
+                        "streamConsent" to streamConsent,
+                        "connectionQuality" to "GOOD",
+                        "udpEndpoint" to udpEndpoint?.take(64),
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ).filterValues { it != null }
+                    tx.set(participantRef, participantPayload)
+                } else {
+                    val updates = mutableMapOf<String, Any>(
+                        "displayName" to safeDisplayName,
+                        "streamConsent" to streamConsent,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
-                )
-            }
-            if (!existingParticipant.exists()) {
-                val participantPayload = mapOf(
-                    "userId" to uid,
-                    "displayName" to safeDisplayName,
-                    "avatarUrl" to safeAvatar,
-                    "muted" to false,
-                    "speaking" to false,
-                    "audioLevel" to 0L,
-                    "streamConsent" to streamConsent,
-                    "connectionQuality" to "GOOD",
-                    "udpEndpoint" to udpEndpoint?.take(64),
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                ).filterValues { it != null }
-                batch.set(participantRef, participantPayload)
-            } else {
-                val updates = mutableMapOf<String, Any>(
-                    "displayName" to safeDisplayName,
-                    "streamConsent" to streamConsent,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-                if (safeAvatar != null) updates["avatarUrl"] = safeAvatar
-                if (!udpEndpoint.isNullOrBlank()) updates["udpEndpoint"] = udpEndpoint.take(64)
-                batch.update(participantRef, updates)
-            }
-            batch.commit().await()
-            Result.success(room.copy(memberUids = if (alreadyMember) room.memberUids else room.memberUids + uid))
+                    if (safeAvatar != null) updates["avatarUrl"] = safeAvatar
+                    if (!udpEndpoint.isNullOrBlank()) updates["udpEndpoint"] = udpEndpoint.take(64)
+                    tx.update(participantRef, updates)
+                }
+                room.copy(memberUids = if (alreadyMember) room.memberUids else room.memberUids + uid)
+            }.await()
+            Result.success(joinedRoom)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -535,19 +670,28 @@ class ZroFirestoreRepository(
             val room = snap.toObject(VoiceRoomDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 ?: return Result.success(Unit)
 
-            val remaining = room.memberUids.filter { it != uid }
             val participantRef = roomRef.collection("participants").document(uid)
             val batch = db.batch()
             batch.delete(participantRef)
-            if (uid in room.memberUids) {
-                val roomUpdates = mutableMapOf<String, Any>(
-                    "memberUids" to remaining,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            if (room.hostUid == uid) {
+                // Host leaving ends the room unconditionally for everyone and prevents late joins
+                batch.update(
+                    roomRef,
+                    mapOf(
+                        "active" to false,
+                        "memberUids" to emptyList<String>(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-                if (room.hostUid == uid && remaining.isEmpty()) {
-                    roomUpdates["active"] = false
-                }
-                batch.update(roomRef, roomUpdates)
+            } else if (uid in room.memberUids && room.active) {
+                val remaining = room.memberUids.filter { it != uid }
+                batch.update(
+                    roomRef,
+                    mapOf(
+                        "memberUids" to remaining,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
             }
             batch.commit().await()
             Result.success(Unit)
@@ -559,13 +703,21 @@ class ZroFirestoreRepository(
         }
     }
 
-    private fun generateRoomCode(): String {
-        val chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
-        val suffix = (1..4).map { chars[Random.nextInt(chars.length)] }.joinToString("")
-        return "ZRO-$suffix"
-    }
+    private fun generateRoomCode(): String = generateSecureRoomCode()
 
     companion object {
+        private val secureRandom = SecureRandom()
+        private const val ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+        fun generateSecureRoomCode(): String {
+            val suffix = buildString(6) {
+                repeat(6) {
+                    append(ROOM_CODE_CHARS[secureRandom.nextInt(ROOM_CODE_CHARS.length)])
+                }
+            }
+            return "ZRO-$suffix"
+        }
+
         fun unwrapFirestoreException(error: Throwable): FirebaseFirestoreException? =
             generateSequence(error) { it.cause }
                 .filterIsInstance<FirebaseFirestoreException>()

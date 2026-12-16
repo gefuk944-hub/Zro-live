@@ -18,7 +18,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
@@ -66,9 +65,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -86,8 +87,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.example.auth.ZroGoogleAuthManager
+import com.example.auth.ZroGoogleAuthManager.Companion.findActivity
 import com.example.chat.YouTubeLiveChatClient
 import com.example.data.SettingsStore
+import com.example.data.ZroFirestoreRepository
 import com.example.data.model.CaptureMode
 import com.example.data.model.LiveVideoSource
 import com.example.data.model.StreamLifecycleState
@@ -116,12 +120,15 @@ import com.example.ui.screens.LiveSetupScreen
 import com.example.ui.screens.LiveStudioScreen
 import com.example.ui.screens.LiveStudioTab
 import com.example.ui.screens.ObsSceneStudioScreen
+import com.example.ui.screens.ProfileScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.VoiceRoomScreen
 import com.example.ui.theme.ZroAmber
 import com.example.ui.theme.ZroCobalt
 import com.example.ui.theme.ZroLiveTheme
 import com.example.viewmodel.ZroMainViewModel
+import com.google.firebase.auth.FirebaseUser
+import kotlinx.coroutines.launch
 
 enum class ZroNavTab(
     val label: String,
@@ -145,7 +152,8 @@ private enum class AppSubpage {
     CAMERA_SETTINGS,
     AUDIO_STUDIO,
     DUAL_PAIRING,
-    VOICE_ROOM
+    VOICE_ROOM,
+    PROFILE
 }
 
 private enum class PendingCapturePurpose {
@@ -207,6 +215,8 @@ class MainActivity : ComponentActivity() {
 private fun ZroAppRoot() {
     val context = LocalContext.current
     val settingsStore = remember(context) { SettingsStore(context.applicationContext) }
+    val authManager = remember(context) { ZroGoogleAuthManager(context.applicationContext) }
+    val authUser by authManager.authStateFlow().collectAsStateWithLifecycle(initialValue = authManager.currentUser())
     val appSettings by settingsStore.settingsFlow.collectAsStateWithLifecycle(initialValue = ZroAppSettings())
 
     ZroLiveTheme(themeStyle = appSettings.general.themeStyle) {
@@ -230,19 +240,36 @@ private fun ZroAppRoot() {
                 modifier = Modifier.fillMaxSize(),
                 color = MaterialTheme.colorScheme.background
             ) {
-                ZroMainShell(settingsStore = settingsStore)
+                key(authUser?.uid ?: "guest") {
+                    ZroMainShell(
+                        settingsStore = settingsStore,
+                        authManager = authManager,
+                        authUser = authUser
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ZroMainShell(settingsStore: SettingsStore) {
+private fun ZroMainShell(
+    settingsStore: SettingsStore,
+    authManager: ZroGoogleAuthManager,
+    authUser: FirebaseUser?
+) {
     val context = LocalContext.current
-    val localDisplayName = "Mobile Gaming Studio"
+    val coroutineScope = rememberCoroutineScope()
+    val currentUid = authUser?.uid?.takeIf { it.isNotBlank() }
+    val repository = remember(currentUid) {
+        if (currentUid != null) ZroFirestoreRepository(context.applicationContext) else null
+    }
+    val localDisplayName = authUser?.displayName?.takeIf { it.isNotBlank() } ?: "Mobile Gaming Studio"
+    val localAvatarUrl = authUser?.photoUrl?.toString()
+    val localEmail = authUser?.email?.takeIf { it.isNotBlank() }
 
     val viewModel: ZroMainViewModel = viewModel(
-        key = "zro_local_session",
+        key = "zro_session_${currentUid ?: "guest"}",
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY]) {
@@ -250,13 +277,14 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                 }
                 ZroMainViewModel(
                     appContext = app,
-                    repository = null,
+                    repository = repository,
                     settingsStore = settingsStore,
                     telemetryMonitor = DeviceTelemetryMonitor(app),
                     chatClient = YouTubeLiveChatClient(),
-                    currentUserId = null,
+                    currentUserId = currentUid,
                     userDisplayName = localDisplayName,
-                    userAvatarUrl = null
+                    userAvatarUrl = localAvatarUrl,
+                    userEmail = localEmail
                 )
             }
         }
@@ -316,6 +344,35 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     val connectivitySnapshot by viewModel.connectivitySnapshot.collectAsStateWithLifecycle()
     val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
     val overlayEdgeHidden by viewModel.overlayEdgeHidden.collectAsStateWithLifecycle()
+    val profileUiState by viewModel.profileUiState.collectAsStateWithLifecycle()
+    val youTubeChannels by viewModel.youTubeChannels.collectAsStateWithLifecycle()
+    val activeYouTubeChannelId by viewModel.activeYouTubeChannelId.collectAsStateWithLifecycle()
+    val isYouTubeConnecting by viewModel.isYouTubeConnecting.collectAsStateWithLifecycle()
+    val isSettingUpYouTubeStream by viewModel.isSettingUpYouTubeStream.collectAsStateWithLifecycle()
+
+    val triggerGoogleBackupSignIn: () -> Unit = {
+        coroutineScope.launch {
+            viewModel.setAuthBusy(true)
+            val res = authManager.signInWithGoogle(context)
+            viewModel.setAuthBusy(false)
+            res.onSuccess { user ->
+                viewModel.showMessage("Signed in for Cloud Backup: ${user.email ?: user.displayName ?: "Active"}")
+            }.onFailure { err ->
+                if (!err.message.orEmpty().contains("cancel", ignoreCase = true)) {
+                    viewModel.showMessage(err.localizedMessage ?: "Google Sign-In failed.")
+                }
+            }
+        }
+    }
+
+    val triggerGoogleSignOut: () -> Unit = {
+        coroutineScope.launch {
+            viewModel.setAuthBusy(true)
+            viewModel.prepareForSignOut()
+            authManager.signOut()
+            viewModel.setAuthBusy(false)
+        }
+    }
 
     // Real Navigation History: tab history + pushable subpage back stack
     var currentTab by remember { mutableStateOf(ZroNavTab.HOME) }
@@ -437,8 +494,19 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
         }
     }
 
+    val youTubeOAuthLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
+    ) { result ->
+        val act = context.findActivity()
+        if (act != null) {
+            viewModel.handleYouTubeOAuthActivityResult(act, result.resultCode, result.data)
+        } else {
+            viewModel.showMessage("Unable to finish YouTube authorization without active window.")
+        }
+    }
+
     val thumbnailPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -449,7 +517,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     }
 
     val overlayLogoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -460,7 +528,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     }
 
     val imageOverlayPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -471,7 +539,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     }
 
     val videoOverlayPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -482,7 +550,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     }
 
     val layerBackgroundPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         val layerId = pendingBgLayerId
         pendingBgLayerId = null
@@ -495,7 +563,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
     }
 
     val replaceLayerMediaPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
+        contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         val layerId = pendingReplaceLayerId
         pendingReplaceLayerId = null
@@ -978,9 +1046,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             onUpdateStreamSettings = { viewModel.updateStreamSettings(it) },
                             onUpdateAudioSettings = { viewModel.updateAudioSettings(it) },
                             onPickThumbnail = {
-                                thumbnailPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                thumbnailPicker.launch(arrayOf("image/*"))
                             },
                             onClearThumbnail = { viewModel.setStreamThumbnailUri(null) },
                             onSelectScene = { viewModel.switchScene(it) },
@@ -1001,7 +1067,39 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             onReconnectLive = handleReconnectPreviousLive,
                             deviceTelemetry = deviceTelemetry,
                             smartRecommendation = smartRec,
-                            onApplySmartRecommendation = { viewModel.applySmartRecommendation() }
+                            onApplySmartRecommendation = { viewModel.applySmartRecommendation() },
+                            youTubeChannels = youTubeChannels,
+                            activeYouTubeChannelId = activeYouTubeChannelId,
+                            isYouTubeConnecting = isYouTubeConnecting,
+                            isSettingUpYouTubeStream = isSettingUpYouTubeStream,
+                            onConnectYouTubeChannel = {
+                                context.findActivity()?.let { act ->
+                                    viewModel.requestYouTubeChannelConnect(
+                                        activity = act,
+                                        forceAccountChooser = false,
+                                        onNeedsConsent = { req -> youTubeOAuthLauncher.launch(req) }
+                                    )
+                                }
+                            },
+                            onAddAnotherYouTubeChannel = {
+                                context.findActivity()?.let { act ->
+                                    viewModel.requestYouTubeChannelConnect(
+                                        activity = act,
+                                        forceAccountChooser = true,
+                                        onNeedsConsent = { req -> youTubeOAuthLauncher.launch(req) }
+                                    )
+                                }
+                            },
+                            onSwitchYouTubeChannel = { viewModel.switchActiveYouTubeChannel(it) },
+                            onDisconnectYouTubeChannel = { viewModel.disconnectYouTubeChannel(it) },
+                            onAutoSetupYouTubeStream = {
+                                context.findActivity()?.let { act ->
+                                    viewModel.autoSetupYouTubeLiveStream(
+                                        activity = act,
+                                        onNeedsConsent = { req -> youTubeOAuthLauncher.launch(req) }
+                                    )
+                                }
+                            }
                         )
 
                         AppSubpage.LAYERS_PANEL -> ObsSceneStudioScreen(
@@ -1047,20 +1145,14 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             onDeleteLayer = { viewModel.deleteLayer(it) },
                             onAddLayerSource = { viewModel.addLayerSource(it) },
                             onPickImageOverlay = {
-                                imageOverlayPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                imageOverlayPicker.launch(arrayOf("image/*"))
                             },
                             onPickVideoOverlay = {
-                                videoOverlayPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
-                                )
+                                videoOverlayPicker.launch(arrayOf("video/*"))
                             },
                             onPickBackgroundMediaForLayer = { layerId ->
                                 pendingBgLayerId = layerId
-                                layerBackgroundPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                )
+                                layerBackgroundPicker.launch(arrayOf("image/*"))
                             },
                             onUpdateCanvasOptions = { grid, snap, safe, zoom ->
                                 viewModel.updateCanvasOptions(grid, snap, safe, zoom)
@@ -1109,9 +1201,7 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             onReorderLayerTopToBottom = { fromIdx, toIdx -> viewModel.reorderLayerTopToBottom(fromIdx, toIdx) },
                             onReplaceLayerSource = { layer ->
                                 pendingReplaceLayerId = layer.id
-                                replaceLayerMediaPicker.launch(
-                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-                                )
+                                replaceLayerMediaPicker.launch(arrayOf("image/*", "video/*"))
                             },
                             onPickSceneBackgroundMusic = { slot ->
                                 pendingMusicSceneSlot = slot
@@ -1272,10 +1362,10 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                         )
 
                         AppSubpage.VOICE_ROOM -> VoiceRoomScreen(
-                            isGuest = false,
-                            isAuthLoading = false,
-                            onSignInWithGoogle = {},
-                            currentUserId = "local_streamer",
+                            isGuest = viewModel.isGuest,
+                            isAuthLoading = profileUiState.isAuthLoading,
+                            onSignInWithGoogle = triggerGoogleBackupSignIn,
+                            currentUserId = currentUid ?: "local_streamer",
                             activeRoom = activeRoom,
                             participants = participants,
                             publicRooms = publicRooms,
@@ -1300,6 +1390,19 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             },
                             onToggleTeammateMuted = { viewModel.toggleTeammateMuted(it) },
                             onChangeTeammateVolume = { uid, vol -> viewModel.setTeammateVolume(uid, vol) },
+                            onBack = popBack
+                        )
+
+                        AppSubpage.PROFILE -> ProfileScreen(
+                            profileState = profileUiState,
+                            connectedChannels = youTubeChannels,
+                            activeChannelId = activeYouTubeChannelId,
+                            onSignInWithGoogle = triggerGoogleBackupSignIn,
+                            onSignOut = triggerGoogleSignOut,
+                            onBackupNow = { viewModel.backupNowToCloud() },
+                            onRestoreBackup = { viewModel.restoreFromCloudBackup() },
+                            onNotifyCopied = { viewModel.showMessage(it) },
+                            onOpenLiveSetup = { pushSubpage(AppSubpage.LIVE_SETUP) },
                             onBack = popBack
                         )
 
@@ -1337,7 +1440,9 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 onOpenFullScreenPreview = { showFullScreenPreview = true },
                                 onSwitchScene = { viewModel.switchScene(it) },
                                 connectivitySnapshot = connectivitySnapshot,
-                                onProbeStunServer = { viewModel.probeStunAndRefreshConnectivity() }
+                                onProbeStunServer = { viewModel.probeStunAndRefreshConnectivity() },
+                                isSignedIn = !viewModel.isGuest,
+                                onOpenProfile = { pushSubpage(AppSubpage.PROFILE) }
                             )
 
                             ZroNavTab.DUAL -> DualPhoneStudioScreen(
@@ -1454,8 +1559,8 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                             )
 
                             ZroNavTab.SETTINGS -> SettingsScreen(
-                                isGuest = true,
-                                isAuthLoading = false,
+                                isGuest = viewModel.isGuest,
+                                isAuthLoading = profileUiState.isAuthLoading,
                                 userDisplayName = localDisplayName,
                                 settings = settings,
                                 deviceTelemetry = deviceTelemetry,
@@ -1475,16 +1580,17 @@ private fun ZroMainShell(settingsStore: SettingsStore) {
                                 },
                                 onRequestOverlayPermission = openOverlayPermissionSettings,
                                 onOpenAudioMixer = { pushSubpage(AppSubpage.AUDIO_STUDIO) },
-                                onSignInOptional = {},
-                                onSignOut = {},
+                                onSignInOptional = triggerGoogleBackupSignIn,
+                                onSignOut = triggerGoogleSignOut,
                                 overlayEdgeHidden = overlayEdgeHidden,
                                 onRestoreFloatingOverlay = { viewModel.restoreFloatingOverlay() },
                                 onPickCustomOverlayLogo = {
-                                    overlayLogoPicker.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
+                                    overlayLogoPicker.launch(arrayOf("image/*"))
                                 },
-                                onResetCustomOverlayLogo = { viewModel.clearCustomOverlayLogo() }
+                                onResetCustomOverlayLogo = { viewModel.clearCustomOverlayLogo() },
+                                backupEmail = profileUiState.backupEmail,
+                                secretProfileIdMasked = profileUiState.maskedProfileId,
+                                onOpenProfile = { pushSubpage(AppSubpage.PROFILE) }
                             )
                         }
                     }

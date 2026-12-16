@@ -116,6 +116,17 @@ object ZroAudioEngine {
     @Volatile
     private var localSenderId: String = "zro_${java.util.UUID.randomUUID().toString().take(8)}"
 
+    fun setLocalIdentity(uid: String) {
+        val clean = uid.trim()
+        if (clean.isNotBlank() && clean != localSenderId) {
+            localSenderId = clean
+            cachedUidStr = null
+            cachedUidHeader = null
+        }
+    }
+
+    fun currentLocalIdentity(): String = localSenderId
+
     private val _gameCaptureStatus = MutableStateFlow("Ready (Android 10+ games permitting capture)")
     val gameCaptureStatus: StateFlow<String> = _gameCaptureStatus.asStateFlow()
 

@@ -17,9 +17,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
+import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.HeadsetMic
@@ -36,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -125,7 +128,9 @@ fun HomeDashboardScreen(
     onOpenFullScreenPreview: () -> Unit = {},
     onSwitchScene: (SceneSlot) -> Unit = {},
     connectivitySnapshot: AppConnectivitySnapshot = AppConnectivitySnapshot(),
-    onProbeStunServer: () -> Unit = {}
+    onProbeStunServer: () -> Unit = {},
+    isSignedIn: Boolean = false,
+    onOpenProfile: () -> Unit = {}
 ) {
     val isLive = streamTelemetry.state == StreamLifecycleState.LIVE
     val isPaused = streamTelemetry.state == StreamLifecycleState.PAUSED
@@ -207,6 +212,27 @@ fun HomeDashboardScreen(
                         lifecycleState = streamTelemetry.state,
                         fallbackDurationSec = streamTelemetry.durationSec
                     )
+                    IconButton(
+                        onClick = onOpenProfile,
+                        modifier = Modifier.testTag("home_profile_button")
+                    ) {
+                        Box(contentAlignment = Alignment.BottomEnd) {
+                            Icon(
+                                imageVector = Icons.Rounded.AccountCircle,
+                                contentDescription = "Profile & Cloud Backup",
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(9.dp)
+                                    .background(
+                                        color = if (isSignedIn) ZroEmerald else MaterialTheme.colorScheme.outline,
+                                        shape = CircleShape
+                                    )
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -1,11 +1,14 @@
 package com.example.studio
 
+import android.content.ContentResolver
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -63,6 +66,29 @@ object StudioMediaStore {
             val mime = resolver.getType(sourceUri).orEmpty().lowercase()
             val isVideo = isVideoHint || mime.startsWith("video/")
             val isGif = !isVideo && (mime.contains("gif") || sourceUri.toString().endsWith(".gif", ignoreCase = true))
+
+            // Zero-bloat 4K media overlays: when backed by a persistable OpenDocument content:// grant,
+            // read dimensions directly from the document URI without duplicating multi-MB 4K files into filesDir.
+            if (isPersistableContentUri(context, sourceUri)) {
+                val (w, h) = if (isVideo) {
+                    probeVideoDimensionsFromUri(context, sourceUri)
+                } else {
+                    probeImageDimensionsFromUri(context, sourceUri)
+                }
+                val displayName = queryUriDisplayName(context, sourceUri) ?: when {
+                    isVideo -> "Video Overlay"
+                    isGif -> "Animated GIF"
+                    else -> "Custom Image"
+                }
+                return@runCatching PersistedMediaResult(
+                    persistentUri = sourceUri.toString(),
+                    displayName = displayName,
+                    widthPx = w,
+                    heightPx = h,
+                    isGif = isGif,
+                    isVideo = isVideo
+                )
+            }
 
             var ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime)?.takeIf { it.isNotBlank() }
                 ?: when {
@@ -430,6 +456,106 @@ object StudioMediaStore {
             val insideCache = target.path.startsWith(cacheBase.path + File.separator)
             if (insideOverlays || insideActive || insideLegacy || insideCache) {
                 target.delete()
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Returns true when [uri] is a `content://` URI with an active persisted read permission grant
+     * (from `ACTION_OPEN_DOCUMENT` / `takePersistableUriPermission`).
+     */
+    fun isPersistableContentUri(context: Context, uri: Uri): Boolean {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return false
+        return runCatching {
+            val target = uri.toString()
+            context.contentResolver.persistedUriPermissions.any { perm ->
+                perm.isReadPermission && perm.uri.toString() == target
+            }
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Probes image dimensions directly from a content/file URI without decoding pixel buffers.
+     */
+    fun probeImageDimensionsFromUri(context: Context, uri: Uri): Pair<Int, Int> {
+        return runCatching {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            openStream(context, uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, opts)
+            }
+            opts.outWidth.coerceAtLeast(0) to opts.outHeight.coerceAtLeast(0)
+        }.getOrDefault(0 to 0)
+    }
+
+    /**
+     * Probes video dimensions & rotation metadata directly from a content/file URI without copying bytes.
+     */
+    fun probeVideoDimensionsFromUri(context: Context, uri: Uri): Pair<Int, Int> {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                retriever.setDataSource(uri.path)
+            } else {
+                retriever.setDataSource(context, uri)
+            }
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rot == 90 || rot == 270) h to w else w to h
+        } catch (_: Exception) {
+            0 to 0
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun queryUriDisplayName(context: Context, uri: Uri): String? {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx)?.takeIf { it.isNotBlank() } else null
+            }
+        }.getOrNull()
+    }
+
+    /**
+     * Computes power-of-two [BitmapFactory.Options.inSampleSize] so decoded textures never exceed
+     * [maxDimPx] along their longest edge (prevents 4K/8K OOM & OpenGL texture bloat).
+     */
+    fun calculatePowerOfTwoSampleSize(rawWidth: Int, rawHeight: Int, maxDimPx: Int = 2048): Int {
+        if (rawWidth <= 0 || rawHeight <= 0 || maxDimPx <= 0) return 1
+        var sample = 1
+        val longEdge = maxOf(rawWidth, rawHeight)
+        while ((longEdge / sample) > maxDimPx) {
+            sample *= 2
+        }
+        return sample.coerceAtLeast(1)
+    }
+
+    /**
+     * Releases the persistable read URI grant when a `content://` overlay URI is removed from all scenes.
+     */
+    fun releasePersistableReadGrantIfUnused(
+        context: Context,
+        candidateUri: String?,
+        referencedUris: Set<String>
+    ): Boolean {
+        val raw = candidateUri?.trim().orEmpty()
+        if (raw.isEmpty() || raw in referencedUris) return false
+        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return false
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return false
+        return runCatching {
+            val hasGrant = context.contentResolver.persistedUriPermissions.any {
+                it.isReadPermission && it.uri.toString() == raw
+            }
+            if (hasGrant) {
+                context.contentResolver.releasePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+                true
             } else {
                 false
             }

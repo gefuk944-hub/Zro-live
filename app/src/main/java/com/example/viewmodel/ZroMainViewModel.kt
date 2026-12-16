@@ -1,11 +1,13 @@
 package com.example.viewmodel
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import android.util.Log
 import android.widget.Toast
+import androidx.activity.result.IntentSenderRequest
 import androidx.lifecycle.ViewModel
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.lifecycle.viewModelScope
@@ -16,12 +18,15 @@ import com.example.data.ZroFirestoreRepository
 import com.example.data.model.AudioMeterState
 import com.example.data.model.AudioSettings
 import com.example.data.model.CaptureMode
+import com.example.data.model.ChannelSavedConfig
 import com.example.data.model.DeviceTelemetry
 import com.example.data.model.GeneralSettings
 import com.example.data.model.NotificationSettings
 import com.example.data.model.OverlaySettings
 import com.example.data.model.PerformanceProfile
 import com.example.data.model.PerformanceSettings
+import com.example.data.model.ProfileUiState
+import com.example.data.model.SecretProfileIdUtils
 import com.example.data.model.SmartRecommendation
 import com.example.data.model.StreamLifecycleState
 import com.example.data.model.StreamPreset
@@ -31,9 +36,12 @@ import com.example.data.model.StreamSettings
 import com.example.data.model.UserProfileDoc
 import com.example.data.model.VoiceParticipantDoc
 import com.example.data.model.VoiceRoomDoc
+import com.example.data.model.YouTubeChannelProfile
 import com.example.data.model.YouTubeChatMessage
 import com.example.data.model.YouTubeChatState
 import com.example.data.model.ZroAppSettings
+import com.example.youtube.YouTubeAccountManager
+import com.example.youtube.YouTubeLiveApiClient
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Environment
@@ -118,7 +126,8 @@ class ZroMainViewModel(
     private val chatClient: YouTubeLiveChatClient,
     val currentUserId: String?,
     val userDisplayName: String,
-    val userAvatarUrl: String?
+    val userAvatarUrl: String?,
+    val userEmail: String? = null
 ) : ViewModel() {
 
     companion object {
@@ -340,6 +349,91 @@ class ZroMainViewModel(
     private var debouncedStudioPersistJob: Job? = null
     @Volatile private var pendingPersistSnapshot: Pair<StudioWorkspaceState, LiveBroadcastMode>? = null
 
+    // --- MULTI-CHANNEL YOUTUBE OAUTH, SECRET PROFILE ID & CLOUD BACKUP ---
+    private val ytAccountManager = YouTubeAccountManager(appContext)
+    private val ytApiClient = YouTubeLiveApiClient()
+
+    val youTubeChannels: StateFlow<List<YouTubeChannelProfile>> = settingsStore.youTubeChannelsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyList())
+
+    val activeYouTubeChannelId: StateFlow<String> = settingsStore.activeYouTubeChannelIdFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), "")
+
+    val channelConfigs: StateFlow<Map<String, ChannelSavedConfig>> = settingsStore.channelConfigsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), emptyMap())
+
+    private val _isYouTubeConnecting = MutableStateFlow(false)
+    val isYouTubeConnecting: StateFlow<Boolean> = _isYouTubeConnecting.asStateFlow()
+
+    private val _isSettingUpYouTubeStream = MutableStateFlow(false)
+    val isSettingUpYouTubeStream: StateFlow<Boolean> = _isSettingUpYouTubeStream.asStateFlow()
+
+    private val localIdentityState: StateFlow<SettingsStore.LocalIdentityState> = settingsStore.localIdentityFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS), SettingsStore.LocalIdentityState())
+
+    private val _isBackupSyncing = MutableStateFlow(false)
+    private val _isAuthBusy = MutableStateFlow(false)
+    private val _profileStatusMessage = MutableStateFlow<String?>(null)
+    @Volatile private var pendingAutoSetupAfterConsent = false
+    private var autoCloudBackupJob: Job? = null
+    @Volatile private var hasSeenActiveRoomDoc = false
+
+    val profileUiState: StateFlow<ProfileUiState> = combine(
+        combine(
+            userProfile,
+            localIdentityState,
+            _isBackupSyncing,
+            _isAuthBusy,
+            _profileStatusMessage
+        ) { cloudProf, localId, syncing, authBusy, statusMsg ->
+            arrayOf(cloudProf, localId, syncing, authBusy, statusMsg)
+        },
+        youTubeChannels,
+        activeYouTubeChannelId
+    ) { arr, channels, activeId ->
+        val cloudProf = arr[0] as UserProfileDoc?
+        val localId = arr[1] as SettingsStore.LocalIdentityState
+        val syncing = arr[2] as Boolean
+        val authBusy = arr[3] as Boolean
+        val statusMsg = arr[4] as String?
+
+        val effectiveSecretId = cloudProf?.secretProfileId?.takeIf { SecretProfileIdUtils.isValidSecretProfileId(it) }
+            ?: localId.secretProfileId
+        val deviceId = localId.deviceInstallationId
+        val cloudBound = cloudProf?.boundDeviceId?.takeIf { it.isNotBlank() }
+            ?: localId.cloudBoundDeviceId.takeIf { it.isNotBlank() }
+            ?: deviceId
+        val isBoundHere = isGuest || deviceId.isBlank() || cloudBound.isBlank() || cloudBound == deviceId
+        val activeTitle = channels.firstOrNull { it.channelId == activeId }?.channelTitle.orEmpty()
+
+        ProfileUiState(
+            isSignedIn = !isGuest,
+            isAuthLoading = authBusy,
+            isSyncingBackup = syncing,
+            backupEmail = if (isGuest) "" else userEmail.orEmpty(),
+            displayName = userDisplayName,
+            avatarUrl = userAvatarUrl,
+            secretProfileId = effectiveSecretId,
+            maskedProfileId = SecretProfileIdUtils.maskId(effectiveSecretId),
+            deviceInstallationId = deviceId,
+            cloudBoundDeviceId = cloudBound,
+            isBoundToThisDevice = isBoundHere,
+            lastCloudBackupEpochMs = localId.lastCloudBackupEpochMs,
+            connectedChannelsCount = channels.size,
+            activeChannelTitle = activeTitle,
+            statusMessage = statusMsg
+        )
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(STOP_TIMEOUT_MS),
+        ProfileUiState(
+            isSignedIn = !isGuest,
+            backupEmail = if (isGuest) "" else userEmail.orEmpty(),
+            displayName = userDisplayName,
+            avatarUrl = userAvatarUrl
+        )
+    )
+
     init {
         connectivityMonitor.startMonitoring()
         // Install secret-scrubbing crash logger so unexpected crashes never lose live state
@@ -464,9 +558,78 @@ class ZroMainViewModel(
                 executeRemoteCommandLocally(cmd, fromRemotePeer = true)
             }
         }
-        if (!isGuest) {
-            viewModelScope.launch {
-                repository!!.ensureUserProfile(userDisplayName, userAvatarUrl)
+        // Initialize permanent Secret Profile ID, device installation ID, UDP audio sender ID, and cold-start channel restoration
+        viewModelScope.launch(Dispatchers.IO) {
+            val deviceId = settingsStore.getOrCreateDeviceInstallationId()
+            val secretId = settingsStore.getOrCreateSecretProfileId()
+            ZroAudioEngine.setLocalIdentity(currentUserId?.takeIf { it.isNotBlank() } ?: deviceId)
+
+            val activeChanId = settingsStore.activeYouTubeChannelIdFlow.first()
+            if (activeChanId.isNotBlank()) {
+                val cfgMap = settingsStore.channelConfigsFlow.first()
+                val savedCfg = cfgMap[activeChanId]
+                if (savedCfg != null && (savedCfg.rtmpUrl.isNotBlank() || savedCfg.streamKey.isNotBlank())) {
+                    val curStream = settingsStore.settingsFlow.first().stream
+                    if (curStream.streamKey.isBlank() && savedCfg.streamKey.isNotBlank()) {
+                        val restored = curStream.copy(
+                            rtmpUrl = savedCfg.rtmpUrl.ifBlank { curStream.rtmpUrl },
+                            streamKey = savedCfg.streamKey,
+                            streamTitle = savedCfg.streamTitle.ifBlank { curStream.streamTitle },
+                            streamDescription = savedCfg.streamDescription.ifBlank { curStream.streamDescription },
+                            visibility = savedCfg.visibility,
+                            resolution = savedCfg.resolution,
+                            fps = savedCfg.fps,
+                            bitrateKbps = savedCfg.bitrateKbps,
+                            youtubeVideoId = savedCfg.youtubeVideoId.ifBlank { curStream.youtubeVideoId }
+                        )
+                        settingsStore.saveStreamSettings(restored)
+                        ZroStreamCoordinator.currentStreamSettings = restored.withSyncedActiveModePreset()
+                    }
+                }
+            }
+
+            if (!isGuest) {
+                val profileRes = repository!!.ensureUserProfile(
+                    displayName = userDisplayName,
+                    avatarUrl = userAvatarUrl,
+                    localSecretProfileId = secretId,
+                    deviceInstallationId = deviceId
+                )
+                profileRes.onSuccess { prof ->
+                    settingsStore.getOrCreateSecretProfileId(prof.secretProfileId)
+                    settingsStore.saveCloudSyncMetadata(boundDeviceId = prof.boundDeviceId)
+                }
+                val localLastBackup = settingsStore.localIdentityFlow.first().lastCloudBackupEpochMs
+                val cloudBackup = repository.fetchCloudBackup().getOrNull()
+                if (cloudBackup != null && cloudBackup.payloadJson.isNotBlank()) {
+                    val cloudUpdatedMs = cloudBackup.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                    if (localLastBackup == 0L || cloudUpdatedMs > localLastBackup) {
+                        val importedOk = settingsStore.importBackupPayloadJson(cloudBackup.payloadJson)
+                        if (importedOk) {
+                            settingsStore.saveCloudSyncMetadata(
+                                boundDeviceId = cloudBackup.boundDeviceId,
+                                lastBackupEpochMs = cloudUpdatedMs
+                            )
+                            val updatedSettings = settingsStore.settingsFlow.first()
+                            val updatedWorkspace = settingsStore.loadStudioWorkspaceForMode(updatedSettings.stream.broadcastMode)
+                            _studioState.value = updatedWorkspace
+                            ZroStreamCoordinator.updateStudioWorkspace(updatedWorkspace)
+                            ZroStreamCoordinator.currentStreamSettings = updatedSettings.stream
+                            ZroStreamCoordinator.currentAudioSettings = updatedSettings.audio
+                            ZroStreamCoordinator.currentOverlaySettings = updatedSettings.overlay
+                            showMessage("Restored settings & overlays from Cloud Backup.")
+                        }
+                    }
+                } else if (localLastBackup == 0L) {
+                    val payload = settingsStore.exportBackupPayloadJson()
+                    val chanId = settingsStore.activeYouTubeChannelIdFlow.first().takeIf { it.isNotBlank() }
+                    if (repository.saveCloudBackup(secretId, deviceId, payload, chanId).isSuccess) {
+                        settingsStore.saveCloudSyncMetadata(
+                            boundDeviceId = deviceId,
+                            lastBackupEpochMs = System.currentTimeMillis()
+                        )
+                    }
+                }
             }
         }
 
@@ -572,11 +735,34 @@ class ZroMainViewModel(
             }
         }
 
-        // Sync voice peers only when signed in
+        // Sync voice peers and enforce host room closure when signed in
         if (!isGuest) {
             viewModelScope.launch {
                 roomParticipants.collectLatest { list ->
                     syncAudioEnginePeers(list)
+                }
+            }
+            viewModelScope.launch {
+                activeRoom.collectLatest { room ->
+                    val rid = _activeRoomId.value
+                    if (rid.isNullOrBlank()) {
+                        hasSeenActiveRoomDoc = false
+                        return@collectLatest
+                    }
+                    if (room != null && room.active) {
+                        hasSeenActiveRoomDoc = true
+                    } else if (hasSeenActiveRoomDoc && (room == null || !room.active)) {
+                        hasSeenActiveRoomDoc = false
+                        ZroAudioEngine.setSpeakingObserver(null)
+                        ZroAudioEngine.stopVoiceRoomAudio()
+                        _activeRoomId.value = null
+                        ZroStreamCoordinator.setActiveVoiceRoomName(null)
+                        val svc = Intent(appContext, StreamingForegroundService::class.java).apply {
+                            action = StreamingForegroundService.ACTION_STOP_VOICE_FG
+                        }
+                        runCatching { appContext.startService(svc) }
+                        showMessage("Voice room ended by host.")
+                    }
                 }
             }
         }
@@ -633,12 +819,362 @@ class ZroMainViewModel(
         _snackbarMessage.value = msg
     }
 
+    fun setAuthBusy(busy: Boolean) {
+        _isAuthBusy.value = busy
+    }
+
+    fun backupNowToCloud() {
+        if (isGuest) {
+            showMessage("Sign in with Google in Profile to back up your settings.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBackupSyncing.value = true
+            try {
+                val deviceId = settingsStore.getOrCreateDeviceInstallationId()
+                val secretId = settingsStore.getOrCreateSecretProfileId()
+                val payload = settingsStore.exportBackupPayloadJson()
+                val chanId = settingsStore.activeYouTubeChannelIdFlow.first().takeIf { it.isNotBlank() }
+                val res = repository!!.saveCloudBackup(secretId, deviceId, payload, chanId)
+                res.onSuccess {
+                    val now = System.currentTimeMillis()
+                    settingsStore.saveCloudSyncMetadata(boundDeviceId = deviceId, lastBackupEpochMs = now)
+                    _profileStatusMessage.value = "Cloud backup synced"
+                    showMessage("Cloud backup saved successfully.")
+                }.onFailure { err ->
+                    _profileStatusMessage.value = err.localizedMessage
+                    showMessage(err.localizedMessage ?: "Cloud backup failed.")
+                }
+            } finally {
+                _isBackupSyncing.value = false
+            }
+        }
+    }
+
+    fun restoreFromCloudBackup() {
+        if (isGuest) {
+            showMessage("Sign in with Google in Profile to restore your cloud backup.")
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            _isBackupSyncing.value = true
+            try {
+                val res = repository!!.fetchCloudBackup()
+                res.onSuccess { doc ->
+                    if (doc == null || doc.payloadJson.isBlank()) {
+                        showMessage("No cloud backup found for this account yet.")
+                        return@onSuccess
+                    }
+                    val ok = settingsStore.importBackupPayloadJson(doc.payloadJson)
+                    if (ok) {
+                        val updatedMs = doc.updatedAt?.toDate()?.time ?: System.currentTimeMillis()
+                        settingsStore.saveCloudSyncMetadata(
+                            boundDeviceId = doc.boundDeviceId,
+                            lastBackupEpochMs = updatedMs
+                        )
+                        val reloadedSettings = settingsStore.settingsFlow.first()
+                        val reloadedWorkspace = settingsStore.loadStudioWorkspaceForMode(reloadedSettings.stream.broadcastMode)
+                        _studioState.value = reloadedWorkspace
+                        ZroStreamCoordinator.updateStudioWorkspace(reloadedWorkspace)
+                        ZroStreamCoordinator.currentStreamSettings = reloadedSettings.stream
+                        ZroStreamCoordinator.currentAudioSettings = reloadedSettings.audio
+                        ZroStreamCoordinator.currentOverlaySettings = reloadedSettings.overlay
+                        _profileStatusMessage.value = "Backup restored"
+                        showMessage("Restored all settings, scenes & channel configs from Cloud Backup.")
+                    } else {
+                        showMessage("Cloud backup payload was invalid.")
+                    }
+                }.onFailure { err ->
+                    showMessage(err.localizedMessage ?: "Failed to restore cloud backup.")
+                }
+            } finally {
+                _isBackupSyncing.value = false
+            }
+        }
+    }
+
+    fun bindSessionToThisDevice() {
+        if (isGuest) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val deviceId = settingsStore.getOrCreateDeviceInstallationId()
+            repository!!.bindDeviceSession(deviceId)
+                .onSuccess {
+                    settingsStore.saveCloudSyncMetadata(boundDeviceId = deviceId)
+                    showMessage("Profile session securely bound to this device.")
+                }
+                .onFailure { err ->
+                    showMessage(err.localizedMessage ?: "Could not update device binding.")
+                }
+        }
+    }
+
+    private fun scheduleAutoCloudBackup() {
+        if (isGuest) return
+        autoCloudBackupJob?.cancel()
+        autoCloudBackupJob = viewModelScope.launch(Dispatchers.IO) {
+            delay(1800L)
+            val deviceId = settingsStore.getOrCreateDeviceInstallationId()
+            val secretId = settingsStore.getOrCreateSecretProfileId()
+            val payload = settingsStore.exportBackupPayloadJson()
+            val chanId = settingsStore.activeYouTubeChannelIdFlow.first().takeIf { it.isNotBlank() }
+            repository!!.saveCloudBackup(secretId, deviceId, payload, chanId)
+                .onSuccess {
+                    settingsStore.saveCloudSyncMetadata(
+                        boundDeviceId = deviceId,
+                        lastBackupEpochMs = System.currentTimeMillis()
+                    )
+                }
+        }
+    }
+
+    // --- MULTI-CHANNEL YOUTUBE OAUTH & 1-TAP STREAM SETUP ---
+
+    fun requestYouTubeChannelConnect(
+        activity: Activity,
+        forceAccountChooser: Boolean = false,
+        onNeedsConsent: (IntentSenderRequest) -> Unit
+    ) {
+        viewModelScope.launch {
+            _isYouTubeConnecting.value = true
+            when (val outcome = ytAccountManager.requestYouTubeAuthorization(activity, forceAccountChooser)) {
+                is YouTubeAccountManager.AuthOutcome.Authorized -> {
+                    onYouTubeAccessTokenReceived(outcome.accessToken)
+                }
+                is YouTubeAccountManager.AuthOutcome.NeedsConsent -> {
+                    _isYouTubeConnecting.value = false
+                    onNeedsConsent(outcome.intentSenderRequest)
+                }
+                is YouTubeAccountManager.AuthOutcome.Error -> {
+                    _isYouTubeConnecting.value = false
+                    pendingAutoSetupAfterConsent = false
+                    showMessage(outcome.message)
+                }
+            }
+        }
+    }
+
+    fun handleYouTubeOAuthActivityResult(
+        activity: Activity,
+        resultCode: Int,
+        data: Intent?
+    ) {
+        val tokenRes = ytAccountManager.handleAuthorizationActivityResult(activity, resultCode, data)
+        tokenRes.onSuccess { token ->
+            onYouTubeAccessTokenReceived(token)
+        }.onFailure { err ->
+            pendingAutoSetupAfterConsent = false
+            _isYouTubeConnecting.value = false
+            showMessage(err.localizedMessage ?: "YouTube sign-in cancelled.")
+        }
+    }
+
+    fun onYouTubeAccessTokenReceived(accessToken: String) {
+        viewModelScope.launch {
+            _isYouTubeConnecting.value = true
+            try {
+                val res = ytApiClient.fetchOwnedChannel(accessToken)
+                res.onSuccess { profile ->
+                    ytAccountManager.cacheChannelToken(profile.channelId, accessToken)
+                    val prevActiveId = activeYouTubeChannelId.value
+                    if (prevActiveId.isNotBlank() && prevActiveId != profile.channelId) {
+                        saveCurrentStreamAsChannelConfig(prevActiveId)
+                    }
+                    val existingList = settingsStore.youTubeChannelsFlow.first()
+                    val updatedList = existingList.filterNot { it.channelId == profile.channelId } + profile
+                    settingsStore.saveYouTubeChannels(updatedList)
+                    settingsStore.saveActiveYouTubeChannelId(profile.channelId)
+                    val existingCfg = settingsStore.channelConfigsFlow.first()[profile.channelId]
+                    if (existingCfg != null && prevActiveId != profile.channelId) {
+                        applySavedChannelConfigToStream(existingCfg)
+                    } else if (existingCfg == null) {
+                        saveCurrentStreamAsChannelConfig(profile.channelId)
+                    }
+                    scheduleAutoCloudBackup()
+                    showMessage("Connected YouTube channel: ${profile.channelTitle}")
+                    if (pendingAutoSetupAfterConsent) {
+                        pendingAutoSetupAfterConsent = false
+                        executeAutoSetupWithToken(profile.channelId, profile.channelTitle, accessToken)
+                    }
+                }.onFailure { err ->
+                    pendingAutoSetupAfterConsent = false
+                    showMessage(err.localizedMessage ?: "Failed to load YouTube channel details.")
+                }
+            } finally {
+                _isYouTubeConnecting.value = false
+            }
+        }
+    }
+
+    fun switchActiveYouTubeChannel(channelId: String) {
+        if (channelId.isBlank() || channelId == activeYouTubeChannelId.value) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val prevId = activeYouTubeChannelId.value
+            if (prevId.isNotBlank()) {
+                saveCurrentStreamAsChannelConfig(prevId)
+            }
+            settingsStore.saveActiveYouTubeChannelId(channelId)
+            val cfgMap = settingsStore.channelConfigsFlow.first()
+            val targetCfg = cfgMap[channelId]
+            val targetChannel = settingsStore.youTubeChannelsFlow.first().firstOrNull { it.channelId == channelId }
+            if (targetCfg != null) {
+                applySavedChannelConfigToStream(targetCfg)
+            } else {
+                // Prevent leaking another channel's stream key when switching to a freshly added channel
+                val cur = settings.value.stream
+                updateStreamSettings(cur.copy(streamKey = "", youtubeVideoId = ""))
+            }
+            scheduleAutoCloudBackup()
+            showMessage("Switched active YouTube channel: ${targetChannel?.channelTitle ?: "Selected Channel"}")
+        }
+    }
+
+    fun disconnectYouTubeChannel(channelId: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val wasActive = activeYouTubeChannelId.value == channelId
+            ytAccountManager.evictChannelToken(channelId)
+            settingsStore.removeYouTubeChannel(channelId)
+            if (wasActive) {
+                val nextId = settingsStore.activeYouTubeChannelIdFlow.first()
+                val nextCfg = if (nextId.isNotBlank()) settingsStore.channelConfigsFlow.first()[nextId] else null
+                if (nextCfg != null) {
+                    applySavedChannelConfigToStream(nextCfg)
+                } else {
+                    val cur = settings.value.stream
+                    updateStreamSettings(cur.copy(streamKey = "", youtubeVideoId = ""))
+                }
+            }
+            scheduleAutoCloudBackup()
+            showMessage("Disconnected YouTube channel.")
+        }
+    }
+
+    fun autoSetupYouTubeLiveStream(
+        activity: Activity,
+        onNeedsConsent: (IntentSenderRequest) -> Unit
+    ) {
+        val activeId = activeYouTubeChannelId.value
+        val activeChan = youTubeChannels.value.firstOrNull { it.channelId == activeId }
+        if (activeChan == null) {
+            pendingAutoSetupAfterConsent = true
+            requestYouTubeChannelConnect(activity, forceAccountChooser = false, onNeedsConsent = onNeedsConsent)
+            return
+        }
+        val cached = ytAccountManager.getCachedToken(activeId)
+        if (!cached.isNullOrBlank()) {
+            viewModelScope.launch {
+                executeAutoSetupWithToken(activeId, activeChan.channelTitle, cached)
+            }
+        } else {
+            pendingAutoSetupAfterConsent = true
+            requestYouTubeChannelConnect(activity, forceAccountChooser = false, onNeedsConsent = onNeedsConsent)
+        }
+    }
+
+    private suspend fun executeAutoSetupWithToken(
+        channelId: String,
+        channelTitle: String,
+        accessToken: String
+    ) {
+        _isSettingUpYouTubeStream.value = true
+        try {
+            val cur = settings.value.stream
+            val res = ytApiClient.autoSetupLiveStream(
+                accessToken = accessToken,
+                title = cur.streamTitle,
+                description = cur.streamDescription,
+                visibility = cur.visibility,
+                resolution = cur.resolution,
+                fps = cur.fps
+            )
+            res.onSuccess { setup ->
+                val updated = cur.copy(
+                    rtmpUrl = setup.rtmpUrl,
+                    streamKey = setup.streamKey,
+                    youtubeVideoId = setup.videoId,
+                    streamTitle = setup.broadcastTitle
+                )
+                updateStreamSettings(updated)
+                settingsStore.saveChannelConfig(
+                    ChannelSavedConfig(
+                        channelId = channelId,
+                        rtmpUrl = setup.rtmpUrl,
+                        streamKey = setup.streamKey,
+                        streamTitle = setup.broadcastTitle,
+                        streamDescription = updated.streamDescription,
+                        visibility = updated.visibility,
+                        resolution = updated.resolution,
+                        fps = updated.fps,
+                        bitrateKbps = updated.bitrateKbps,
+                        youtubeVideoId = setup.videoId,
+                        liveBroadcastId = setup.broadcastId,
+                        liveStreamId = setup.streamId,
+                        updatedEpochMs = System.currentTimeMillis()
+                    )
+                )
+                scheduleAutoCloudBackup()
+                showMessage("YouTube Live ready for $channelTitle — press Start Live anytime!")
+            }.onFailure { err ->
+                ytAccountManager.evictChannelToken(channelId)
+                showMessage(err.localizedMessage ?: "YouTube auto-setup failed. Please reconnect channel.")
+            }
+        } finally {
+            _isSettingUpYouTubeStream.value = false
+        }
+    }
+
+    private suspend fun saveCurrentStreamAsChannelConfig(channelId: String) {
+        val cur = settings.value.stream
+        val prev = settingsStore.channelConfigsFlow.first()[channelId]
+        settingsStore.saveChannelConfig(
+            ChannelSavedConfig(
+                channelId = channelId,
+                rtmpUrl = cur.rtmpUrl,
+                streamKey = cur.streamKey,
+                streamTitle = cur.streamTitle,
+                streamDescription = cur.streamDescription,
+                visibility = cur.visibility,
+                resolution = cur.resolution,
+                fps = cur.fps,
+                bitrateKbps = cur.bitrateKbps,
+                youtubeVideoId = cur.youtubeVideoId,
+                liveBroadcastId = prev?.liveBroadcastId.orEmpty(),
+                liveStreamId = prev?.liveStreamId.orEmpty(),
+                updatedEpochMs = System.currentTimeMillis()
+            )
+        )
+    }
+
+    private suspend fun applySavedChannelConfigToStream(cfg: ChannelSavedConfig) {
+        val cur = settings.value.stream
+        val updated = cur.copy(
+            rtmpUrl = cfg.rtmpUrl.ifBlank { cur.rtmpUrl },
+            streamKey = cfg.streamKey,
+            streamTitle = cfg.streamTitle.ifBlank { cur.streamTitle },
+            streamDescription = cfg.streamDescription,
+            visibility = cfg.visibility,
+            resolution = cfg.resolution,
+            fps = cfg.fps,
+            bitrateKbps = cfg.bitrateKbps,
+            youtubeVideoId = cfg.youtubeVideoId
+        )
+        val synced = updated.withSyncedActiveModePreset()
+        ZroStreamCoordinator.currentStreamSettings = synced
+        settingsStore.saveStreamSettings(synced)
+    }
+
     // --- SETTINGS UPDATES ---
 
     fun updateStreamSettings(updated: StreamSettings) {
         val synced = updated.withSyncedActiveModePreset()
         ZroStreamCoordinator.currentStreamSettings = synced
-        viewModelScope.launch(Dispatchers.IO) { settingsStore.saveStreamSettings(synced) }
+        viewModelScope.launch(Dispatchers.IO) {
+            settingsStore.saveStreamSettings(synced)
+            val activeChanId = activeYouTubeChannelId.value
+            if (activeChanId.isNotBlank()) {
+                saveCurrentStreamAsChannelConfig(activeChanId)
+            }
+        }
+        scheduleAutoCloudBackup()
     }
 
     fun switchBroadcastMode(targetMode: LiveBroadcastMode) {
@@ -1054,6 +1590,7 @@ class ZroMainViewModel(
                 repository!!.updateParticipantState(roomId = roomId, muted = !updated.micEnabled)
             }
         }
+        scheduleAutoCloudBackup()
     }
 
     fun toggleMicTest(): Boolean {
@@ -1072,6 +1609,7 @@ class ZroMainViewModel(
     fun updateOverlaySettings(updated: OverlaySettings) {
         ZroStreamCoordinator.currentOverlaySettings = updated
         viewModelScope.launch(Dispatchers.IO) { settingsStore.saveOverlaySettings(updated) }
+        scheduleAutoCloudBackup()
         if (updated.enabled && Settings.canDrawOverlays(appContext)) {
             if (ZroStreamCoordinator.overlayVisible.value) {
                 val refreshIntent = Intent(appContext, FloatingOverlayService::class.java).apply {
@@ -1127,6 +1665,7 @@ class ZroMainViewModel(
                     val referenced = collectAllReferencedMediaUris(_studioState.value, overrideLogoUri = finalUri)
                     if (oldUri !in referenced) {
                         StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                        StudioMediaStore.releasePersistableReadGrantIfUnused(appContext, oldUri, referenced)
                     }
                     com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
                 }
@@ -1145,6 +1684,7 @@ class ZroMainViewModel(
                 val referenced = collectAllReferencedMediaUris(_studioState.value, overrideLogoUri = "")
                 if (oldUri !in referenced) {
                     StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                    StudioMediaStore.releasePersistableReadGrantIfUnused(appContext, oldUri, referenced)
                 }
                 com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
             }
@@ -1182,16 +1722,19 @@ class ZroMainViewModel(
 
     fun updateNotificationSettings(updated: NotificationSettings) {
         viewModelScope.launch(Dispatchers.IO) { settingsStore.saveNotificationSettings(updated) }
+        scheduleAutoCloudBackup()
     }
 
     fun updatePerformanceSettings(updated: PerformanceSettings) {
         ZroStreamCoordinator.currentPerfSettings = updated
         ZroAudioEngine.applyPerformanceSettings(updated)
         viewModelScope.launch(Dispatchers.IO) { settingsStore.savePerformanceSettings(updated) }
+        scheduleAutoCloudBackup()
     }
 
     fun updateGeneralSettings(updated: GeneralSettings) {
         viewModelScope.launch(Dispatchers.IO) { settingsStore.saveGeneralSettings(updated) }
+        scheduleAutoCloudBackup()
     }
 
     // --- CAPTURE PREVIEW & STREAMING CONTROL (WORKS IN GUEST & SIGNED-IN MODES) ---
@@ -1344,10 +1887,13 @@ class ZroMainViewModel(
     fun createVoiceRoom(roomName: String, isPrivate: Boolean, maxParticipants: Int) {
         viewModelScope.launch {
             _voiceActionLoading.value = true
+            hasSeenActiveRoomDoc = false
+            val selfId = currentUserId?.takeIf { it.isNotBlank() }
+                ?: settingsStore.getOrCreateDeviceInstallationId()
+            ZroAudioEngine.setLocalIdentity(selfId)
             val udpEp = ZroAudioEngine.startVoiceRoomAudio(appContext)
             if (isGuest) {
-                val code = "ZRO-${(1000..9999).random()}"
-                val selfId = currentUserId?.takeIf { it.isNotBlank() } ?: "local_streamer"
+                val code = ZroFirestoreRepository.generateSecureRoomCode()
                 val room = VoiceRoomDoc(
                     id = code,
                     hostUid = selfId,
@@ -1404,9 +1950,12 @@ class ZroMainViewModel(
         }
         viewModelScope.launch {
             _voiceActionLoading.value = true
+            hasSeenActiveRoomDoc = false
+            val selfId = currentUserId?.takeIf { it.isNotBlank() }
+                ?: settingsStore.getOrCreateDeviceInstallationId()
+            ZroAudioEngine.setLocalIdentity(selfId)
             val udpEp = ZroAudioEngine.startVoiceRoomAudio(appContext)
             if (isGuest) {
-                val selfId = currentUserId?.takeIf { it.isNotBlank() } ?: "local_streamer"
                 val room = VoiceRoomDoc(
                     id = cleanCode,
                     hostUid = selfId,
@@ -1739,6 +2288,7 @@ class ZroMainViewModel(
         )
         if (persist) {
             scheduleDebouncedStudioPersist(newState, activeBroadcastMode(), immediate = immediatePersist)
+            scheduleAutoCloudBackup()
         }
     }
 
@@ -2003,6 +2553,7 @@ class ZroMainViewModel(
                 val referenced = collectAllReferencedMediaUris(_studioState.value, overrideThumbnailUri = uri.orEmpty())
                 if (oldUri !in referenced) {
                     StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                    StudioMediaStore.releasePersistableReadGrantIfUnused(appContext, oldUri, referenced)
                 }
                 com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
             }
@@ -2232,6 +2783,7 @@ class ZroMainViewModel(
                     val referenced = collectAllReferencedMediaUris(next)
                     if (oldUri !in referenced) {
                         StudioMediaStore.deleteIfAppManaged(appContext, oldUri)
+                        StudioMediaStore.releasePersistableReadGrantIfUnused(appContext, oldUri, referenced)
                     }
                     com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
                 }
@@ -2640,6 +3192,7 @@ class ZroMainViewModel(
             removedUris.forEach { uriStr ->
                 if (uriStr !in referenced) {
                     StudioMediaStore.deleteIfAppManaged(appContext, uriStr)
+                    StudioMediaStore.releasePersistableReadGrantIfUnused(appContext, uriStr, referenced)
                 }
             }
             com.example.studio.AutoStorageCleaner.runCleanup(appContext, referenced)
@@ -3231,6 +3784,7 @@ class ZroMainViewModel(
 
     override fun onCleared() {
         super.onCleared()
+        autoCloudBackupJob?.cancel()
         debouncedStudioPersistJob?.cancel()
         chatPollJob?.cancel()
         connectivityMonitor.stopMonitoring()

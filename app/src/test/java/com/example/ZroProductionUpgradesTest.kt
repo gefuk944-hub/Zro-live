@@ -1,0 +1,273 @@
+package com.example
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.audio.ZroAudioEngine
+import com.example.data.SettingsStore
+import com.example.data.ZroFirestoreRepository
+import com.example.data.model.ChannelSavedConfig
+import com.example.data.model.SecretProfileIdUtils
+import com.example.data.model.StreamSettings
+import com.example.data.model.StreamVisibility
+import com.example.data.model.VideoResolution
+import com.example.data.model.YouTubeChannelProfile
+import com.example.studio.StudioMediaStore
+import com.example.youtube.YouTubeLiveApiClient
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertTextEquals
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import com.example.data.model.ProfileUiState
+import com.example.ui.screens.ProfileScreen
+import com.example.ui.theme.ZroLiveTheme
+import org.junit.Before
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ZroProductionUpgradesTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private lateinit var context: Context
+
+    @Before
+    fun setUp() {
+        context = ApplicationProvider.getApplicationContext()
+    }
+
+    @Test
+    fun `secret profile ID generator produces 7-char alphanumeric code with zero hyphens and 7-dot mask`(): Unit = runBlocking {
+        val id1 = SecretProfileIdUtils.generatePermanentId()
+        val id2 = SecretProfileIdUtils.generatePermanentId()
+        assertNotEquals(id1, id2)
+        assertEquals(7, id1.length)
+        assertTrue(SecretProfileIdUtils.isValidSecretProfileId(id1))
+        assertTrue(id1.matches(Regex("^[A-Z0-9]{7}$")))
+        assertTrue(id1.any { it in 'A'..'Z' })
+        assertTrue(id1.any { it in '0'..'9' })
+        assertFalse(id1.contains("-"))
+        assertFalse(id1.startsWith("ZRO"))
+
+        val masked = SecretProfileIdUtils.maskId(id1)
+        assertEquals("•••••••", masked)
+
+        assertTrue(SecretProfileIdUtils.isValidSecretProfileId("A7K9P2M"))
+        assertTrue(SecretProfileIdUtils.isValidSecretProfileId("9X4B2Q8"))
+        assertFalse(SecretProfileIdUtils.isValidSecretProfileId("ZRO-A1B2-C3D4-E5F6"))
+        assertFalse(SecretProfileIdUtils.isValidSecretProfileId("bad"))
+        assertFalse(SecretProfileIdUtils.isValidSecretProfileId("a7k9p2m"))
+    }
+
+    @Test
+    fun `settings store cloud backup round-trips multi-channel configs without leaking channel emails`(): Unit = runBlocking {
+        val store = SettingsStore(context)
+
+        val ch1 = YouTubeChannelProfile(
+            channelId = "UC_GAMING_MAIN",
+            channelTitle = "Zro Esports",
+            channelHandle = "@zroesports",
+            thumbnailUrl = "https://example.com/a.jpg",
+            subscriberCountText = "125.0K subs",
+            connectedEpochMs = 1700000000000L
+        )
+        val ch2 = YouTubeChannelProfile(
+            channelId = "UC_VLOG_ALT",
+            channelTitle = "Zro Shorts",
+            channelHandle = "@zroshorts",
+            thumbnailUrl = "https://example.com/b.jpg",
+            subscriberCountText = "42.5K subs",
+            connectedEpochMs = 1700000005000L
+        )
+        store.saveYouTubeChannels(listOf(ch1, ch2))
+        store.saveActiveYouTubeChannelId(ch2.channelId)
+        store.saveChannelConfig(
+            ChannelSavedConfig(
+                channelId = ch2.channelId,
+                rtmpUrl = "rtmp://a.rtmp.youtube.com/live2",
+                streamKey = "ab12-cd34-ef56-gh78",
+                streamTitle = "Ranked Push 4K",
+                visibility = StreamVisibility.UNLISTED,
+                resolution = VideoResolution.P1440,
+                fps = 60,
+                bitrateKbps = 12000,
+                youtubeVideoId = "vid_999"
+            )
+        )
+        store.saveStreamSettings(
+            StreamSettings(
+                streamTitle = "Ranked Push 4K",
+                rtmpUrl = "rtmp://a.rtmp.youtube.com/live2",
+                streamKey = "ab12-cd34-ef56-gh78",
+                resolution = VideoResolution.P1440,
+                fps = 60,
+                bitrateKbps = 12000
+            )
+        )
+
+        val backupJson = store.exportBackupPayloadJson()
+        assertFalse("Backup payload must never store email PII fields", backupJson.contains("@gmail.com"))
+
+        // Wipe channels and mutate stream settings to simulate fresh install
+        store.removeYouTubeChannel(ch1.channelId)
+        store.removeYouTubeChannel(ch2.channelId)
+        store.saveStreamSettings(StreamSettings(streamTitle = "Reset", streamKey = ""))
+        assertTrue(store.youTubeChannelsFlow.first().isEmpty())
+
+        // Restore from backup payload
+        val ok = store.importBackupPayloadJson(backupJson)
+        assertTrue(ok)
+
+        val restoredChannels = store.youTubeChannelsFlow.first()
+        assertEquals(2, restoredChannels.size)
+        assertEquals(ch2.channelId, store.activeYouTubeChannelIdFlow.first())
+
+        val restoredCfg = store.channelConfigsFlow.first()[ch2.channelId]
+        assertEquals("ab12-cd34-ef56-gh78", restoredCfg?.streamKey)
+        assertEquals(12000, restoredCfg?.bitrateKbps)
+        assertEquals(VideoResolution.P1440, restoredCfg?.resolution)
+
+        val restoredSettings = store.settingsFlow.first()
+        assertEquals("Ranked Push 4K", restoredSettings.stream.streamTitle)
+        assertEquals(12000, restoredSettings.stream.bitrateKbps)
+    }
+
+    @Test
+    fun `youtube live api parsers extract channel and rtmp ingestion accurately`(): Unit {
+        val channelJson = """
+            {
+              "items": [
+                {
+                  "id": "UC_XYZ123",
+                  "snippet": {
+                    "title": "BGMI Pro Channel",
+                    "customUrl": "@bgmipro",
+                    "thumbnails": {
+                      "medium": { "url": "https://img.example.com/ch.png" }
+                    }
+                  },
+                  "statistics": {
+                    "subscriberCount": "254000"
+                  }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val profile = YouTubeLiveApiClient.parseChannelJson(channelJson)
+        assertEquals("UC_XYZ123", profile.channelId)
+        assertEquals("BGMI Pro Channel", profile.channelTitle)
+        assertEquals("@bgmipro", profile.channelHandle)
+        assertEquals("254.0K subs", profile.subscriberCountText)
+
+        val broadcastId = YouTubeLiveApiClient.parseBroadcastId("""{"id":"bc_live_777"}""")
+        assertEquals("bc_live_777", broadcastId)
+
+        val streamJson = """
+            {
+              "id": "ls_stream_555",
+              "cdn": {
+                "ingestionInfo": {
+                  "ingestionAddress": "rtmp://a.rtmp.youtube.com/live2",
+                  "streamName": "key-1111-2222-3333"
+                }
+              }
+            }
+        """.trimIndent()
+        val (streamId, rtmpUrl, streamKey) = YouTubeLiveApiClient.parseLiveStreamIngestion(streamJson)
+        assertEquals("ls_stream_555", streamId)
+        assertEquals("rtmp://a.rtmp.youtube.com/live2", rtmpUrl)
+        assertEquals("key-1111-2222-3333", streamKey)
+    }
+
+    @Test
+    fun `secure room code generator produces cryptographically random ZRO-XXXXXX codes`(): Unit {
+        val seen = HashSet<String>()
+        repeat(40) {
+            val code = ZroFirestoreRepository.generateSecureRoomCode()
+            assertTrue(code.matches(Regex("^ZRO-[2-9A-HJ-NP-Z]{6}$")))
+            seen.add(code)
+        }
+        assertTrue(seen.size >= 38)
+    }
+
+    @Test
+    fun `audio engine updates local sender identity cleanly`(): Unit {
+        ZroAudioEngine.setLocalIdentity("user_uid_abc123")
+        assertEquals("user_uid_abc123", ZroAudioEngine.currentLocalIdentity())
+        ZroAudioEngine.setLocalIdentity("   ")
+        assertEquals("user_uid_abc123", ZroAudioEngine.currentLocalIdentity())
+    }
+
+    @Test
+    fun `studio media store computes memory-safe power-of-two sample sizes for 4k and 8k images`(): Unit {
+        assertEquals(1, StudioMediaStore.calculatePowerOfTwoSampleSize(1920, 1080, 2048))
+        assertEquals(2, StudioMediaStore.calculatePowerOfTwoSampleSize(3840, 2160, 2048))
+        assertEquals(2, StudioMediaStore.calculatePowerOfTwoSampleSize(4096, 2160, 2048))
+        assertEquals(4, StudioMediaStore.calculatePowerOfTwoSampleSize(8192, 4320, 2048))
+        assertFalse(
+            StudioMediaStore.releasePersistableReadGrantIfUnused(
+                context,
+                "content://media/external/images/media/42",
+                setOf("content://media/external/images/media/42")
+            )
+        )
+    }
+
+    @Test
+    fun `profile screen shows 7-dot masked 7-char profile ID with eye toggle and no device ID box`(): Unit {
+        val sampleId = "A7K9P2M"
+        composeRule.setContent {
+            ZroLiveTheme {
+                ProfileScreen(
+                    profileState = ProfileUiState(
+                        isSignedIn = false,
+                        displayName = "Guest Streamer",
+                        secretProfileId = sampleId,
+                        maskedProfileId = SecretProfileIdUtils.maskId(sampleId),
+                        deviceInstallationId = "dev_hidden_internal_123"
+                    ),
+                    connectedChannels = emptyList(),
+                    activeChannelId = "",
+                    onSignInWithGoogle = {},
+                    onSignOut = {},
+                    onBackupNow = {},
+                    onRestoreBackup = {},
+                    onNotifyCopied = {},
+                    onOpenLiveSetup = {},
+                    onBack = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("profile_secret_id_value").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_secret_id_value").assertTextEquals("•••••••")
+        composeRule.onNodeWithTag("profile_secret_id_copy_btn").assertIsDisplayed()
+        composeRule.onNodeWithTag("profile_google_signin_btn").assertIsDisplayed()
+
+        // Device ID box and binding button must not exist anywhere in UI
+        composeRule.onNodeWithText("Session Bound to This Phone", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithText("Device ID:", substring = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("profile_rebind_device_btn").assertDoesNotExist()
+
+        // Eye toggle reveals the 7-character alphanumeric ID, then masks again
+        composeRule.onNodeWithTag("profile_secret_id_toggle_btn").performClick()
+        composeRule.onNodeWithTag("profile_secret_id_value").assertTextEquals(sampleId)
+        composeRule.onNodeWithTag("profile_secret_id_toggle_btn").performClick()
+        composeRule.onNodeWithTag("profile_secret_id_value").assertTextEquals("•••••••")
+    }
+}

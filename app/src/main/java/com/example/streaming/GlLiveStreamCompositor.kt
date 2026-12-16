@@ -1087,9 +1087,19 @@ class GlLiveStreamCompositor(
                 if (resId != 0) BitmapFactory.decodeResource(context.resources, resId) else null
             } else {
                 val uri = Uri.parse(uriStr)
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-                    BitmapFactory.decodeStream(stream, null, opts)
+                val (rawW, rawH) = com.example.studio.StudioMediaStore.probeImageDimensionsFromUri(context, uri)
+                val sample = com.example.studio.StudioMediaStore.calculatePowerOfTwoSampleSize(rawW, rawH, 2048)
+                val stream = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                    java.io.File(uri.path!!).takeIf { it.exists() }?.inputStream()
+                } else {
+                    context.contentResolver.openInputStream(uri)
+                }
+                stream?.use { s ->
+                    val opts = BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    BitmapFactory.decodeStream(s, null, opts)
                 }
             }
         }.getOrNull()

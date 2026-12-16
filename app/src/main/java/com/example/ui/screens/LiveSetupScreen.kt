@@ -19,12 +19,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Image
@@ -35,6 +40,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -86,6 +92,7 @@ import com.example.data.model.VideoResolution
 import com.example.data.model.StreamRuntimeTelemetry
 import com.example.data.model.StreamSettings
 import com.example.data.model.StreamVisibility
+import com.example.data.model.YouTubeChannelProfile
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.streaming.RtmpPublisher
 import com.example.streaming.StreamStateManager
@@ -147,7 +154,16 @@ fun LiveSetupScreen(
     onReconnectLive: () -> Unit = onStartLive,
     deviceTelemetry: DeviceTelemetry = DeviceTelemetry(),
     smartRecommendation: SmartRecommendation? = null,
-    onApplySmartRecommendation: () -> Unit = {}
+    onApplySmartRecommendation: () -> Unit = {},
+    youTubeChannels: List<YouTubeChannelProfile> = emptyList(),
+    activeYouTubeChannelId: String = "",
+    isYouTubeConnecting: Boolean = false,
+    isSettingUpYouTubeStream: Boolean = false,
+    onConnectYouTubeChannel: () -> Unit = {},
+    onAddAnotherYouTubeChannel: () -> Unit = {},
+    onSwitchYouTubeChannel: (String) -> Unit = {},
+    onDisconnectYouTubeChannel: (String) -> Unit = {},
+    onAutoSetupYouTubeStream: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val isLive = streamTelemetry.state == StreamLifecycleState.LIVE ||
@@ -305,6 +321,165 @@ fun LiveSetupScreen(
                                 color = if (dualLiveSupported) ZroEmerald else ZroLiveRed,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
                             )
+                        }
+                    }
+                }
+            }
+
+            // 1b. Direct Multi-Channel YouTube Connect & 1-Tap Auto Stream Key Setup (Privacy: NO channel email displayed)
+            item(key = "live_setup_youtube_connect") {
+                GlassCard(
+                    accentBorder = if (youTubeChannels.isNotEmpty()) ZroCobalt.copy(alpha = 0.65f) else null
+                ) {
+                    SectionHeader(
+                        title = "YouTube Channel Quick Connect",
+                        subtitle = if (youTubeChannels.isEmpty()) {
+                            "Connect directly for 1-tap Live Setup (no manual stream key copying)"
+                        } else {
+                            "${youTubeChannels.size} channel(s) linked • Settings saved per channel"
+                        }
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    if (youTubeChannels.isEmpty()) {
+                        Button(
+                            onClick = onConnectYouTubeChannel,
+                            enabled = !isYouTubeConnecting,
+                            colors = ButtonDefaults.buttonColors(containerColor = ZroLiveRed, contentColor = Color.White),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("yt_connect_channel_btn")
+                        ) {
+                            if (isYouTubeConnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = Color.White
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Connecting YouTube...")
+                            } else {
+                                Icon(Icons.Rounded.Tv, contentDescription = "Connect YouTube", modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Connect YouTube Channel", fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    } else {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(youTubeChannels, key = { it.channelId }) { ch ->
+                                val isActive = ch.channelId == activeYouTubeChannelId
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (isActive) ZroCobalt.copy(alpha = 0.18f) else MaterialTheme.colorScheme.surfaceContainerLow,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (isActive) ZroCobalt else MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+                                    ),
+                                    modifier = Modifier
+                                        .clickable { onSwitchYouTubeChannel(ch.channelId) }
+                                        .testTag("yt_channel_chip_${ch.channelId}")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(start = 10.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        if (ch.thumbnailUrl.isNotBlank()) {
+                                            AsyncImage(
+                                                model = ch.thumbnailUrl,
+                                                contentDescription = ch.channelTitle,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Tv,
+                                                contentDescription = ch.channelTitle,
+                                                tint = ZroCobalt,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                        Column {
+                                            Text(
+                                                text = ch.channelTitle,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = Color.White,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val subtitle = listOfNotNull(
+                                                ch.channelHandle.takeIf { it.isNotBlank() },
+                                                ch.subscriberCountText.takeIf { it.isNotBlank() }
+                                            ).joinToString(" • ").ifBlank { if (isActive) "Active Channel" else "Tap to switch" }
+                                            Text(
+                                                text = subtitle,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = if (isActive) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onDisconnectYouTubeChannel(ch.channelId) },
+                                            modifier = Modifier.testTag("yt_remove_channel_${ch.channelId}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Remove channel",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = onAutoSetupYouTubeStream,
+                                enabled = !isSettingUpYouTubeStream && !isYouTubeConnecting,
+                                colors = ButtonDefaults.buttonColors(containerColor = ZroCobalt, contentColor = Color.White),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .testTag("yt_auto_setup_btn")
+                            ) {
+                                if (isSettingUpYouTubeStream) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(15.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Setting up...")
+                                } else {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Auto-Setup Stream", maxLines = 1)
+                                }
+                            }
+                            OutlinedButton(
+                                onClick = onAddAnotherYouTubeChannel,
+                                enabled = !isYouTubeConnecting,
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("yt_add_channel_btn")
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Add Channel", maxLines = 1)
+                            }
                         }
                     }
                 }

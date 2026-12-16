@@ -7,6 +7,7 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.intPreferencesKey
+import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.preferencesDataStoreFile
@@ -14,6 +15,7 @@ import java.util.WeakHashMap
 import com.example.data.model.AudioOutputRoute
 import com.example.data.model.AudioSettings
 import com.example.data.model.CaptureMode
+import com.example.data.model.ChannelSavedConfig
 import com.example.data.model.EncoderPreference
 import com.example.data.model.GeneralSettings
 import com.example.data.model.LiveBroadcastMode
@@ -26,6 +28,7 @@ import com.example.data.model.OverlayIconSize
 import com.example.data.model.OverlaySettings
 import com.example.data.model.PerformanceProfile
 import com.example.data.model.PerformanceSettings
+import com.example.data.model.SecretProfileIdUtils
 import com.example.data.model.StreamOrientation
 import com.example.data.model.StreamPlatform
 import com.example.data.model.StreamPreset
@@ -33,6 +36,7 @@ import com.example.data.model.StreamSessionDoc
 import com.example.data.model.StreamSettings
 import com.example.data.model.StreamVisibility
 import com.example.data.model.VideoResolution
+import com.example.data.model.YouTubeChannelProfile
 import com.example.data.model.ZroAppSettings
 import com.example.studio.StudioPersistence
 import com.example.studio.StudioWorkspaceState
@@ -177,6 +181,17 @@ class SettingsStore(private val context: Context) {
         val STUDIO_WORKSPACE_DUAL_JSON = stringPreferencesKey("studio_workspace_dual_json")
         val STUDIO_PREVIOUS_BACKUP_DUAL_JSON = stringPreferencesKey("studio_previous_backup_dual_json")
         val AUTHORIZED_LAYOUT_DUAL_JSON = stringPreferencesKey("authorized_layout_dual_json")
+
+        // Permanent Secret Profile ID, Device Session Binding & Cloud Backup Sync
+        val SECRET_PROFILE_ID = stringPreferencesKey("secret_profile_id")
+        val DEVICE_INSTALLATION_ID = stringPreferencesKey("device_installation_id")
+        val BOUND_DEVICE_ID = stringPreferencesKey("bound_device_id")
+        val LAST_CLOUD_BACKUP_MS = longPreferencesKey("last_cloud_backup_ms")
+
+        // Multi-Channel YouTube OAuth Profiles & Per-Channel Configs (never stores channel email PII)
+        val YT_CHANNELS_JSON = stringPreferencesKey("yt_channels_json")
+        val ACTIVE_YT_CHANNEL_ID = stringPreferencesKey("active_yt_channel_id")
+        val CHANNEL_CONFIGS_JSON = stringPreferencesKey("channel_configs_json")
     }
 
     val settingsFlow: Flow<ZroAppSettings> = context.zroDataStore.data
@@ -731,6 +746,439 @@ class SettingsStore(private val context: Context) {
                     put("bitrateKbps", p.bitrateKbps)
                     put("sceneSlotName", p.sceneSlotName)
                     put("updatedAtEpochMs", p.updatedAtEpochMs)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    // --- PERMANENT SECRET PROFILE ID, DEVICE BINDING & MULTI-CHANNEL YOUTUBE STATE ---
+
+    data class LocalIdentityState(
+        val secretProfileId: String = "",
+        val deviceInstallationId: String = "",
+        val cloudBoundDeviceId: String = "",
+        val lastCloudBackupEpochMs: Long = 0L
+    )
+
+    val localIdentityFlow: Flow<LocalIdentityState> = context.zroDataStore.data
+        .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
+        .map { p ->
+            LocalIdentityState(
+                secretProfileId = p[Keys.SECRET_PROFILE_ID] ?: "",
+                deviceInstallationId = p[Keys.DEVICE_INSTALLATION_ID] ?: "",
+                cloudBoundDeviceId = p[Keys.BOUND_DEVICE_ID] ?: "",
+                lastCloudBackupEpochMs = p[Keys.LAST_CLOUD_BACKUP_MS] ?: 0L
+            )
+        }
+
+    val youTubeChannelsFlow: Flow<List<YouTubeChannelProfile>> = context.zroDataStore.data
+        .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
+        .map { p -> parseYouTubeChannels(p[Keys.YT_CHANNELS_JSON]) }
+
+    val activeYouTubeChannelIdFlow: Flow<String> = context.zroDataStore.data
+        .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
+        .map { p -> p[Keys.ACTIVE_YT_CHANNEL_ID] ?: "" }
+
+    val channelConfigsFlow: Flow<Map<String, ChannelSavedConfig>> = context.zroDataStore.data
+        .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
+        .map { p -> parseChannelConfigs(p[Keys.CHANNEL_CONFIGS_JSON]) }
+
+    suspend fun getOrCreateDeviceInstallationId(): String {
+        val prefs = context.zroDataStore.data.first()
+        val existing = prefs[Keys.DEVICE_INSTALLATION_ID].orEmpty()
+        if (existing.isNotBlank()) return existing
+        val generated = SecretProfileIdUtils.generateDeviceInstallationId()
+        context.zroDataStore.edit { p ->
+            if (p[Keys.DEVICE_INSTALLATION_ID].isNullOrBlank()) {
+                p[Keys.DEVICE_INSTALLATION_ID] = generated
+            }
+        }
+        return context.zroDataStore.data.first()[Keys.DEVICE_INSTALLATION_ID] ?: generated
+    }
+
+    suspend fun getOrCreateSecretProfileId(overrideFromCloud: String? = null): String {
+        val prefs = context.zroDataStore.data.first()
+        val current = prefs[Keys.SECRET_PROFILE_ID].orEmpty()
+        val candidate = overrideFromCloud?.trim().takeIf { !it.isNullOrBlank() && SecretProfileIdUtils.isValidSecretProfileId(it) }
+        if (candidate != null && candidate != current) {
+            context.zroDataStore.edit { p -> p[Keys.SECRET_PROFILE_ID] = candidate }
+            return candidate
+        }
+        if (current.isNotBlank() && SecretProfileIdUtils.isValidSecretProfileId(current)) {
+            return current
+        }
+        val generated = SecretProfileIdUtils.generatePermanentId()
+        context.zroDataStore.edit { p ->
+            if (p[Keys.SECRET_PROFILE_ID].isNullOrBlank()) {
+                p[Keys.SECRET_PROFILE_ID] = generated
+            }
+        }
+        return context.zroDataStore.data.first()[Keys.SECRET_PROFILE_ID] ?: generated
+    }
+
+    suspend fun saveCloudSyncMetadata(
+        boundDeviceId: String? = null,
+        lastBackupEpochMs: Long? = null
+    ) {
+        context.zroDataStore.edit { p ->
+            if (!boundDeviceId.isNullOrBlank()) {
+                p[Keys.BOUND_DEVICE_ID] = boundDeviceId
+            }
+            if (lastBackupEpochMs != null && lastBackupEpochMs > 0L) {
+                p[Keys.LAST_CLOUD_BACKUP_MS] = lastBackupEpochMs
+            }
+        }
+    }
+
+    suspend fun saveYouTubeChannels(channels: List<YouTubeChannelProfile>) {
+        context.zroDataStore.edit { p ->
+            p[Keys.YT_CHANNELS_JSON] = serializeYouTubeChannels(channels)
+        }
+    }
+
+    suspend fun saveActiveYouTubeChannelId(channelId: String) {
+        context.zroDataStore.edit { p ->
+            p[Keys.ACTIVE_YT_CHANNEL_ID] = channelId
+        }
+    }
+
+    suspend fun saveChannelConfig(config: ChannelSavedConfig) {
+        if (config.channelId.isBlank()) return
+        context.zroDataStore.edit { p ->
+            val map = parseChannelConfigs(p[Keys.CHANNEL_CONFIGS_JSON]).toMutableMap()
+            map[config.channelId] = config
+            p[Keys.CHANNEL_CONFIGS_JSON] = serializeChannelConfigs(map)
+        }
+    }
+
+    suspend fun saveAllChannelConfigs(configs: Map<String, ChannelSavedConfig>) {
+        context.zroDataStore.edit { p ->
+            p[Keys.CHANNEL_CONFIGS_JSON] = serializeChannelConfigs(configs)
+        }
+    }
+
+    suspend fun removeYouTubeChannel(channelId: String) {
+        context.zroDataStore.edit { p ->
+            val channels = parseYouTubeChannels(p[Keys.YT_CHANNELS_JSON])
+                .filterNot { it.channelId == channelId }
+            p[Keys.YT_CHANNELS_JSON] = serializeYouTubeChannels(channels)
+            val configs = parseChannelConfigs(p[Keys.CHANNEL_CONFIGS_JSON]).toMutableMap()
+            configs.remove(channelId)
+            p[Keys.CHANNEL_CONFIGS_JSON] = serializeChannelConfigs(configs)
+            if (p[Keys.ACTIVE_YT_CHANNEL_ID] == channelId) {
+                p[Keys.ACTIVE_YT_CHANNEL_ID] = channels.firstOrNull()?.channelId ?: ""
+            }
+        }
+    }
+
+    /**
+     * Serializes user settings, scene workspaces, presets, and multi-channel configurations
+     * into a bounded JSON backup payload (strictly excludes any channel email PII).
+     */
+    suspend fun exportBackupPayloadJson(): String {
+        val prefs = context.zroDataStore.data.first()
+        val settings = settingsFlow.first()
+        val root = JSONObject()
+        root.put("schemaVersion", 1)
+        root.put("exportedEpochMs", System.currentTimeMillis())
+
+        val streamObj = JSONObject().apply {
+            put("platform", settings.stream.platform.name)
+            put("rtmpUrl", settings.stream.rtmpUrl)
+            put("backupRtmpUrl", settings.stream.backupRtmpUrl)
+            put("useRtmps", settings.stream.useRtmps)
+            put("useBackupServer", settings.stream.useBackupServer)
+            put("streamKey", settings.stream.streamKey)
+            put("streamTitle", settings.stream.streamTitle)
+            put("streamDescription", settings.stream.streamDescription)
+            put("visibility", settings.stream.visibility.name)
+            put("preset", settings.stream.preset.name)
+            put("resolution", settings.stream.resolution.name)
+            put("fps", settings.stream.fps)
+            put("bitrateKbps", settings.stream.bitrateKbps)
+            put("adaptiveBitrate", settings.stream.adaptiveBitrate)
+            put("encoder", settings.stream.encoder.name)
+            put("captureMode", settings.stream.captureMode.name)
+            put("screenCaptureName", settings.stream.screenCaptureName)
+            put("youtubeVideoId", settings.stream.youtubeVideoId)
+            put("chatEnabled", settings.stream.chatEnabled)
+            put("chatVisible", settings.stream.chatVisible)
+            put("lowDataMode", settings.stream.lowDataMode)
+            put("broadcastMode", settings.stream.broadcastMode.name)
+            put("shortsRtmpUrl", settings.stream.shortsRtmpUrl)
+            put("shortsStreamKey", settings.stream.shortsStreamKey)
+            put("landscapeRes", settings.stream.landscapePreset.resolution.name)
+            put("landscapeFps", settings.stream.landscapePreset.fps)
+            put("landscapeBitrate", settings.stream.landscapePreset.bitrateKbps)
+            put("shortsRes", settings.stream.shortsPreset.resolution.name)
+            put("shortsFps", settings.stream.shortsPreset.fps)
+            put("shortsBitrate", settings.stream.shortsPreset.bitrateKbps)
+            put("dualRes", settings.stream.dualPreset.resolution.name)
+            put("dualFps", settings.stream.dualPreset.fps)
+            put("dualBitrate", settings.stream.dualPreset.bitrateKbps)
+        }
+        root.put("stream", streamObj)
+
+        val audioObj = JSONObject().apply {
+            put("micEnabled", settings.audio.micEnabled)
+            put("gameAudioEnabled", settings.audio.gameAudioEnabled)
+            put("teamVoiceEnabled", settings.audio.teamVoiceEnabled)
+            put("teamVoiceToLive", settings.audio.teamVoiceToLive)
+            put("musicEnabled", settings.audio.musicEnabled)
+            put("musicVolume", settings.audio.musicVolume.toDouble())
+            put("micVolume", settings.audio.micVolume.toDouble())
+            put("gameVolume", settings.audio.gameVolume.toDouble())
+            put("teamVolume", settings.audio.teamVolume.toDouble())
+            put("masterVolume", settings.audio.masterVolume.toDouble())
+            put("stereoOutput", settings.audio.stereoOutput)
+            put("audioBitrateKbps", settings.audio.audioBitrateKbps)
+            put("noiseCancellationLevel", settings.audio.noiseCancellationLevel.name)
+        }
+        root.put("audio", audioObj)
+
+        val overlayObj = JSONObject().apply {
+            put("enabled", settings.overlay.enabled)
+            put("opacity", settings.overlay.opacity.toDouble())
+            put("iconSize", settings.overlay.iconSize.name)
+            put("shape", settings.overlay.shape.name)
+            put("customSizeDp", settings.overlay.customSizeDp)
+            put("position", settings.overlay.position.name)
+            put("showChatBubble", settings.overlay.showChatBubble)
+            put("showQuickControls", settings.overlay.showQuickControls)
+        }
+        root.put("overlay", overlayObj)
+
+        val perfObj = JSONObject().apply {
+            put("profile", settings.performance.profile.name)
+            put("lowRamMode", settings.performance.lowRamMode)
+            put("reduceAnimationsDuringGameplay", settings.performance.reduceAnimationsDuringGameplay)
+            put("autoThermalQualityStepDown", settings.performance.autoThermalQualityStepDown)
+            put("autoThermalFpsStepDown", settings.performance.autoThermalFpsStepDown)
+            put("thermalThresholdCelsius", settings.performance.thermalThresholdCelsius.toDouble())
+        }
+        root.put("performance", perfObj)
+
+        val generalObj = JSONObject().apply {
+            put("language", settings.general.language)
+            put("themeStyle", settings.general.themeStyle.name)
+        }
+        root.put("general", generalObj)
+
+        prefs[Keys.STUDIO_WORKSPACE_JSON]?.let { root.put("workspaceLandscape", it) }
+        prefs[Keys.STUDIO_WORKSPACE_SHORTS_JSON]?.let { root.put("workspaceShorts", it) }
+        prefs[Keys.STUDIO_WORKSPACE_DUAL_JSON]?.let { root.put("workspaceDual", it) }
+        prefs[Keys.SAVED_LIVE_PROFILES_JSON]?.let { root.put("savedProfilesJson", it) }
+        prefs[Keys.YT_CHANNELS_JSON]?.let { root.put("ytChannelsJson", it) }
+        prefs[Keys.ACTIVE_YT_CHANNEL_ID]?.let { root.put("activeYtChannelId", it) }
+        prefs[Keys.CHANNEL_CONFIGS_JSON]?.let { root.put("channelConfigsJson", it) }
+
+        return root.toString()
+    }
+
+    /**
+     * Restores backed-up user settings, scenes, presets, and multi-channel configurations into DataStore.
+     */
+    suspend fun importBackupPayloadJson(payloadJson: String): Boolean {
+        if (payloadJson.isBlank()) return false
+        return runCatching {
+            val root = JSONObject(payloadJson)
+            context.zroDataStore.edit { p ->
+                root.optJSONObject("stream")?.let { s ->
+                    p[Keys.STREAM_PLATFORM] = s.optString("platform", p[Keys.STREAM_PLATFORM] ?: StreamPlatform.YOUTUBE.name)
+                    p[Keys.RTMP_URL] = s.optString("rtmpUrl", "")
+                    p[Keys.BACKUP_RTMP_URL] = s.optString("backupRtmpUrl", "")
+                    p[Keys.USE_RTMPS] = s.optBoolean("useRtmps", false)
+                    p[Keys.USE_BACKUP_SERVER] = s.optBoolean("useBackupServer", false)
+                    p[Keys.STREAM_KEY] = s.optString("streamKey", "")
+                    p[Keys.STREAM_TITLE] = s.optString("streamTitle", "Mobile Gaming Live — Zro live")
+                    p[Keys.STREAM_DESC] = s.optString("streamDescription", "")
+                    p[Keys.VISIBILITY] = s.optString("visibility", StreamVisibility.PUBLIC.name)
+                    p[Keys.PRESET] = s.optString("preset", StreamPreset.HD_SMOOTH.name)
+                    p[Keys.RESOLUTION] = s.optString("resolution", VideoResolution.P1080.name)
+                    p[Keys.FPS] = s.optInt("fps", 60)
+                    p[Keys.BITRATE_KBPS] = s.optInt("bitrateKbps", 6000)
+                    p[Keys.ADAPTIVE_BITRATE] = s.optBoolean("adaptiveBitrate", true)
+                    p[Keys.ENCODER] = s.optString("encoder", EncoderPreference.HARDWARE.name)
+                    p[Keys.CAPTURE_MODE] = s.optString("captureMode", CaptureMode.FULL_SCREEN.name)
+                    p[Keys.SCREEN_CAPTURE_NAME] = s.optString("screenCaptureName", "Gameplay Capture")
+                    p[Keys.YT_VIDEO_ID] = s.optString("youtubeVideoId", "")
+                    p[Keys.CHAT_ENABLED] = s.optBoolean("chatEnabled", true)
+                    p[Keys.CHAT_VISIBLE] = s.optBoolean("chatVisible", true)
+                    p[Keys.LOW_DATA_MODE] = s.optBoolean("lowDataMode", false)
+                    p[Keys.BROADCAST_MODE] = s.optString("broadcastMode", LiveBroadcastMode.LANDSCAPE_16_9.name)
+                    p[Keys.SHORTS_RTMP_URL] = s.optString("shortsRtmpUrl", "")
+                    p[Keys.SHORTS_STREAM_KEY] = s.optString("shortsStreamKey", "")
+                    s.optString("landscapeRes", "").takeIf { it.isNotBlank() }?.let { p[Keys.LANDSCAPE_RES] = it }
+                    if (s.has("landscapeFps")) p[Keys.LANDSCAPE_FPS] = s.optInt("landscapeFps", 60)
+                    if (s.has("landscapeBitrate")) p[Keys.LANDSCAPE_BITRATE] = s.optInt("landscapeBitrate", 6000)
+                    s.optString("shortsRes", "").takeIf { it.isNotBlank() }?.let { p[Keys.SHORTS_RES] = it }
+                    if (s.has("shortsFps")) p[Keys.SHORTS_FPS] = s.optInt("shortsFps", 30)
+                    if (s.has("shortsBitrate")) p[Keys.SHORTS_BITRATE] = s.optInt("shortsBitrate", 4500)
+                    s.optString("dualRes", "").takeIf { it.isNotBlank() }?.let { p[Keys.DUAL_RES] = it }
+                    if (s.has("dualFps")) p[Keys.DUAL_FPS] = s.optInt("dualFps", 30)
+                    if (s.has("dualBitrate")) p[Keys.DUAL_BITRATE] = s.optInt("dualBitrate", 3500)
+                }
+
+                root.optJSONObject("audio")?.let { a ->
+                    p[Keys.MIC_ENABLED] = a.optBoolean("micEnabled", true)
+                    p[Keys.GAME_ENABLED] = a.optBoolean("gameAudioEnabled", true)
+                    p[Keys.TEAM_ENABLED] = a.optBoolean("teamVoiceEnabled", true)
+                    p[Keys.TEAM_VOICE_TO_LIVE] = a.optBoolean("teamVoiceToLive", false)
+                    p[Keys.MUSIC_ENABLED] = a.optBoolean("musicEnabled", false)
+                    p[Keys.MUSIC_VOL] = a.optDouble("musicVolume", 0.65).toFloat().coerceIn(0f, 1f)
+                    p[Keys.MIC_VOL] = a.optDouble("micVolume", 0.88).toFloat().coerceIn(0f, 1.5f)
+                    p[Keys.GAME_VOL] = a.optDouble("gameVolume", 0.65).toFloat().coerceIn(0f, 1.5f)
+                    p[Keys.TEAM_VOL] = a.optDouble("teamVolume", 0.85).toFloat().coerceIn(0f, 1.5f)
+                    p[Keys.MASTER_VOL] = a.optDouble("masterVolume", 1.0).toFloat().coerceIn(0f, 1.5f)
+                    p[Keys.STEREO] = a.optBoolean("stereoOutput", true)
+                    p[Keys.AUDIO_BITRATE_KBPS] = AudioSettings.clampAudioBitrateKbps(
+                        a.optInt("audioBitrateKbps", AudioSettings.DEFAULT_AUDIO_BITRATE_KBPS)
+                    )
+                    p[Keys.NC_LEVEL] = a.optString("noiseCancellationLevel", NoiseCancellationLevel.MEDIUM.name)
+                }
+
+                root.optJSONObject("overlay")?.let { o ->
+                    p[Keys.OVERLAY_ENABLED] = o.optBoolean("enabled", true)
+                    p[Keys.OVERLAY_OPACITY] = o.optDouble("opacity", 0.9).toFloat().coerceIn(0.3f, 1f)
+                    p[Keys.OVERLAY_SIZE] = o.optString("iconSize", OverlayIconSize.MEDIUM.name)
+                    p[Keys.OVERLAY_SHAPE] = o.optString("shape", OverlayIconShape.CIRCLE.name)
+                    p[Keys.OVERLAY_CUSTOM_SIZE_DP] = o.optInt("customSizeDp", 52).coerceIn(36, 88)
+                    p[Keys.OVERLAY_POS] = o.optString("position", OverlayCorner.TOP_RIGHT.name)
+                    p[Keys.OVERLAY_CHAT_BUBBLE] = o.optBoolean("showChatBubble", true)
+                    p[Keys.OVERLAY_QUICK_CONTROLS] = o.optBoolean("showQuickControls", true)
+                }
+
+                root.optJSONObject("performance")?.let { pf ->
+                    p[Keys.PERF_PROFILE] = pf.optString("profile", PerformanceProfile.PERFORMANCE.name)
+                    p[Keys.PERF_LOW_RAM] = pf.optBoolean("lowRamMode", false)
+                    p[Keys.PERF_REDUCE_ANIM] = pf.optBoolean("reduceAnimationsDuringGameplay", true)
+                    p[Keys.PERF_THERMAL_STEP] = pf.optBoolean("autoThermalQualityStepDown", true)
+                    p[Keys.PERF_THERMAL_FPS_STEP] = pf.optBoolean("autoThermalFpsStepDown", true)
+                    p[Keys.PERF_THERMAL_THRESHOLD] = pf.optDouble("thermalThresholdCelsius", 42.0).toFloat().coerceIn(38f, 48f)
+                }
+
+                root.optJSONObject("general")?.let { g ->
+                    p[Keys.LANGUAGE] = g.optString("language", "English")
+                    p[Keys.THEME_STYLE] = g.optString("themeStyle", ZroThemeStyle.OBSIDIAN.name)
+                }
+
+                root.optString("workspaceLandscape", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.STUDIO_WORKSPACE_JSON] = it
+                }
+                root.optString("workspaceShorts", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.STUDIO_WORKSPACE_SHORTS_JSON] = it
+                }
+                root.optString("workspaceDual", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.STUDIO_WORKSPACE_DUAL_JSON] = it
+                }
+                root.optString("savedProfilesJson", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.SAVED_LIVE_PROFILES_JSON] = it
+                }
+                root.optString("ytChannelsJson", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.YT_CHANNELS_JSON] = it
+                }
+                root.optString("activeYtChannelId", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.ACTIVE_YT_CHANNEL_ID] = it
+                }
+                root.optString("channelConfigsJson", "").takeIf { it.isNotBlank() }?.let {
+                    p[Keys.CHANNEL_CONFIGS_JSON] = it
+                }
+            }
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun parseYouTubeChannels(raw: String?): List<YouTubeChannelProfile> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.getJSONObject(i)
+                    val id = obj.optString("channelId", "")
+                    if (id.isNotBlank()) {
+                        add(
+                            YouTubeChannelProfile(
+                                channelId = id,
+                                channelTitle = obj.optString("channelTitle", "YouTube Channel"),
+                                channelHandle = obj.optString("channelHandle", ""),
+                                thumbnailUrl = obj.optString("thumbnailUrl", ""),
+                                subscriberCountText = obj.optString("subscriberCountText", ""),
+                                connectedEpochMs = obj.optLong("connectedEpochMs", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun serializeYouTubeChannels(channels: List<YouTubeChannelProfile>): String {
+        val arr = JSONArray()
+        channels.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("channelId", c.channelId)
+                    put("channelTitle", c.channelTitle)
+                    put("channelHandle", c.channelHandle)
+                    put("thumbnailUrl", c.thumbnailUrl)
+                    put("subscriberCountText", c.subscriberCountText)
+                    put("connectedEpochMs", c.connectedEpochMs)
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    private fun parseChannelConfigs(raw: String?): Map<String, ChannelSavedConfig> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val map = LinkedHashMap<String, ChannelSavedConfig>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.getJSONObject(i)
+                val id = obj.optString("channelId", "")
+                if (id.isNotBlank()) {
+                    map[id] = ChannelSavedConfig(
+                        channelId = id,
+                        rtmpUrl = obj.optString("rtmpUrl", ""),
+                        streamKey = obj.optString("streamKey", ""),
+                        streamTitle = obj.optString("streamTitle", ""),
+                        streamDescription = obj.optString("streamDescription", ""),
+                        visibility = StreamVisibility.fromName(obj.optString("visibility", "PUBLIC")),
+                        resolution = VideoResolution.fromName(obj.optString("resolution", "P1080")),
+                        fps = obj.optInt("fps", 60),
+                        bitrateKbps = obj.optInt("bitrateKbps", 6000),
+                        youtubeVideoId = obj.optString("youtubeVideoId", ""),
+                        liveBroadcastId = obj.optString("liveBroadcastId", ""),
+                        liveStreamId = obj.optString("liveStreamId", ""),
+                        updatedEpochMs = obj.optLong("updatedEpochMs", 0L)
+                    )
+                }
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun serializeChannelConfigs(configs: Map<String, ChannelSavedConfig>): String {
+        val arr = JSONArray()
+        configs.values.forEach { c ->
+            arr.put(
+                JSONObject().apply {
+                    put("channelId", c.channelId)
+                    put("rtmpUrl", c.rtmpUrl)
+                    put("streamKey", c.streamKey)
+                    put("streamTitle", c.streamTitle)
+                    put("streamDescription", c.streamDescription)
+                    put("visibility", c.visibility.name)
+                    put("resolution", c.resolution.name)
+                    put("fps", c.fps)
+                    put("bitrateKbps", c.bitrateKbps)
+                    put("youtubeVideoId", c.youtubeVideoId)
+                    put("liveBroadcastId", c.liveBroadcastId)
+                    put("liveStreamId", c.liveStreamId)
+                    put("updatedEpochMs", c.updatedEpochMs)
                 }
             )
         }

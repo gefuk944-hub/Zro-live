@@ -134,7 +134,10 @@ fun SettingsScreen(
     overlayEdgeHidden: Boolean = false,
     onRestoreFloatingOverlay: () -> Unit = {},
     onPickCustomOverlayLogo: () -> Unit = {},
-    onResetCustomOverlayLogo: () -> Unit = {}
+    onResetCustomOverlayLogo: () -> Unit = {},
+    backupEmail: String = "",
+    secretProfileIdMasked: String = "•••••••",
+    onOpenProfile: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var activeCategory by remember { mutableStateOf(SettingsCategory.PERFORMANCE) }
@@ -788,6 +791,72 @@ fun SettingsScreen(
                     }
 
                     SettingsCategory.GENERAL -> {
+                        item(key = "settings_general_profile") {
+                            GlassCard(
+                                accentBorder = if (!isGuest) ZroEmerald.copy(alpha = 0.5f) else ZroCobalt.copy(alpha = 0.45f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                SectionHeader(
+                                    title = "Profile & Cloud Backup",
+                                    subtitle = if (!isGuest) {
+                                        if (backupEmail.isNotBlank()) "Backup Gmail: $backupEmail" else "Cloud Backup Active"
+                                    } else {
+                                        "Guest Mode • Optional Google Backup & Secret Profile ID"
+                                    }
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Secret Profile ID: $secretProfileIdMasked",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = onOpenProfile,
+                                        colors = ButtonDefaults.buttonColors(containerColor = ZroCobalt, contentColor = Color.White),
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("settings_open_profile_btn")
+                                    ) {
+                                        Text("Open Profile", maxLines = 1)
+                                    }
+                                    if (isGuest) {
+                                        OutlinedButton(
+                                            onClick = onSignInOptional,
+                                            enabled = !isAuthLoading,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("settings_google_signin_btn")
+                                        ) {
+                                            Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Backup Login", maxLines = 1)
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = onSignOut,
+                                            enabled = !isAuthLoading,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("settings_google_signout_btn")
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text("Sign Out", maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
                         item(key = "settings_general_theme") {
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(title = "Appearance & Theme")

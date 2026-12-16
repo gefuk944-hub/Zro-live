@@ -674,8 +674,24 @@ data class UserProfileDoc(
     val userId: String = "",
     val displayName: String = "",
     val avatarUrl: String? = null,
+    val secretProfileId: String = "",
+    val boundDeviceId: String = "",
     val totalStreamDurationSec: Long = 0L,
     val totalSessions: Long = 0L,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class UserCloudBackupDoc(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val secretProfileId: String = "",
+    val boundDeviceId: String = "",
+    val schemaVersion: Long = 1L,
+    val payloadJson: String = "",
+    val activeChannelId: String? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -734,3 +750,95 @@ data class VoiceParticipantDoc(
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
+
+// --- MULTI-CHANNEL YOUTUBE OAUTH & PROFILE / BACKUP STATE ---
+
+/**
+ * YouTube channel metadata connected via direct OAuth.
+ * Privacy rule: NEVER stores or exposes any channel Google email address in UI or backups.
+ */
+data class YouTubeChannelProfile(
+    val channelId: String = "",
+    val channelTitle: String = "",
+    val channelHandle: String = "",
+    val thumbnailUrl: String = "",
+    val subscriberCountText: String = "",
+    val connectedEpochMs: Long = 0L
+)
+
+/**
+ * Per-channel saved RTMP/broadcast settings restored automatically when switching
+ * channels or launching the app cold.
+ */
+data class ChannelSavedConfig(
+    val channelId: String = "",
+    val rtmpUrl: String = "",
+    val streamKey: String = "",
+    val streamTitle: String = "",
+    val streamDescription: String = "",
+    val visibility: StreamVisibility = StreamVisibility.PUBLIC,
+    val resolution: VideoResolution = VideoResolution.P1080,
+    val fps: Int = 60,
+    val bitrateKbps: Int = 6000,
+    val youtubeVideoId: String = "",
+    val liveBroadcastId: String = "",
+    val liveStreamId: String = "",
+    val updatedEpochMs: Long = 0L
+)
+
+data class ProfileUiState(
+    val isSignedIn: Boolean = false,
+    val isAuthLoading: Boolean = false,
+    val isSyncingBackup: Boolean = false,
+    val backupEmail: String = "",
+    val displayName: String = "Guest Streamer",
+    val avatarUrl: String? = null,
+    val secretProfileId: String = "",
+    val maskedProfileId: String = SecretProfileIdUtils.MASKED_PLACEHOLDER,
+    val deviceInstallationId: String = "",
+    val cloudBoundDeviceId: String = "",
+    val isBoundToThisDevice: Boolean = true,
+    val lastCloudBackupEpochMs: Long = 0L,
+    val connectedChannelsCount: Int = 0,
+    val activeChannelTitle: String = "",
+    val statusMessage: String? = null
+)
+
+object SecretProfileIdUtils {
+    private val secureRandom = java.security.SecureRandom()
+    private const val LETTERS = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    private const val DIGITS = "23456789"
+    private const val ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+    private const val DEV_ALPHABET = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    const val MASKED_PLACEHOLDER = "•••••••"
+
+    fun generatePermanentId(): String {
+        val chars = CharArray(7) { ALPHABET[secureRandom.nextInt(ALPHABET.length)] }
+        val letterPos = secureRandom.nextInt(7)
+        var digitPos = secureRandom.nextInt(7)
+        if (digitPos == letterPos) {
+            digitPos = (letterPos + 1 + secureRandom.nextInt(6)) % 7
+        }
+        if (chars.none { it in LETTERS }) {
+            chars[letterPos] = LETTERS[secureRandom.nextInt(LETTERS.length)]
+        }
+        if (chars.none { it in DIGITS }) {
+            chars[digitPos] = DIGITS[secureRandom.nextInt(DIGITS.length)]
+        }
+        return String(chars)
+    }
+
+    fun maskId(@Suppress("UNUSED_PARAMETER") secretId: String): String = MASKED_PLACEHOLDER
+
+    fun isValidSecretProfileId(id: String): Boolean =
+        id.length == 7 && id.matches(Regex("^[A-Z0-9]{7}$"))
+
+    fun generateDeviceInstallationId(): String {
+        val sb = StringBuilder("dev_")
+        repeat(16) {
+            sb.append(DEV_ALPHABET[secureRandom.nextInt(DEV_ALPHABET.length)])
+        }
+        return sb.toString()
+    }
+}
+

@@ -8,12 +8,30 @@
         "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
         "displayName": { "type": "string", "description": "Public streamer handle." },
         "avatarUrl": { "type": "string", "description": "Optional Google profile photo URL." },
+        "secretProfileId": { "type": "string", "description": "Permanent masked 7-character alphanumeric Zro profile ID." },
+        "boundDeviceId": { "type": "string", "description": "Device installation identifier bound to the user session." },
         "totalStreamDurationSec": { "type": "integer", "description": "Cumulative streamed seconds." },
         "totalSessions": { "type": "integer", "description": "Total completed stream sessions." },
         "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation (FieldValue.serverTimestamp())." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update (FieldValue.serverTimestamp())." }
       },
       "required": ["userId", "displayName", "totalStreamDurationSec", "totalSessions", "createdAt", "updatedAt"]
+    },
+    "UserCloudBackup": {
+      "title": "UserCloudBackup",
+      "description": "Encrypted/scoped user backup of app settings, scenes, overlays, and saved YouTube channel profiles (without channel email PII).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
+        "secretProfileId": { "type": "string", "description": "Permanent immutable 7-character alphanumeric secret profile ID." },
+        "boundDeviceId": { "type": "string", "description": "Bound device installation identifier." },
+        "schemaVersion": { "type": "integer", "description": "Backup schema version (>= 1)." },
+        "payloadJson": { "type": "string", "description": "Serialized Zro workspace, settings, and channel preset backup payload." },
+        "activeChannelId": { "type": "string", "description": "Last active YouTube channel ID for cold-start restoration." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
+      },
+      "required": ["userId", "secretProfileId", "boundDeviceId", "schemaVersion", "payloadJson", "createdAt", "updatedAt"]
     },
     "StreamSession": {
       "title": "StreamSession",
@@ -77,6 +95,10 @@
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Owner-isolated user profile and aggregate stream statistics."
+    },
+    "/users/{userId}/backups/{backupId}": {
+      "schema": { "$ref": "#/entities/UserCloudBackup" },
+      "description": "Owner-isolated app settings, scene overlays, and YouTube channel preset cloud backups."
     },
     "/users/{userId}/stream_sessions/{sessionId}": {
       "schema": { "$ref": "#/entities/StreamSession" },

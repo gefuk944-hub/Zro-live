@@ -36,12 +36,27 @@ service cloud.firestore {
 
     function isValidUserProfile(data) {
       return data.keys().hasAll(['userId', 'displayName', 'totalStreamDurationSec', 'totalSessions', 'createdAt', 'updatedAt']) &&
-             data.keys().hasOnly(['userId', 'displayName', 'avatarUrl', 'totalStreamDurationSec', 'totalSessions', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['userId', 'displayName', 'avatarUrl', 'secretProfileId', 'boundDeviceId', 'totalStreamDurationSec', 'totalSessions', 'createdAt', 'updatedAt']) &&
              data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
              (!('avatarUrl' in data) || data.avatarUrl == null || (data.avatarUrl is string && data.avatarUrl.size() <= 500)) &&
+             (!('secretProfileId' in data) || data.secretProfileId == null || (data.secretProfileId is string && data.secretProfileId.size() == 7 && data.secretProfileId.matches('^[A-Z0-9]{7}$'))) &&
+             (!('boundDeviceId' in data) || data.boundDeviceId == null || (data.boundDeviceId is string && data.boundDeviceId.size() >= 4 && data.boundDeviceId.size() <= 128 && data.boundDeviceId.matches('^[a-zA-Z0-9_\\-]+$'))) &&
              data.totalStreamDurationSec is int && data.totalStreamDurationSec >= 0 && data.totalStreamDurationSec <= 100000000 &&
              data.totalSessions is int && data.totalSessions >= 0 && data.totalSessions <= 1000000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidUserCloudBackup(data) {
+      return data.keys().hasAll(['userId', 'secretProfileId', 'boundDeviceId', 'schemaVersion', 'payloadJson', 'createdAt', 'updatedAt']) &&
+             data.keys().hasOnly(['userId', 'secretProfileId', 'boundDeviceId', 'schemaVersion', 'payloadJson', 'activeChannelId', 'createdAt', 'updatedAt']) &&
+             data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.secretProfileId is string && data.secretProfileId.size() == 7 && data.secretProfileId.matches('^[A-Z0-9]{7}$') &&
+             data.boundDeviceId is string && data.boundDeviceId.size() >= 4 && data.boundDeviceId.size() <= 128 && data.boundDeviceId.matches('^[a-zA-Z0-9_\\-]+$') &&
+             data.schemaVersion is int && data.schemaVersion >= 1 && data.schemaVersion <= 100 &&
+             data.payloadJson is string && data.payloadJson.size() >= 2 && data.payloadJson.size() <= 500000 &&
+             (!('activeChannelId' in data) || data.activeChannelId == null || (data.activeChannelId is string && data.activeChannelId.size() <= 128)) &&
              isValidTimestamp(data.createdAt) &&
              isValidTimestamp(data.updatedAt);
     }
@@ -111,9 +126,31 @@ service cloud.firestore {
                        isValidUserProfile(incoming()) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'totalStreamDurationSec', 'totalSessions', 'updatedAt']);
+                       (!('secretProfileId' in existing()) || existing().secretProfileId == null || !existing().secretProfileId.matches('^[A-Z0-9]{7}$') || incoming().secretProfileId == existing().secretProfileId) &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'secretProfileId', 'boundDeviceId', 'totalStreamDurationSec', 'totalSessions', 'updatedAt']);
 
       allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Owner-isolated cloud backups of settings, scene layers, and saved YouTube channels
+      match /backups/{backupId} {
+        allow get: if isOwner(userId) && isValidId(backupId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(backupId) &&
+                         incoming().userId == request.auth.uid &&
+                         isValidUserCloudBackup(incoming());
+
+        allow update: if isOwner(userId) &&
+                         isValidId(backupId) &&
+                         isValidUserCloudBackup(incoming()) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         (incoming().secretProfileId == existing().secretProfileId || !existing().secretProfileId.matches('^[A-Z0-9]{7}$')) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['boundDeviceId', 'schemaVersion', 'payloadJson', 'activeChannelId', 'updatedAt']);
+
+        allow delete: if isOwner(userId) && isValidId(backupId);
+      }
 
       // Owner-isolated streaming session history
       match /stream_sessions/{sessionId} {
@@ -160,20 +197,24 @@ service cloud.firestore {
                        incoming().hostUid == existing().hostUid &&
                        incoming().roomCode == existing().roomCode &&
                        incoming().createdAt == existing().createdAt && (
-                         // Action 1: Host updates room metadata or closes room
+                         // Action 1: Host updates room metadata or closes room (closing clears memberUids)
                          (existing().hostUid == request.auth.uid &&
                           existing().active == true &&
+                          (incoming().active == true || incoming().memberUids.size() == 0) &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'visibility', 'active', 'maxParticipants', 'memberUids', 'updatedAt'])) ||
                          // Action 2: Authenticated user joins active room
                          (existing().active == true &&
+                          incoming().active == true &&
                           !(request.auth.uid in existing().memberUids) &&
                           request.auth.uid in incoming().memberUids &&
                           incoming().memberUids.size() <= existing().maxParticipants &&
                           incoming().memberUids.size() == existing().memberUids.size() + 1 &&
                           incoming().memberUids.hasAll(existing().memberUids) &&
                           incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt'])) ||
-                         // Action 3: Member leaves room
-                         (request.auth.uid in existing().memberUids &&
+                         // Action 3: Member leaves active room
+                         (existing().active == true &&
+                          incoming().active == true &&
+                          request.auth.uid in existing().memberUids &&
                           !(request.auth.uid in incoming().memberUids) &&
                           incoming().memberUids.size() == existing().memberUids.size() - 1 &&
                           existing().memberUids.hasAll(incoming().memberUids) &&
@@ -203,6 +244,7 @@ service cloud.firestore {
                          incoming().userId == request.auth.uid &&
                          isValidVoiceParticipant(incoming()) &&
                          existsAfter(/databases/$(database)/documents/voice_rooms/$(roomId)) &&
+                         getAfter(/databases/$(database)/documents/voice_rooms/$(roomId)).data.active == true &&
                          request.auth.uid in getAfter(/databases/$(database)/documents/voice_rooms/$(roomId)).data.memberUids;
 
         allow update: if isSignedIn() &&
@@ -214,6 +256,7 @@ service cloud.firestore {
                          incoming().createdAt == existing().createdAt &&
                          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'avatarUrl', 'muted', 'speaking', 'audioLevel', 'streamConsent', 'connectionQuality', 'udpEndpoint', 'updatedAt']) &&
                          exists(/databases/$(database)/documents/voice_rooms/$(roomId)) &&
+                         get(/databases/$(database)/documents/voice_rooms/$(roomId)).data.active == true &&
                          request.auth.uid in get(/databases/$(database)/documents/voice_rooms/$(roomId)).data.memberUids;
 
         allow delete: if isSignedIn() &&
