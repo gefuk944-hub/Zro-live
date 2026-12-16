@@ -112,7 +112,9 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Prepare debug signing keystore & env file
+      - name: Prepare debug signing keystore, env, and google-services.json
+        env:
+          GOOGLE_SERVICES_JSON_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
           if [ ! -s debug.keystore ] && [ -f debug.keystore.base64 ]; then
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
@@ -132,13 +134,24 @@ jobs:
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
+          if [ ! -s app/google-services.json ] && [ -n "${GOOGLE_SERVICES_JSON_SECRET:-}" ]; then
+            if printf '%s' "$GOOGLE_SERVICES_JSON_SECRET" | grep -q '"project_info"'; then
+              printf '%s' "$GOOGLE_SERVICES_JSON_SECRET" > app/google-services.json
+            else
+              printf '%s' "$GOOGLE_SERVICES_JSON_SECRET" | tr -d '\r\n ' | base64 -d > app/google-services.json
+            fi
+          fi
+          if [ ! -s app/google-services.json ]; then
+            echo "::error::app/google-services.json is missing. Push app/google-services.json to the repository or configure the GOOGLE_SERVICES_JSON GitHub secret."
+            exit 1
+          fi
 
       - name: Build Debug APK
         env:
           GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
         run: |
           gradle --version
-          gradle :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
+          gradle :app:processDebugGoogleServices :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
 
       - name: Determine release version & rename APK
         id: release_meta

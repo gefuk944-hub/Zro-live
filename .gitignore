@@ -17,4 +17,6 @@ local.properties
 .env
 debug.keystore
 *-debug.log
-
+!app/google-services.json
+!google-services.json
+!**/google-services.json
