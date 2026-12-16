@@ -145,9 +145,30 @@ jobs:
             echo "::error::app/google-services.json is missing. Push app/google-services.json to the repository or configure the GOOGLE_SERVICES_JSON GitHub secret."
             exit 1
           fi
-      - name: Get Debug SHA1
 
-run: keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android -keypass android | grep SHA1
+      - name: Print signing SHA-1 and SHA-256 fingerprints
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYTOOL_OUT="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android)"
+          echo "$KEYTOOL_OUT"
+          SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -n 1)"
+          SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
+          echo "=========================================="
+          echo "FIREBASE CONSOLE SIGNING FINGERPRINTS"
+          echo "Package Name : com.aistudio.zrolive.kxrvqm"
+          echo "SHA-1        : ${SHA1}"
+          echo "SHA-256      : ${SHA256}"
+          echo "=========================================="
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Android Signing Fingerprints"
+              echo "- **Package:** \`com.aistudio.zrolive.kxrvqm\`"
+              echo "- **SHA-1:** \`${SHA1}\`"
+              echo "- **SHA-256:** \`${SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Build Debug APK
         env:
           GRADLE_OPTS: "-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
