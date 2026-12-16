@@ -353,13 +353,19 @@ private fun ZroMainShell(
     val triggerGoogleBackupSignIn: () -> Unit = {
         coroutineScope.launch {
             viewModel.setAuthBusy(true)
-            val res = authManager.signInWithGoogle(context)
+            val res = authManager.signInWithGoogle(
+                uiContext = context,
+                customWebClientId = settings.general.customWebClientId
+            )
             viewModel.setAuthBusy(false)
             res.onSuccess { user ->
                 viewModel.showMessage("Signed in for Cloud Backup: ${user.email ?: user.displayName ?: "Active"}")
             }.onFailure { err ->
                 if (!err.message.orEmpty().contains("cancel", ignoreCase = true)) {
-                    viewModel.showMessage(err.localizedMessage ?: "Google Sign-In failed.")
+                    val msg = err.localizedMessage ?: "Google Sign-In failed."
+                    android.util.Log.e("ZroGoogleAuth", msg, err)
+                    android.widget.Toast.makeText(context, msg, android.widget.Toast.LENGTH_LONG).show()
+                    viewModel.showMessage(msg)
                 }
             }
         }
@@ -494,15 +500,25 @@ private fun ZroMainShell(
         }
     }
 
-    val youTubeOAuthLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartIntentSenderForResult()
+    lateinit var youTubeConsentLauncher: androidx.activity.result.ActivityResultLauncher<Intent>
+    youTubeConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
-        val act = context.findActivity()
-        if (act != null) {
-            viewModel.handleYouTubeOAuthActivityResult(act, result.resultCode, result.data)
-        } else {
-            viewModel.showMessage("Unable to finish YouTube authorization without active window.")
-        }
+        viewModel.handleYouTubeConsentActivityResult(
+            resultCode = result.resultCode,
+            data = result.data,
+            onNeedsUserConsent = { intent -> youTubeConsentLauncher.launch(intent) }
+        )
+    }
+
+    val youTubeSignInLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        viewModel.handleYouTubeSignInActivityResult(
+            resultCode = result.resultCode,
+            data = result.data,
+            onNeedsUserConsent = { intent -> youTubeConsentLauncher.launch(intent) }
+        )
     }
 
     val thumbnailPicker = rememberLauncherForActivityResult(
@@ -1076,8 +1092,8 @@ private fun ZroMainShell(
                                 context.findActivity()?.let { act ->
                                     viewModel.requestYouTubeChannelConnect(
                                         activity = act,
-                                        forceAccountChooser = false,
-                                        onNeedsConsent = { req -> youTubeOAuthLauncher.launch(req) }
+                                        forceAccountChooser = true,
+                                        onLaunchSignIn = { intent -> youTubeSignInLauncher.launch(intent) }
                                     )
                                 }
                             },
@@ -1086,7 +1102,7 @@ private fun ZroMainShell(
                                     viewModel.requestYouTubeChannelConnect(
                                         activity = act,
                                         forceAccountChooser = true,
-                                        onNeedsConsent = { req -> youTubeOAuthLauncher.launch(req) }
+                                        onLaunchSignIn = { intent -> youTubeSignInLauncher.launch(intent) }
                                     )
                                 }
                             },
@@ -1096,7 +1112,8 @@ private fun ZroMainShell(
                                 context.findActivity()?.let { act ->
                                     viewModel.autoSetupYouTubeLiveStream(
                                         activity = act,
-                                        onNeedsConsent = { req -> youTubeOAuthLauncher.launch(req) }
+                                        onLaunchSignIn = { intent -> youTubeSignInLauncher.launch(intent) },
+                                        onNeedsUserConsent = { intent -> youTubeConsentLauncher.launch(intent) }
                                     )
                                 }
                             }

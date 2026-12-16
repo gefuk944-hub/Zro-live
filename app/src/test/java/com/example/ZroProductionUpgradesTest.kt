@@ -270,4 +270,87 @@ class ZroProductionUpgradesTest {
         composeRule.onNodeWithTag("profile_secret_id_toggle_btn").performClick()
         composeRule.onNodeWithTag("profile_secret_id_value").assertTextEquals("•••••••")
     }
+
+    @Test
+    fun `web client id resolver rejects android client id and accepts web client id`(): Unit {
+        val defaultRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(context, "")
+        assertTrue(defaultRes.isSuccess)
+        assertEquals(
+            "767228593249-5u56gcciu0jso4vs53n9tdsrhaocf4tn.apps.googleusercontent.com",
+            defaultRes.getOrNull()
+        )
+
+        val customWeb = "1234567890-customwebclient.apps.googleusercontent.com"
+        val customRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(context, customWeb)
+        assertTrue(customRes.isSuccess)
+        assertEquals(customWeb, customRes.getOrNull())
+
+        val androidClientRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(
+            context,
+            "767228593249-8s2099h60t8fhvr38e5daiivvvm51eo9.apps.googleusercontent.com"
+        )
+        assertTrue(androidClientRes.isFailure)
+        assertTrue(androidClientRes.exceptionOrNull()?.message.orEmpty().contains("Android Client ID"))
+    }
+
+    @Test
+    fun `youtube api parser preserves brand accounts and secondary channels without filtering`(): Unit {
+        val multiJson = """
+            {
+              "items": [
+                {
+                  "id": "UC_MAIN_PERSONAL",
+                  "snippet": {
+                    "title": "Personal Main",
+                    "customUrl": "@personalmain",
+                    "thumbnails": { "medium": { "url": "https://img.example.com/1.png" } }
+                  },
+                  "statistics": { "subscriberCount": "1200" }
+                },
+                {
+                  "id": "UC_BRAND_ESPORTS",
+                  "snippet": {
+                    "title": "Zro Brand Esports",
+                    "customUrl": "@zrobrand",
+                    "thumbnails": { "high": { "url": "https://img.example.com/2.png" } }
+                  },
+                  "statistics": { "subscriberCount": "850000" }
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val channels = YouTubeLiveApiClient.parseChannelsJson(multiJson)
+        assertEquals(2, channels.size)
+        assertEquals("UC_MAIN_PERSONAL", channels[0].channelId)
+        assertEquals("UC_BRAND_ESPORTS", channels[1].channelId)
+        assertEquals("https://img.example.com/2.png", channels[1].thumbnailUrl)
+        assertEquals("850.0K subs", channels[1].subscriberCountText)
+    }
+
+    @Test
+    fun `youtube scopes, api exception formatting, and local-only token persistence behave properly`(): Unit = runBlocking {
+        assertTrue(
+            com.example.youtube.YouTubeAccountManager.OAUTH2_YOUTUBE_SCOPES
+                .contains("https://www.googleapis.com/auth/youtube")
+        )
+        assertTrue(
+            com.example.youtube.YouTubeAccountManager.OAUTH2_YOUTUBE_SCOPES
+                .contains("https://www.googleapis.com/auth/youtube.force-ssl")
+        )
+
+        val devErr = com.google.android.gms.common.api.ApiException(
+            com.google.android.gms.common.api.Status(10)
+        )
+        val formatted = com.example.youtube.YouTubeAccountManager.formatApiExceptionMessage("Sign-In failed", devErr)
+        assertTrue(formatted.contains("10"))
+        assertTrue(formatted.contains("DEVELOPER_ERROR"))
+
+        val store = SettingsStore(context)
+        store.saveYouTubeChannelToken("UC_BRAND_1", "ya29.local_secret_token_abc")
+        assertEquals("ya29.local_secret_token_abc", store.getYouTubeChannelToken("UC_BRAND_1"))
+
+        val backupJson = store.exportBackupPayloadJson()
+        assertFalse("Cloud backup must never export OAuth access tokens", backupJson.contains("ya29.local_secret_token_abc"))
+    }
 }

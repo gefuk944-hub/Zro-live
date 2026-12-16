@@ -493,7 +493,8 @@ data class GeneralSettings(
     val language: String = "English",
     val themeStyle: ZroThemeStyle = ZroThemeStyle.OBSIDIAN,
     val onboardingCompleted: Boolean = false,
-    val guestModeSelected: Boolean = false
+    val guestModeSelected: Boolean = false,
+    val customWebClientId: String = ""
 )
 
 data class ZroAppSettings(

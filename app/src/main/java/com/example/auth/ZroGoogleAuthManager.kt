@@ -69,16 +69,17 @@ class ZroGoogleAuthManager(
     /**
      * Explicit interactive Google Sign-In button using GetSignInWithGoogleOption (1 option per request).
      */
-    suspend fun signInWithGoogle(uiContext: Context): Result<FirebaseUser> {
+    suspend fun signInWithGoogle(
+        uiContext: Context,
+        customWebClientId: String = ""
+    ): Result<FirebaseUser> {
         return try {
             val firebaseAuth = resolveAuth()
                 ?: return Result.failure(IllegalStateException("Firebase Auth is unavailable in this environment."))
             val activity = uiContext.findActivity()
                 ?: return Result.failure(IllegalStateException("Activity context required for Google Sign-In."))
-            val serverClientId = appContext.getString(R.string.default_web_client_id).trim()
-            if (serverClientId.isBlank() || serverClientId.startsWith("YOUR_")) {
-                return Result.failure(IllegalStateException("Google Web Client ID is not configured."))
-            }
+            val serverClientId = resolveWebClientId(appContext, customWebClientId)
+                .getOrElse { return Result.failure(it) }
 
             val option = GetSignInWithGoogleOption.Builder(serverClientId)
                 .build()
@@ -102,11 +103,14 @@ class ZroGoogleAuthManager(
             }
         } catch (e: CancellationException) {
             throw e
-        } catch (_: GetCredentialCancellationException) {
+        } catch (e: GetCredentialCancellationException) {
+            android.util.Log.w(TAG, "Google Credential Manager sign-in dismissed: ${e.message}")
             Result.failure(IllegalStateException("Sign-in cancelled."))
-        } catch (_: NoCredentialException) {
+        } catch (e: NoCredentialException) {
+            android.util.Log.e(TAG, "No Google credential available: ${e.message}", e)
             Result.failure(IllegalStateException("No Google account available on this device."))
         } catch (e: Exception) {
+            android.util.Log.e(TAG, "Google Sign-In failed (${e.javaClass.simpleName}): ${e.message}", e)
             Result.failure(e)
         }
     }
@@ -114,13 +118,15 @@ class ZroGoogleAuthManager(
     /**
      * Optional one-tap / silent returning-user sign-in using GetGoogleIdOption (1 option per request).
      */
-    suspend fun trySilentGoogleSignIn(uiContext: Context): FirebaseUser? {
+    suspend fun trySilentGoogleSignIn(
+        uiContext: Context,
+        customWebClientId: String = ""
+    ): FirebaseUser? {
         val firebaseAuth = resolveAuth() ?: return null
         if (firebaseAuth.currentUser != null) return firebaseAuth.currentUser
         return try {
             val activity = uiContext.findActivity() ?: return null
-            val serverClientId = appContext.getString(R.string.default_web_client_id).trim()
-            if (serverClientId.isBlank()) return null
+            val serverClientId = resolveWebClientId(appContext, customWebClientId).getOrNull() ?: return null
 
             val option = GetGoogleIdOption.Builder()
                 .setFilterByAuthorizedAccounts(true)
@@ -142,7 +148,8 @@ class ZroGoogleAuthManager(
             } else null
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w(TAG, "Silent Google Sign-In skipped: ${e.message}")
             null
         }
     }
@@ -159,6 +166,40 @@ class ZroGoogleAuthManager(
     }
 
     companion object {
+        private const val TAG = "ZroGoogleAuth"
+        private const val KNOWN_ANDROID_CLIENT_ID =
+            "767228593249-8s2099h60t8fhvr38e5daiivvvm51eo9.apps.googleusercontent.com"
+
+        fun resolveWebClientId(context: Context, customWebClientId: String = ""): Result<String> {
+            val custom = customWebClientId.trim()
+            val defaultWebId = runCatching { context.getString(R.string.default_web_client_id).trim() }
+                .getOrDefault("")
+            val resolved = custom.ifBlank { defaultWebId }
+
+            if (resolved.isBlank() || resolved.startsWith("YOUR_")) {
+                val err = IllegalStateException(
+                    "Google Web Application Client ID is missing. Configure default_web_client_id or enter Web Client ID in Settings -> Streaming."
+                )
+                android.util.Log.e(TAG, err.message, err)
+                return Result.failure(err)
+            }
+            if (resolved == KNOWN_ANDROID_CLIENT_ID) {
+                val err = IllegalStateException(
+                    "Invalid OAuth configuration: Android Client ID was supplied instead of Web Application Client ID (causes ApiException 10/12500)."
+                )
+                android.util.Log.e(TAG, err.message, err)
+                return Result.failure(err)
+            }
+            if (!resolved.endsWith(".apps.googleusercontent.com")) {
+                val err = IllegalStateException(
+                    "Invalid Google Web Client ID format. Expected '*.apps.googleusercontent.com'."
+                )
+                android.util.Log.e(TAG, err.message, err)
+                return Result.failure(err)
+            }
+            return Result.success(resolved)
+        }
+
         tailrec fun Context?.findActivity(): Activity? = when (this) {
             is Activity -> this
             is ContextWrapper -> baseContext.findActivity()

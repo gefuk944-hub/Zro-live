@@ -192,6 +192,9 @@ class SettingsStore(private val context: Context) {
         val YT_CHANNELS_JSON = stringPreferencesKey("yt_channels_json")
         val ACTIVE_YT_CHANNEL_ID = stringPreferencesKey("active_yt_channel_id")
         val CHANNEL_CONFIGS_JSON = stringPreferencesKey("channel_configs_json")
+        // Local-only OAuth tokens per channelId (NEVER included in cloud backup exports)
+        val YT_CHANNEL_TOKENS_JSON = stringPreferencesKey("yt_channel_tokens_json")
+        val CUSTOM_WEB_CLIENT_ID = stringPreferencesKey("custom_web_client_id")
     }
 
     val settingsFlow: Flow<ZroAppSettings> = context.zroDataStore.data
@@ -310,7 +313,8 @@ class SettingsStore(private val context: Context) {
                     language = p[Keys.LANGUAGE] ?: "English",
                     themeStyle = ZroThemeStyle.entries.firstOrNull { it.name == p[Keys.THEME_STYLE] } ?: ZroThemeStyle.OBSIDIAN,
                     onboardingCompleted = p[Keys.ONBOARDING_DONE] ?: false,
-                    guestModeSelected = p[Keys.GUEST_MODE_SELECTED] ?: false
+                    guestModeSelected = p[Keys.GUEST_MODE_SELECTED] ?: false,
+                    customWebClientId = p[Keys.CUSTOM_WEB_CLIENT_ID] ?: ""
                 )
             )
         }
@@ -603,6 +607,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.THEME_STYLE] = g.themeStyle.name
             p[Keys.ONBOARDING_DONE] = g.onboardingCompleted
             p[Keys.GUEST_MODE_SELECTED] = g.guestModeSelected
+            p[Keys.CUSTOM_WEB_CLIENT_ID] = g.customWebClientId.trim()
         }
     }
 
@@ -858,6 +863,35 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    val youTubeChannelTokensFlow: Flow<Map<String, String>> = context.zroDataStore.data
+        .catch { emit(androidx.datastore.preferences.core.emptyPreferences()) }
+        .map { p -> parseYouTubeChannelTokens(p[Keys.YT_CHANNEL_TOKENS_JSON]) }
+
+    suspend fun saveYouTubeChannelToken(channelId: String, accessToken: String) {
+        if (channelId.isBlank() || accessToken.isBlank()) return
+        context.zroDataStore.edit { p ->
+            val map = parseYouTubeChannelTokens(p[Keys.YT_CHANNEL_TOKENS_JSON]).toMutableMap()
+            map[channelId] = accessToken
+            p[Keys.YT_CHANNEL_TOKENS_JSON] = serializeYouTubeChannelTokens(map)
+        }
+    }
+
+    suspend fun getYouTubeChannelToken(channelId: String): String? {
+        if (channelId.isBlank()) return null
+        val prefs = context.zroDataStore.data.first()
+        return parseYouTubeChannelTokens(prefs[Keys.YT_CHANNEL_TOKENS_JSON])[channelId]?.takeIf { it.isNotBlank() }
+    }
+
+    suspend fun removeYouTubeChannelToken(channelId: String) {
+        if (channelId.isBlank()) return
+        context.zroDataStore.edit { p ->
+            val map = parseYouTubeChannelTokens(p[Keys.YT_CHANNEL_TOKENS_JSON]).toMutableMap()
+            if (map.remove(channelId) != null) {
+                p[Keys.YT_CHANNEL_TOKENS_JSON] = serializeYouTubeChannelTokens(map)
+            }
+        }
+    }
+
     suspend fun removeYouTubeChannel(channelId: String) {
         context.zroDataStore.edit { p ->
             val channels = parseYouTubeChannels(p[Keys.YT_CHANNELS_JSON])
@@ -866,6 +900,9 @@ class SettingsStore(private val context: Context) {
             val configs = parseChannelConfigs(p[Keys.CHANNEL_CONFIGS_JSON]).toMutableMap()
             configs.remove(channelId)
             p[Keys.CHANNEL_CONFIGS_JSON] = serializeChannelConfigs(configs)
+            val tokens = parseYouTubeChannelTokens(p[Keys.YT_CHANNEL_TOKENS_JSON]).toMutableMap()
+            tokens.remove(channelId)
+            p[Keys.YT_CHANNEL_TOKENS_JSON] = serializeYouTubeChannelTokens(tokens)
             if (p[Keys.ACTIVE_YT_CHANNEL_ID] == channelId) {
                 p[Keys.ACTIVE_YT_CHANNEL_ID] = channels.firstOrNull()?.channelId ?: ""
             }
@@ -962,6 +999,9 @@ class SettingsStore(private val context: Context) {
         val generalObj = JSONObject().apply {
             put("language", settings.general.language)
             put("themeStyle", settings.general.themeStyle.name)
+            if (settings.general.customWebClientId.isNotBlank()) {
+                put("customWebClientId", settings.general.customWebClientId)
+            }
         }
         root.put("general", generalObj)
 
@@ -1061,6 +1101,9 @@ class SettingsStore(private val context: Context) {
                 root.optJSONObject("general")?.let { g ->
                     p[Keys.LANGUAGE] = g.optString("language", "English")
                     p[Keys.THEME_STYLE] = g.optString("themeStyle", ZroThemeStyle.OBSIDIAN.name)
+                    g.optString("customWebClientId", "").trim().takeIf { it.isNotBlank() }?.let {
+                        p[Keys.CUSTOM_WEB_CLIENT_ID] = it
+                    }
                 }
 
                 root.optString("workspaceLandscape", "").takeIf { it.isNotBlank() }?.let {
@@ -1183,5 +1226,32 @@ class SettingsStore(private val context: Context) {
             )
         }
         return arr.toString()
+    }
+
+    private fun parseYouTubeChannelTokens(raw: String?): Map<String, String> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val map = LinkedHashMap<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val cid = keys.next()
+                val token = obj.optString(cid, "").trim()
+                if (cid.isNotBlank() && token.isNotBlank()) {
+                    map[cid] = token
+                }
+            }
+            map
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun serializeYouTubeChannelTokens(tokens: Map<String, String>): String {
+        val obj = JSONObject()
+        tokens.forEach { (cid, tok) ->
+            if (cid.isNotBlank() && tok.isNotBlank()) {
+                obj.put(cid, tok)
+            }
+        }
+        return obj.toString()
     }
 }

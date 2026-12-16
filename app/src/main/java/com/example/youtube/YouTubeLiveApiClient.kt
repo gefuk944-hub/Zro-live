@@ -38,22 +38,49 @@ class YouTubeLiveApiClient(
 ) {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    suspend fun fetchOwnedChannel(accessToken: String): Result<YouTubeChannelProfile> =
+    suspend fun fetchOwnedChannels(accessToken: String): Result<List<YouTubeChannelProfile>> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val req = Request.Builder()
-                    .url("https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true")
-                    .header("Authorization", "Bearer $accessToken")
-                    .get()
-                    .build()
-                httpClient.newCall(req).execute().use { resp ->
-                    val body = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) {
-                        throw IllegalStateException(extractApiError(body, "Failed to fetch YouTube channel (HTTP ${resp.code})."))
+                val collected = ArrayList<YouTubeChannelProfile>()
+                var nextPageToken: String? = null
+                var pageGuard = 0
+                do {
+                    val urlBuilder = StringBuilder(
+                        "https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics&mine=true&maxResults=50"
+                    )
+                    if (!nextPageToken.isNullOrBlank()) {
+                        urlBuilder.append("&pageToken=")
+                            .append(java.net.URLEncoder.encode(nextPageToken, "UTF-8"))
                     }
-                    parseChannelJson(body)
+                    val req = Request.Builder()
+                        .url(urlBuilder.toString())
+                        .header("Authorization", "Bearer $accessToken")
+                        .get()
+                        .build()
+                    httpClient.newCall(req).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        if (!resp.isSuccessful) {
+                            throw IllegalStateException(
+                                extractApiError(body, "Failed to fetch YouTube channel (HTTP ${resp.code}).")
+                            )
+                        }
+                        collected.addAll(parseChannelsJson(body))
+                        nextPageToken = JSONObject(body).optString("nextPageToken", "").takeIf { it.isNotBlank() }
+                    }
+                    pageGuard++
+                } while (nextPageToken != null && pageGuard < 5)
+
+                if (collected.isEmpty()) {
+                    throw IllegalStateException("This Google account has no YouTube channel created.")
                 }
+                collected.distinctBy { it.channelId }
             }
+        }
+
+    suspend fun fetchOwnedChannel(accessToken: String): Result<YouTubeChannelProfile> =
+        fetchOwnedChannels(accessToken).mapCatching { list ->
+            list.firstOrNull()
+                ?: throw IllegalStateException("This Google account has no YouTube channel created.")
         }
 
     suspend fun autoSetupLiveStream(
@@ -174,35 +201,49 @@ class YouTubeLiveApiClient(
     }
 
     companion object {
-        fun parseChannelJson(rawJson: String): YouTubeChannelProfile {
+        fun parseChannelsJson(rawJson: String): List<YouTubeChannelProfile> {
             val root = JSONObject(rawJson)
             val items = root.optJSONArray("items")
                 ?: throw IllegalStateException("No YouTube channel found on this Google account.")
             if (items.length() == 0) {
                 throw IllegalStateException("This Google account has no YouTube channel created.")
             }
-            val item = items.getJSONObject(0)
-            val id = item.optString("id", "").trim()
-            if (id.isBlank()) throw IllegalStateException("YouTube channel ID missing.")
-            val snippet = item.optJSONObject("snippet")
-            val title = snippet?.optString("title", "YouTube Channel")?.ifBlank { "YouTube Channel" } ?: "YouTube Channel"
-            val handle = snippet?.optString("customUrl", "").orEmpty()
-            val thumbs = snippet?.optJSONObject("thumbnails")
-            val thumbUrl = thumbs?.optJSONObject("medium")?.optString("url", "")
-                ?: thumbs?.optJSONObject("default")?.optString("url", "")
-                ?: ""
-            val stats = item.optJSONObject("statistics")
-            val subsRaw = stats?.optString("subscriberCount", "").orEmpty()
-            val subText = formatSubCount(subsRaw)
-            return YouTubeChannelProfile(
-                channelId = id,
-                channelTitle = title,
-                channelHandle = handle,
-                thumbnailUrl = thumbUrl,
-                subscriberCountText = subText,
-                connectedEpochMs = System.currentTimeMillis()
-            )
+            val result = ArrayList<YouTubeChannelProfile>(items.length())
+            val nowMs = System.currentTimeMillis()
+            for (i in 0 until items.length()) {
+                val item = items.getJSONObject(i)
+                val id = item.optString("id", "").trim()
+                if (id.isBlank()) continue
+                val snippet = item.optJSONObject("snippet")
+                val title = snippet?.optString("title", "YouTube Channel")?.ifBlank { "YouTube Channel" } ?: "YouTube Channel"
+                val handle = snippet?.optString("customUrl", "").orEmpty()
+                val thumbs = snippet?.optJSONObject("thumbnails")
+                val thumbUrl = thumbs?.optJSONObject("high")?.optString("url", "")?.takeIf { it.isNotBlank() }
+                    ?: thumbs?.optJSONObject("medium")?.optString("url", "")?.takeIf { it.isNotBlank() }
+                    ?: thumbs?.optJSONObject("default")?.optString("url", "")?.takeIf { it.isNotBlank() }
+                    ?: ""
+                val stats = item.optJSONObject("statistics")
+                val subsRaw = stats?.optString("subscriberCount", "").orEmpty()
+                val subText = formatSubCount(subsRaw)
+                result.add(
+                    YouTubeChannelProfile(
+                        channelId = id,
+                        channelTitle = title,
+                        channelHandle = handle,
+                        thumbnailUrl = thumbUrl,
+                        subscriberCountText = subText,
+                        connectedEpochMs = nowMs
+                    )
+                )
+            }
+            if (result.isEmpty()) {
+                throw IllegalStateException("YouTube channel ID missing in API response.")
+            }
+            return result
         }
+
+        fun parseChannelJson(rawJson: String): YouTubeChannelProfile =
+            parseChannelsJson(rawJson).first()
 
         fun parseBroadcastId(rawJson: String): String {
             val root = JSONObject(rawJson)
