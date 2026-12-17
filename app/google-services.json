@@ -1,0 +1,113 @@
+{
+  "project_info": {
+    "project_number": "74001634963",
+    "project_id": "zro-2978e",
+    "storage_bucket": "zro-2978e.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:74001634963:android:2240d66a7ce77a16275f66",
+        "android_client_info": {
+          "package_name": "com.aistudio.zrolive.kxrvqm"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "74001634963-1si2e05lhldsb83aiephlia51fiumn4p.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.zrolive.kxrvqm",
+            "certificate_hash": "d9cf38d759ca713cde2a762f7ad4e5972d720c9e"
+          }
+        },
+        {
+          "client_id": "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBir4ZzvKq1ggZMTK55DCre37zS2BMCles"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:74001634963:android:b6c7138e114c4ee0275f66",
+        "android_client_info": {
+          "package_name": "com.aistudio.zrolive.kxrvqn"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "74001634963-4vscf263o7r0nnd4k56v12tuedefq0j8.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.aistudio.zrolive.kxrvqn",
+            "certificate_hash": "36725f619ee8aaa1a258d47ece0fdd6e7a93b573"
+          }
+        },
+        {
+          "client_id": "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBir4ZzvKq1ggZMTK55DCre37zS2BMCles"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    },
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:74001634963:android:077a4b963396fe60275f66",
+        "android_client_info": {
+          "package_name": "zrolive.com"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBir4ZzvKq1ggZMTK55DCre37zS2BMCles"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
