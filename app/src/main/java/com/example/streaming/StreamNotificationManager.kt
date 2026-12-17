@@ -156,13 +156,13 @@ class StreamNotificationManager(private val context: Context) {
             telemetry.state == StreamLifecycleState.LIVE ->
                 "LIVE • $timer • $tempLabel"
             telemetry.state == StreamLifecycleState.SENDING_VIDEO ->
-                "SENDING VIDEO • $tempLabel"
+                "SENDING VIDEO • $timer • $tempLabel"
             telemetry.state == StreamLifecycleState.CONNECTED ->
                 "CONNECTED — Starting Encoder • $tempLabel"
             telemetry.state == StreamLifecycleState.PAUSED ->
                 "PAUSED • $timer • $tempLabel"
             telemetry.state == StreamLifecycleState.RECONNECTING ->
-                "RECONNECTING (${telemetry.reconnectAttempt}/4) • $tempLabel"
+                "RECONNECTING (${telemetry.reconnectAttempt}/4) • $timer • $tempLabel"
             telemetry.state == StreamLifecycleState.CONNECTING ->
                 "Connecting to Stream Server…"
             telemetry.state == StreamLifecycleState.READY ->

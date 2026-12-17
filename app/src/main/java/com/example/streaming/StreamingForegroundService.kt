@@ -32,6 +32,7 @@ import android.graphics.Rect
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.net.wifi.WifiManager
@@ -171,6 +172,7 @@ class StreamingForegroundService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainLooperHandler = Handler(Looper.getMainLooper())
     private lateinit var streamingEngine: ZroStreamingEngine
     private lateinit var notifManager: StreamNotificationManager
     private lateinit var telemetryMonitor: DeviceTelemetryMonitor
@@ -631,10 +633,15 @@ class StreamingForegroundService : Service() {
         activeSessionTitle = settings.streamTitle
         activeSessionVisibility = settings.visibility.name
         activeSessionResolutionLabel = settings.resolution.shortLabel
-        activeSessionFps = when {
-            settings.resolution == com.example.data.model.VideoResolution.P2160 -> settings.fps.coerceIn(15, 60)
-            devSnapshot.isOverheating -> minOf(settings.fps, 60).coerceAtLeast(30)
-            else -> settings.fps.coerceIn(15, 90)
+        val clampedFps = ZroStreamingEngine.clampTargetFpsForResolution(
+            width = settings.resolution.width,
+            height = settings.resolution.height,
+            requestedFps = settings.fps
+        )
+        activeSessionFps = if (devSnapshot.isOverheating) {
+            minOf(clampedFps, 60).coerceAtLeast(30)
+        } else {
+            clampedFps
         }
         activeBitrateKbps = effectiveInitialBitrate
         activeStereoAudio = ZroStreamCoordinator.currentAudioSettings.stereoOutput
@@ -782,6 +789,8 @@ class StreamingForegroundService : Service() {
                 val (width, height) = resolveDimensions(settings.resolution.width, settings.resolution.height, settings.effectiveOrientation())
                 activeStreamWidth = width
                 activeStreamHeight = height
+                activeSessionFps = ZroStreamingEngine.clampTargetFpsForResolution(width, height, activeSessionFps)
+                publisher.configureTargetFps(activeSessionFps)
 
                 ZroStreamCoordinator.updateTelemetry {
                     it.copy(
@@ -1125,14 +1134,18 @@ class StreamingForegroundService : Service() {
         liveTimerJob = serviceScope.launch {
             var tickCount = 0
             while (isActive && isStreaming.get()) {
-                val snap = StreamStateManager.tick(SystemClock.elapsedRealtime())
-                ZroStreamCoordinator.updateTelemetry { prev ->
-                    if (prev.durationSec == snap.elapsedSeconds) prev else prev.copy(durationSec = snap.elapsedSeconds)
-                }
-                tickCount++
-                // Update persistent notification smoothly every 1s (every 2x 500ms ticks)
-                if (tickCount % 2 == 0) {
-                    refreshNotification()
+                try {
+                    val snap = StreamStateManager.tick(SystemClock.elapsedRealtime())
+                    ZroStreamCoordinator.updateTelemetry { prev ->
+                        if (prev.durationSec == snap.elapsedSeconds) prev else prev.copy(durationSec = snap.elapsedSeconds)
+                    }
+                    tickCount++
+                    // Update persistent notification smoothly every 1s (every 2x 500ms ticks)
+                    if (tickCount % 2 == 0) {
+                        refreshNotification()
+                    }
+                } catch (_: Throwable) {
+                    // Never allow a transient UI/notification error to halt the monotonic live timer
                 }
                 delay(StreamStateManager.TIMER_TICK_INTERVAL_MS)
             }
@@ -1178,6 +1191,7 @@ class StreamingForegroundService : Service() {
             )
             val glReady = compositor.initialize(primarySurface, glHandler)
             if (glReady) {
+                compositor.thermalMitigationActive = thermalFpsThrottledFlag || ZroStreamCoordinator.currentPerfSettings.lowRamMode
                 glCompositor = compositor
                 val vdSurface = compositor.virtualDisplaySurface
                 if (projection != null && vdSurface != null) {
@@ -1228,12 +1242,18 @@ class StreamingForegroundService : Service() {
                         }
 
                         nextFrameDeadlineNs += frameIntervalNs
-                        val nowAfter = System.nanoTime()
-                        if (nextFrameDeadlineNs < nowAfter - frameIntervalNs) {
-                            nextFrameDeadlineNs = nowAfter + frameIntervalNs
+                        val nowAfterNs = System.nanoTime()
+                        if (nextFrameDeadlineNs < nowAfterNs - frameIntervalNs) {
+                            nextFrameDeadlineNs = nowAfterNs + frameIntervalNs
                         }
-                        val delayMs = ((nextFrameDeadlineNs - nowAfter) / 1_000_000L).coerceIn(1L, 100L)
-                        glHandler.postDelayed(this, delayMs)
+                        val remainingNs = (nextFrameDeadlineNs - nowAfterNs).coerceIn(0L, 100_000_000L)
+                        val remainingMs = remainingNs / 1_000_000L
+                        if (remainingMs <= 0L) {
+                            glHandler.post(this)
+                        } else {
+                            val targetUptimeMs = SystemClock.uptimeMillis() + remainingMs
+                            glHandler.postAtTime(this, targetUptimeMs)
+                        }
                     }
                 }
                 glHandler.post(renderTick)
@@ -1341,12 +1361,16 @@ class StreamingForegroundService : Service() {
         glRenderThread = null
         val comp = glCompositor
         glCompositor = null
-        if (thread != null && thread.isAlive) {
+        val threadLooper = thread?.looper
+        if (thread != null && thread.isAlive && threadLooper != null) {
             runCatching {
-                Handler(thread.looper).post {
+                Handler(threadLooper).post {
                     runCatching { comp?.release() }
                     runCatching { thread.quitSafely() }
                 }
+            }.onFailure {
+                runCatching { comp?.release() }
+                runCatching { thread.quitSafely() }
             }
         } else {
             runCatching { comp?.release() }
@@ -1624,6 +1648,8 @@ class StreamingForegroundService : Service() {
                 if (fpsChanged) {
                     activeSessionFps = nextFps
                     thermalFpsThrottledFlag = nextFps < baseSessionFps
+                    rtmpPublisher?.configureTargetFps(activeSessionFps)
+                    glCompositor?.thermalMitigationActive = thermalFpsThrottledFlag || perf.lowRamMode
                     ZroStreamCoordinator.updateTelemetry { prev ->
                         prev.copy(
                             targetFps = activeSessionFps,
@@ -1660,12 +1686,20 @@ class StreamingForegroundService : Service() {
         silentAudioFallbackJob?.cancel()
         silentAudioFallbackJob = serviceScope.launch {
             val frameBytes = ByteArray(ZroAudioEngine.FRAME_SAMPLES * if (stereo) 4 else 2)
-            val frameDurationMs = (ZroAudioEngine.FRAME_SAMPLES * 1000L) / ZroAudioEngine.SAMPLE_RATE
+            val frameDurationUs = (ZroAudioEngine.FRAME_SAMPLES * 1_000_000L) / ZroAudioEngine.SAMPLE_RATE
+            val frameDurationMs = (frameDurationUs / 1000L).coerceAtLeast(20L)
+            var nextPtsUs = System.nanoTime() / 1000L
             while (isActive) {
-                if (isStreaming.get() && !isPaused.get()) {
-                    feedPcmToAacEncoder(frameBytes, frameBytes.size, System.nanoTime() / 1000L)
+                val nowUs = System.nanoTime() / 1000L
+                if (kotlin.math.abs(nowUs - nextPtsUs) > 120_000L) {
+                    nextPtsUs = nowUs
                 }
-                delay(frameDurationMs.coerceAtLeast(20L))
+                if (isStreaming.get() && !isPaused.get()) {
+                    feedPcmToAacEncoder(frameBytes, frameBytes.size, nextPtsUs)
+                }
+                nextPtsUs += frameDurationUs
+                val sleepMs = ((nextPtsUs - (System.nanoTime() / 1000L)) / 1000L).coerceIn(10L, frameDurationMs + 8L)
+                delay(sleepMs)
             }
         }
     }
@@ -1988,8 +2022,10 @@ class StreamingForegroundService : Service() {
                                 activeSessionFps = desiredFpsCap
                                 thermalFpsThrottledFlag = true
                                 thermalStepApplied = true
+                                rtmpPublisher?.configureTargetFps(activeSessionFps)
                             }
                         }
+                        glCompositor?.thermalMitigationActive = true
                     } else {
                         // Restore thermal FPS step-down once device cools safely below (threshold - 2°C)
                         if (thermalFpsThrottledFlag &&
@@ -1997,7 +2033,9 @@ class StreamingForegroundService : Service() {
                         ) {
                             activeSessionFps = baseSessionFps
                             thermalFpsThrottledFlag = false
+                            rtmpPublisher?.configureTargetFps(activeSessionFps)
                         }
+                        glCompositor?.thermalMitigationActive = thermalFpsThrottledFlag || perf.lowRamMode
                         if (streamCfg.adaptiveBitrate && recentDrops >= 4 && activeBitrateKbps > 1000) {
                             val stepped = (activeBitrateKbps * 0.85f).toInt().coerceAtLeast(1000)
                             applyDynamicVideoBitrate(stepped)
@@ -2460,25 +2498,27 @@ class StreamingForegroundService : Service() {
                 runCatching { stopSelf() }
             }
         }
-        if (::streamingEngine.isInitialized) {
-            streamingEngine.postOnMainThread(finishServiceLifecycle)
-        } else {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             finishServiceLifecycle()
+        } else {
+            mainLooperHandler.post(finishServiceLifecycle)
         }
     }
 
     private fun refreshNotification() {
         val update = {
-            notifManager.updateNotification(
-                telemetry = ZroStreamCoordinator.telemetry.value,
-                micMuted = !ZroStreamCoordinator.currentAudioSettings.micEnabled,
-                voiceRoomName = ZroStreamCoordinator.activeVoiceRoomName.value
-            )
+            if (::notifManager.isInitialized) {
+                notifManager.updateNotification(
+                    telemetry = ZroStreamCoordinator.telemetry.value,
+                    micMuted = !ZroStreamCoordinator.currentAudioSettings.micEnabled,
+                    voiceRoomName = ZroStreamCoordinator.activeVoiceRoomName.value
+                )
+            }
         }
-        if (::streamingEngine.isInitialized) {
-            streamingEngine.postOnMainThread(update)
-        } else {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             update()
+        } else {
+            mainLooperHandler.post(update)
         }
     }
 

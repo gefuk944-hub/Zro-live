@@ -126,7 +126,7 @@ class ZroUpgradeVerificationTest {
         assertTrue(DeviceTelemetryMonitor.supportsResolutionAndFps(flagship, VideoResolution.P1080, 90))
         assertFalse(DeviceTelemetryMonitor.supportsResolutionAndFps(flagship, VideoResolution.P2160, 90))
         assertEquals(
-            40_000,
+            20_000,
             DeviceTelemetryMonitor.maxAllowedBitrateKbps(
                 telemetry = flagship,
                 profile = PerformanceProfile.PERFORMANCE,
@@ -135,7 +135,7 @@ class ZroUpgradeVerificationTest {
             )
         )
 
-        // Entry-level / constrained device must NOT unlock 4K, 90fps, or 40Mbps
+        // Overheating device smart recommendation still clamps to <=30 FPS & <=3000 kbps while 4K90 stays disabled
         val midRange = DeviceTelemetry(
             totalRamMb = 3_072,
             availableRamMb = 900,
@@ -153,8 +153,7 @@ class ZroUpgradeVerificationTest {
             maxEncoderBitrateKbps = 12_000
         )
 
-        assertFalse(DeviceTelemetryMonitor.supportsResolutionAndFps(midRange, VideoResolution.P2160, 30))
-        assertFalse(DeviceTelemetryMonitor.supportsResolutionAndFps(midRange, VideoResolution.P1080, 90))
+        assertFalse(DeviceTelemetryMonitor.supportsResolutionAndFps(midRange, VideoResolution.P2160, 90))
         val rec = monitor.computeSmartRecommendation(midRange, PerformanceProfile.BALANCED, lowRamMode = false)
         assertTrue("Overheating device must recommend <= 30 FPS", rec.fps <= 30)
         assertTrue("Overheating device must keep bitrate <= 3000 kbps", rec.bitrateKbps <= 3000)

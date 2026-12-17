@@ -91,6 +91,7 @@ class GlLiveStreamCompositor(
             uniform vec4 uCropRect;
             uniform float uAlpha;
             uniform vec2 uTexelSize;
+            uniform float uSharpenStrength;
             varying vec2 vTexCoord;
             void main() {
                 vec2 uv = clamp(vTexCoord, vec2(0.0), vec2(1.0));
@@ -101,15 +102,19 @@ class GlLiveStreamCompositor(
                     uCropRect.y + uv.y * visH
                 );
                 vec4 center = texture2D(uTexture, croppedUv);
-                vec2 stepUv = uTexelSize * vec2(visW, visH);
-                vec3 blur = (
-                    texture2D(uTexture, clamp(croppedUv + vec2(stepUv.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
-                    texture2D(uTexture, clamp(croppedUv - vec2(stepUv.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
-                    texture2D(uTexture, clamp(croppedUv + vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb +
-                    texture2D(uTexture, clamp(croppedUv - vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb
-                ) * 0.25;
-                vec3 crispRgb = clamp(center.rgb + (center.rgb - blur) * 0.16, 0.0, 1.0);
-                gl_FragColor = vec4(crispRgb, center.a * uAlpha);
+                if (uSharpenStrength > 0.001) {
+                    vec2 stepUv = uTexelSize * vec2(visW, visH);
+                    vec3 blur = (
+                        texture2D(uTexture, clamp(croppedUv + vec2(stepUv.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
+                        texture2D(uTexture, clamp(croppedUv - vec2(stepUv.x, 0.0), vec2(0.0), vec2(1.0))).rgb +
+                        texture2D(uTexture, clamp(croppedUv + vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb +
+                        texture2D(uTexture, clamp(croppedUv - vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb
+                    ) * 0.25;
+                    vec3 crispRgb = clamp(center.rgb + (center.rgb - blur) * uSharpenStrength, 0.0, 1.0);
+                    gl_FragColor = vec4(crispRgb, center.a * uAlpha);
+                } else {
+                    gl_FragColor = vec4(center.rgb, center.a * uAlpha);
+                }
             }
         """
 
@@ -256,12 +261,21 @@ class GlLiveStreamCompositor(
     private var oesCropLoc = -1
     private var oesAlphaLoc = -1
     private var oesSamplerLoc = -1
+    private var oesTexelSizeLoc = -1
+    private var oesSharpenStrengthLoc = -1
+
+    @Volatile var thermalMitigationActive: Boolean = false
+    private val isLowEndDevice: Boolean = WebLayerManager.isLowEndDevice(context)
 
     private var overlayProgram = 0
     private var overlayPosLoc = -1
     private var floatingPreviewLastCaptureMs = 0L
     private var floatingPreviewReadBuf: ByteBuffer? = null
-    private var floatingPreviewFullBitmap: Bitmap? = null
+    private var floatingThumbFboId = 0
+    private var floatingThumbTexId = 0
+    private var floatingThumbFboW = 0
+    private var floatingThumbFboH = 0
+    private var floatingThumbRawBitmap: Bitmap? = null
     // Pre-allocated double-buffered thumbnail bitmaps + Canvas + Matrix (ZERO per-frame allocations)
     private val floatingThumbBuffers = arrayOfNulls<Bitmap>(2)
     private val floatingThumbCanvases = arrayOfNulls<Canvas>(2)
@@ -276,7 +290,6 @@ class GlLiveStreamCompositor(
     private var overlaySimLoc = -1
     private var overlaySmoothLoc = -1
     private var overlaySpillLoc = -1
-    private var oesTexelSizeLoc = -1
     private var overlayIsLumaLoc = -1
     private var overlayAlphaLoc = -1
 
@@ -502,19 +515,32 @@ class GlLiveStreamCompositor(
         return sceneCanvas
     }
 
+    private fun hasAnimatedCanvasWidgets(layers: List<SceneLayer>): Boolean {
+        for (i in 0 until layers.size) {
+            val l = layers[i]
+            if (l.visible && l.type == LayerSourceType.AUDIO_VISUALIZER) return true
+        }
+        return false
+    }
+
     private fun drawFullSceneViaCanvas(
         workspace: StudioWorkspaceState,
         remoteGameplayBitmap: Bitmap?,
         nowElapsedMs: Long
     ) {
         val chatMessages = ZroStreamCoordinator.liveChatMessages.value
+        val activeLayers = workspace.activeScene.layers
+        val hasAnimated = hasAnimatedCanvasWidgets(activeLayers)
         val sig = (workspace.activeSceneSlot.ordinal * 31) +
-            workspace.activeScene.layers.hashCode() +
+            activeLayers.hashCode() +
             (if (workspace.brbActive) 7919 else 0) +
-            (chatMessages.size * 17)
+            (chatMessages.size * 17) +
+            (chatMessages.lastOrNull()?.id?.hashCode() ?: 0) +
+            (if (remoteGameplayBitmap != null) System.identityHashCode(remoteGameplayBitmap) else 0)
+        val refreshIntervalMs = if (isLowEndDevice || thermalMitigationActive) 450L else 280L
         val needsUpload = !sceneCanvasUploaded ||
             sig != lastSceneCanvasSignature ||
-            (nowElapsedMs - lastSceneCanvasUploadMs) >= 350L
+            (hasAnimated && (nowElapsedMs - lastSceneCanvasUploadMs) >= refreshIntervalMs)
         if (needsUpload) {
             val canvas = ensureSceneCanvasBuffer()
             val bmp = sceneCanvasBitmap
@@ -528,7 +554,7 @@ class GlLiveStreamCompositor(
                     privacyShieldActive = false,
                     forceVerticalSceneOverride = false
                 )
-                uploadBitmapToTexture(sceneCanvasTextureId, bmp)
+                uploadBitmapToTexture(sceneCanvasTextureId, bmp, generateMipmaps = false)
                 sceneCanvasUploaded = true
                 lastSceneCanvasSignature = sig
                 lastSceneCanvasUploadMs = nowElapsedMs
@@ -561,9 +587,11 @@ class GlLiveStreamCompositor(
     ) {
         val layers = workspace.activeScene.layers
         var hasWidget = false
+        var hasAnimated = false
         for (i in 0 until layers.size) {
             val l = layers[i]
             if (!l.visible) continue
+            if (l.type == LayerSourceType.AUDIO_VISUALIZER) hasAnimated = true
             if (l.type != LayerSourceType.GAMEPLAY_SCREEN &&
                 l.type != LayerSourceType.BROWSER_WEB &&
                 l.type != LayerSourceType.IMAGE &&
@@ -571,7 +599,6 @@ class GlLiveStreamCompositor(
                 l.type != LayerSourceType.BACKGROUND
             ) {
                 hasWidget = true
-                break
             }
         }
         if (!hasWidget) return
@@ -579,10 +606,12 @@ class GlLiveStreamCompositor(
         val sig = (workspace.activeSceneSlot.ordinal * 31) +
             layers.hashCode() +
             (if (workspace.overlaysGlobalVisible) 131 else 0) +
-            (chatMessages.size * 17)
+            (chatMessages.size * 17) +
+            (chatMessages.lastOrNull()?.id?.hashCode() ?: 0)
+        val refreshIntervalMs = if (isLowEndDevice || thermalMitigationActive) 500L else 300L
         val needsUpload = !sceneCanvasUploaded ||
             sig != lastSceneCanvasSignature ||
-            (nowElapsedMs - lastSceneCanvasUploadMs) >= 400L
+            (hasAnimated && (nowElapsedMs - lastSceneCanvasUploadMs) >= refreshIntervalMs)
         if (needsUpload) {
             val canvas = ensureSceneCanvasBuffer()
             val bmp = sceneCanvasBitmap
@@ -594,7 +623,7 @@ class GlLiveStreamCompositor(
                     chatMessages = chatMessages
                 )
                 if (drewAny) {
-                    uploadBitmapToTexture(sceneCanvasTextureId, bmp)
+                    uploadBitmapToTexture(sceneCanvasTextureId, bmp, generateMipmaps = false)
                     sceneCanvasUploaded = true
                     lastSceneCanvasSignature = sig
                     lastSceneCanvasUploadMs = nowElapsedMs
@@ -677,7 +706,7 @@ class GlLiveStreamCompositor(
                 (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
             ) {
                 floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail()
+                captureFloatingPreviewThumbnail(privacyShieldActive = true)
             }
             val submitted = submitFrame(presentationTimeNs)
             renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
@@ -708,7 +737,7 @@ class GlLiveStreamCompositor(
                 (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
             ) {
                 floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail()
+                captureFloatingPreviewThumbnail(privacyShieldActive = false)
             }
             val submitted = submitFrame(presentationTimeNs)
             renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
@@ -761,12 +790,12 @@ class GlLiveStreamCompositor(
         drawScreen1CanvasWidgetsIfNeeded(workspace, nowElapsedMs)
 
         // 6. Optional lightweight 4 FPS thumbnail ONLY when Floating Icon Live Preview panel is open
-        if (ZroStreamCoordinator.floatingPreviewActive.value &&
-            (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
-        ) {
-            floatingPreviewLastCaptureMs = nowElapsedMs
-            captureFloatingPreviewThumbnail()
-        }
+            if (ZroStreamCoordinator.floatingPreviewActive.value &&
+                (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
+            ) {
+                floatingPreviewLastCaptureMs = nowElapsedMs
+                captureFloatingPreviewThumbnail(privacyShieldActive = false)
+            }
 
         val submitted = submitFrame(presentationTimeNs)
         renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
@@ -775,8 +804,8 @@ class GlLiveStreamCompositor(
 
     /**
      * Zero-copy shared OpenGL ES rendering directly to the in-app `Live Studio Preview` TextureView
-     * Surface (throttled cleanly to 30 FPS with zero Bitmap allocations and zero recursive lag).
-     * Automatically releases the secondary EGLSurface when the app moves to background (0ms GPU cost while gaming).
+     * Surface (throttled cleanly to 30 FPS or 15 FPS when thermal-throttled, with zero Bitmap allocs).
+     * Automatically releases the secondary EGLSurface when detached (0ms GPU cost while gaming).
      */
     private fun renderToInAppPreviewSurfaceIfAttached(nowElapsedMs: Long) {
         val target = ZroStreamCoordinator.liveStudioPreviewTarget.get()
@@ -784,12 +813,13 @@ class GlLiveStreamCompositor(
             destroyPreviewEglSurface()
             return
         }
-        // Keep touch scrolling locked at 120fps by skipping in-app preview redraws while scrolling;
+        // Keep touch scrolling locked smooth by skipping in-app preview redraws while scrolling;
         // RTMP MediaCodec encoding is completely unaffected and keeps running at full FPS.
         if (ZroStreamCoordinator.uiScrollInProgress.get()) {
             return
         }
-        if ((nowElapsedMs - previewLastSwapMs) < IN_APP_PREVIEW_MIN_INTERVAL_MS) {
+        val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 66L else IN_APP_PREVIEW_MIN_INTERVAL_MS
+        if ((nowElapsedMs - previewLastSwapMs) < minIntervalMs) {
             return
         }
         val cfg = eglConfig ?: return
@@ -857,30 +887,122 @@ class GlLiveStreamCompositor(
         boundPreviewSurface = null
     }
 
-    private fun captureFloatingPreviewThumbnail() {
+    private fun ensureFloatingThumbFbo(thumbW: Int, thumbH: Int): Boolean {
+        if (floatingThumbFboId != 0 && floatingThumbFboW == thumbW && floatingThumbFboH == thumbH) {
+            return true
+        }
+        destroyFloatingThumbFbo()
+        val ids = IntArray(1)
+        GLES20.glGenFramebuffers(1, ids, 0)
+        val fboId = ids[0]
+        GLES20.glGenTextures(1, ids, 0)
+        val texId = ids[0]
+        if (fboId == 0 || texId == 0) return false
+
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, thumbW, thumbH, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+        )
+
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, texId, 0
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
+            GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
+            return false
+        }
+        floatingThumbFboId = fboId
+        floatingThumbTexId = texId
+        floatingThumbFboW = thumbW
+        floatingThumbFboH = thumbH
+        return true
+    }
+
+    private fun destroyFloatingThumbFbo() {
+        if (floatingThumbFboId != 0) {
+            runCatching { GLES20.glDeleteFramebuffers(1, intArrayOf(floatingThumbFboId), 0) }
+            floatingThumbFboId = 0
+        }
+        if (floatingThumbTexId != 0) {
+            runCatching { GLES20.glDeleteTextures(1, intArrayOf(floatingThumbTexId), 0) }
+            floatingThumbTexId = 0
+        }
+        floatingThumbFboW = 0
+        floatingThumbFboH = 0
+    }
+
+    /**
+     * Captures a tiny 320x180 (230 KB) GPU-downscaled preview thumbnail via a dedicated FBO,
+     * completely eliminating 4K/1080p full-framebuffer glReadPixels stalls & 33 MB allocations.
+     */
+    private fun captureFloatingPreviewThumbnail(privacyShieldActive: Boolean) {
+        val w = outputWidth
+        val h = outputHeight
+        if (w <= 0 || h <= 0) return
+        val thumbW = if (w >= h) 320 else 180
+        val thumbH = if (w >= h) 180 else 320
         runCatching {
-            val w = outputWidth
-            val h = outputHeight
-            if (w <= 0 || h <= 0) return
-            val byteCount = w * h * 4
+            if (!ensureFloatingThumbFbo(thumbW, thumbH)) return
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, floatingThumbFboId)
+            GLES20.glViewport(0, 0, thumbW, thumbH)
+            GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+            if (privacyShieldActive && statusCardUploaded) {
+                draw2DQuad(
+                    textureId = statusCardTextureId,
+                    mvp = identityMatrix,
+                    cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
+                    alpha = 1f, chromaEnabled = false, isLumaKey = false,
+                    keyR = 0f, keyG = 1f, keyB = 0f,
+                    similarity = 0.35f, smoothness = 0.1f, spill = 0.2f
+                )
+            } else {
+                computeAspectLockMatrix(
+                    srcWidth = sourceWidth.get(),
+                    srcHeight = sourceHeight.get(),
+                    dstWidth = thumbW,
+                    dstHeight = thumbH,
+                    fillMode = lockLandscape16x9,
+                    outMatrix = mvpMatrix
+                )
+                drawOesQuad(
+                    mvp = mvpMatrix,
+                    texMat = stMatrix,
+                    cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
+                    alpha = 1f,
+                    forceBypassSharpen = true
+                )
+            }
+
+            val byteCount = thumbW * thumbH * 4
             var buf = floatingPreviewReadBuf
             if (buf == null || buf.capacity() != byteCount) {
                 buf = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
                 floatingPreviewReadBuf = buf
             }
             buf.clear()
-            GLES20.glReadPixels(0, 0, w, h, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+            GLES20.glReadPixels(0, 0, thumbW, thumbH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
             buf.rewind()
-            var fullBmp = floatingPreviewFullBitmap
-            if (fullBmp == null || fullBmp.isRecycled || fullBmp.width != w || fullBmp.height != h) {
-                runCatching { fullBmp?.recycle() }
-                fullBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                floatingPreviewFullBitmap = fullBmp
+
+            var rawBmp = floatingThumbRawBitmap
+            if (rawBmp == null || rawBmp.isRecycled || rawBmp.width != thumbW || rawBmp.height != thumbH) {
+                runCatching { rawBmp?.recycle() }
+                rawBmp = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
+                floatingThumbRawBitmap = rawBmp
             }
-            fullBmp.copyPixelsFromBuffer(buf)
-            // Downscale & vertically flip using pre-allocated double-buffered Bitmaps + Canvas + Matrix (zero GC churn)
-            val thumbW = if (w >= h) 320 else 180
-            val thumbH = if (w >= h) 180 else 320
+            rawBmp.copyPixelsFromBuffer(buf)
+
             val nextIdx = (floatingThumbIdx + 1) % 2
             var thumb = floatingThumbBuffers[nextIdx]
             if (thumb == null || thumb.isRecycled || thumb.width != thumbW || thumb.height != thumbH) {
@@ -891,11 +1013,16 @@ class GlLiveStreamCompositor(
             }
             val canvas = floatingThumbCanvases[nextIdx] ?: Canvas(thumb).also { floatingThumbCanvases[nextIdx] = it }
             floatingThumbMatrix.reset()
-            floatingThumbMatrix.postScale(thumbW.toFloat() / w.toFloat(), -(thumbH.toFloat() / h.toFloat()))
+            floatingThumbMatrix.postScale(1f, -1f)
             floatingThumbMatrix.postTranslate(0f, thumbH.toFloat())
-            canvas.drawBitmap(fullBmp, floatingThumbMatrix, null)
+            canvas.drawBitmap(rawBmp, floatingThumbMatrix, null)
             floatingThumbIdx = nextIdx
             ZroStreamCoordinator.updateLocalCapturedFrame(thumb)
+        }.also {
+            runCatching {
+                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+                GLES20.glViewport(0, 0, outputWidth, outputHeight)
+            }
         }
     }
 
@@ -921,7 +1048,7 @@ class GlLiveStreamCompositor(
         computeLayerNdcMatrix(layer.x, layer.y, layer.width, layer.height, layerMvpMatrix)
         if (remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled) {
             val slot = acquireOverlaySlot("__remote_gameplay__")
-            uploadBitmapToTexture(slot.textureId, remoteGameplayBitmap)
+            uploadBitmapToTexture(slot.textureId, remoteGameplayBitmap, generateMipmaps = false)
             slot.hasValidTexture = true
             slot.lastUsedFrame = frameCounter
             computeAspectLockMatrix(
@@ -985,7 +1112,7 @@ class GlLiveStreamCompositor(
                     if (webBmp != null && !webBmp.isRecycled) {
                         val genId = webBmp.generationId.toLong()
                         if (!slot.hasValidTexture || genId != slot.lastWebRevision) {
-                            uploadBitmapToTexture(slot.textureId, webBmp)
+                            uploadBitmapToTexture(slot.textureId, webBmp, generateMipmaps = false)
                             slot.lastWebRevision = genId
                             slot.hasValidTexture = true
                         }
@@ -1003,7 +1130,7 @@ class GlLiveStreamCompositor(
                     if (!failedImageKeys.contains(uriStr)) {
                         val bmp = decodeStaticOverlayBitmap(uriStr)
                         if (bmp != null) {
-                            uploadBitmapToTexture(slot.textureId, bmp)
+                            uploadBitmapToTexture(slot.textureId, bmp, generateMipmaps = true)
                             bmp.recycle()
                             slot.contentKey = uriStr
                             slot.hasValidTexture = true
@@ -1074,7 +1201,7 @@ class GlLiveStreamCompositor(
         val bmp = runCatching {
             BitmapFactory.decodeResource(context.resources, R.drawable.img_scene_brb_gaming_1795732558862)
         }.getOrNull() ?: return
-        uploadBitmapToTexture(statusCardTextureId, bmp)
+        uploadBitmapToTexture(statusCardTextureId, bmp, generateMipmaps = true)
         bmp.recycle()
         statusCardUploaded = true
     }
@@ -1105,11 +1232,17 @@ class GlLiveStreamCompositor(
         }.getOrNull()
     }
 
-    private fun uploadBitmapToTexture(textureId: Int, bitmap: Bitmap) {
+    private fun uploadBitmapToTexture(
+        textureId: Int,
+        bitmap: Bitmap,
+        generateMipmaps: Boolean = false
+    ) {
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, textureId)
         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-        // Generate mipmaps for razor-sharp downscaled WebP overlays when supported (safe NPOT fallback)
-        val isPot = (bitmap.width and (bitmap.width - 1)) == 0 && (bitmap.height and (bitmap.height - 1)) == 0
+        // Generate mipmaps ONLY for static Power-Of-Two image/logo overlays (never per-frame dynamic canvases)
+        val isPot = generateMipmaps &&
+            (bitmap.width and (bitmap.width - 1)) == 0 &&
+            (bitmap.height and (bitmap.height - 1)) == 0
         if (isPot) {
             GLES20.glGenerateMipmap(GLES20.GL_TEXTURE_2D)
             GLES20.glTexParameteri(
@@ -1133,7 +1266,8 @@ class GlLiveStreamCompositor(
         cropTop: Float,
         cropRight: Float,
         cropBottom: Float,
-        alpha: Float
+        alpha: Float,
+        forceBypassSharpen: Boolean = false
     ) {
         if (alpha >= 0.999f) {
             GLES20.glDisable(GLES20.GL_BLEND)
@@ -1155,6 +1289,15 @@ class GlLiveStreamCompositor(
                 1f / outputWidth.coerceAtLeast(1).toFloat(),
                 1f / outputHeight.coerceAtLeast(1).toFloat()
             )
+        }
+        if (oesSharpenStrengthLoc >= 0) {
+            // Bypass extra 4-tap neighbor sampling on low-RAM devices, 90 FPS, or thermal throttling
+            val sharpen = if (forceBypassSharpen || thermalMitigationActive || isLowEndDevice || targetFps > 60) {
+                0.0f
+            } else {
+                0.16f
+            }
+            GLES20.glUniform1f(oesSharpenStrengthLoc, sharpen)
         }
 
         vertexBuffer.position(0)
@@ -1240,6 +1383,7 @@ class GlLiveStreamCompositor(
         oesAlphaLoc = GLES20.glGetUniformLocation(oesProgram, "uAlpha")
         oesSamplerLoc = GLES20.glGetUniformLocation(oesProgram, "uTexture")
         oesTexelSizeLoc = GLES20.glGetUniformLocation(oesProgram, "uTexelSize")
+        oesSharpenStrengthLoc = GLES20.glGetUniformLocation(oesProgram, "uSharpenStrength")
 
         overlayPosLoc = GLES20.glGetAttribLocation(overlayProgram, "aPosition")
         overlayTexLoc = GLES20.glGetAttribLocation(overlayProgram, "aTexCoord")
@@ -1349,8 +1493,9 @@ class GlLiveStreamCompositor(
         sceneCanvas = null
         runCatching { studioCanvasCompositor.release() }
         floatingPreviewReadBuf = null
-        runCatching { floatingPreviewFullBitmap?.recycle() }
-        floatingPreviewFullBitmap = null
+        destroyFloatingThumbFbo()
+        runCatching { floatingThumbRawBitmap?.recycle() }
+        floatingThumbRawBitmap = null
         for (i in floatingThumbBuffers.indices) {
             runCatching { floatingThumbBuffers[i]?.recycle() }
             floatingThumbBuffers[i] = null

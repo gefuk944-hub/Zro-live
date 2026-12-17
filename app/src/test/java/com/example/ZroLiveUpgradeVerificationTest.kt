@@ -224,7 +224,7 @@ class ZroLiveUpgradeVerificationTest {
 
     @Test
     fun instantGoLiveAndSharpNativeResolution_verifiedWithoutDownscaling() {
-        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
         assertTrue(ZroStreamingEngine.INSTANT_GO_LIVE_IDR_DELAY_MS <= 200L)
 
         // Exact native resolutions preserved without 1080->1088 blur
@@ -1072,7 +1072,7 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(1_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(1000))
         assertEquals(12_500_000, ZroStreamingEngine.resolveUserVideoBitrateBps(12500))
         assertEquals(20_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(20000))
-        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
     }
 }
 

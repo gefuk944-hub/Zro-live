@@ -246,9 +246,40 @@ object StudioMediaStore {
     }
 
     /**
+     * Checks a 64x64 grid (plus corners) to determine if any pixel uses real alpha transparency.
+     * Lets us keep crisp lossless WebP for transparent overlays/frames while saving opaque gallery
+     * photos as lean lossy WebP (q=86) to slash app storage bloat by ~85-90%.
+     */
+    internal fun hasTransparentPixels(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return false
+        if (!bitmap.hasAlpha()) return false
+        val stepX = (w / 64).coerceAtLeast(1)
+        val stepY = (h / 64).coerceAtLeast(1)
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                if ((bitmap.getPixel(x, y) ushr 24) < 254) return true
+                x += stepX
+            }
+            y += stepY
+        }
+        // Check far bottom/right edge pixels just in case transparent border sits on the perimeter
+        val edgeCoords = intArrayOf(w - 1, 0, 0, h - 1, w - 1, h - 1, w / 2, h - 1, w - 1, h / 2)
+        var i = 0
+        while (i < edgeCoords.size) {
+            if ((bitmap.getPixel(edgeCoords[i], edgeCoords[i + 1]) ushr 24) < 254) return true
+            i += 2
+        }
+        return false
+    }
+
+    /**
      * Decodes a static image overlay (scaling down if > [maxDimPx], preserving ARGB_8888 alpha
-     * transparency) and saves it as **lossless WebP** (`WEBP_LOSSLESS` on API 30+, `WEBP` quality
-     * 100 on older APIs) so overlays remain razor-sharp and gallery-safe at tiny disk size.
+     * transparency) and saves it as **lossless WebP** when alpha transparency is present, or lean
+     * **high-quality WebP (q=86)** when completely opaque so gallery photos remain crisp at tiny disk size.
      */
     @Suppress("DEPRECATION")
     internal fun encodeStaticImageToLosslessWebP(
@@ -275,15 +306,17 @@ object StudioMediaStore {
             if (!decoded.isRecycled) decoded.recycle()
             throw t
         }
+        val keepLosslessAlpha = hasTransparentPixels(prepared)
         val webpFormat = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            Bitmap.CompressFormat.WEBP_LOSSLESS
+            if (keepLosslessAlpha) Bitmap.CompressFormat.WEBP_LOSSLESS else Bitmap.CompressFormat.WEBP_LOSSY
         } else {
             Bitmap.CompressFormat.WEBP
         }
+        val quality = if (keepLosslessAlpha) 100 else 86
         val outFile = File(dir, "tmp_webp_${UUID.randomUUID().toString().take(12)}.webp")
         return try {
             val ok = FileOutputStream(outFile).use { fos ->
-                val compressed = prepared.compress(webpFormat, 100, fos)
+                val compressed = prepared.compress(webpFormat, quality, fos)
                 fos.flush()
                 compressed
             }

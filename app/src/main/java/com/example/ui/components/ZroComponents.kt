@@ -38,6 +38,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.Image
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -290,8 +291,9 @@ fun LiveStatusBadge(
             Box(
                 modifier = Modifier
                     .size(7.dp)
+                    .graphicsLayer { alpha = dotAlpha }
                     .clip(CircleShape)
-                    .background(dotColor.copy(alpha = dotAlpha))
+                    .background(dotColor)
             )
             Text(
                 text = if (durationText.isNotBlank() && (effectiveLive || effectivePaused)) "$label $durationText" else label,

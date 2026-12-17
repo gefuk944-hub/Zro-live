@@ -47,7 +47,7 @@ class ZroStreamingEngine(
     companion object {
         private const val TAG = "ZroStreamingEngine"
         const val ENGINE_THREAD_NAME = "ZroLiveEngineThread"
-        const val DEFAULT_KEYFRAME_INTERVAL_SEC = 1
+        const val DEFAULT_KEYFRAME_INTERVAL_SEC = 2
         const val INSTANT_GO_LIVE_IDR_DELAY_MS = 150L
         const val BGMI_PING_GUARD_LATENCY_MS = 120L
         const val ABR_RECOVERY_LATENCY_MS = 80L
@@ -119,23 +119,38 @@ class ZroStreamingEngine(
         }
 
         /**
-         * Recommended crisp CBR bitrates:
-         *  - 720p30: 4500 kbps | 720p60: 5500 kbps
-         *  - 1080p30: 7000 kbps | 1080p60: 8000 kbps
-         *  - 1440p: 14000 kbps | 4K UHD: 24000 kbps
+         * Clamps requested broadcast FPS cleanly for encoder & surface stability:
+         * supports 30 / 60 / 90 FPS at <=1440p, while strictly excluding 90 FPS at 4K (max 60 FPS).
+         */
+        fun clampTargetFpsForResolution(width: Int, height: Int, requestedFps: Int): Int {
+            val longEdge = maxOf(width, height)
+            return if (longEdge >= 3840) requestedFps.coerceIn(15, 60) else requestedFps.coerceIn(15, 90)
+        }
+
+        /**
+         * Recommended crisp CBR bitrates (capped strictly at 20 Mbps max):
+         *  - 720p30: 4500 | 720p60: 5500 | 720p90: 7000 kbps
+         *  - 1080p30: 7000 | 1080p60: 8000 | 1080p90: 11000 kbps
+         *  - 1440p30: 14000 | 1440p60: 18000 | 1440p90: 20000 kbps
+         *  - 4K UHD (30/60): 20000 kbps
          */
         fun recommendedBitrateKbps(width: Int, height: Int, fps: Int): Int {
             val longEdge = maxOf(width, height)
+            val ultraHighFps = fps >= 85
             val highFps = fps >= 50
             return when {
-                longEdge >= 3840 -> 24000
-                longEdge >= 2560 -> 14000
-                longEdge >= 1920 && highFps -> 8000
-                longEdge >= 1920 -> 7000
-                longEdge >= 1280 && highFps -> 5500
-                longEdge >= 1280 -> 4500
-                longEdge >= 854 -> 2800
-                else -> 1600
+                longEdge >= 3840 -> MAX_VIDEO_BITRATE_KBPS
+                longEdge >= 2560 && ultraHighFps -> MAX_VIDEO_BITRATE_KBPS
+                longEdge >= 2560 && highFps -> 18_000
+                longEdge >= 2560 -> 14_000
+                longEdge >= 1920 && ultraHighFps -> 11_000
+                longEdge >= 1920 && highFps -> 8_000
+                longEdge >= 1920 -> 7_000
+                longEdge >= 1280 && ultraHighFps -> 7_000
+                longEdge >= 1280 && highFps -> 5_500
+                longEdge >= 1280 -> 4_500
+                longEdge >= 854 -> 2_800
+                else -> 1_600
             }
         }
 
@@ -550,10 +565,10 @@ class ZroStreamingEngine(
      * Initializes an H.264/AVC [MediaCodec] encoder configured for instant Go-Live, razor-sharp
      * native resolution, and near-zero latency:
      * - Native resolution preserved (4K / 2K / 1080p / 720p) with 16px fallback only if codec rejects
-     * - `KEY_I_FRAME_INTERVAL = 1` (1-second GOP for fast YouTube ingest lock)
+     * - `KEY_I_FRAME_INTERVAL = 2` (2-second GOP for crisp bitrate efficiency + fast seek/ingest)
      * - Primary `BITRATE_MODE_CBR` with `BITRATE_MODE_VBR` fallback
      * - Prefer `AVCProfileHigh` -> `AVCProfileMain` -> `AVCProfileBaseline`
-     * - Low-latency flags: `KEY_MAX_B_FRAMES = 0`, `KEY_LATENCY = 0`, `KEY_LOW_LATENCY = 1` (API 30+)
+     * - Low-latency & 60–90 FPS flags: `KEY_OPERATING_RATE`, `KEY_MAX_B_FRAMES = 0`, `KEY_LATENCY = 0`, `KEY_LOW_LATENCY = 1`
      */
     fun createVideoEncoder(
         width: Int,
@@ -565,7 +580,7 @@ class ZroStreamingEngine(
         val (nativeW, nativeH) = resolveSharpNativeDimensions(width, height)
         val alignedW = alignTo16(width)
         val alignedH = alignTo16(height)
-        val safeFps = fps.coerceIn(15, 90)
+        val safeFps = clampTargetFpsForResolution(nativeW, nativeH, fps)
         val safeBitrateBps = resolveUserVideoBitrateBps(bitrateKbps)
 
         fun buildBaseFormat(
@@ -590,6 +605,13 @@ class ZroStreamingEngine(
             setInteger(MediaFormat.KEY_PRIORITY, 0)
             setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 100_000L)
             if (includeLowLatencyKeys) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, safeFps)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED)
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     setInteger(MediaFormat.KEY_LATENCY, 0)
                 }
@@ -604,8 +626,12 @@ class ZroStreamingEngine(
 
         val longEdge = maxOf(nativeW, nativeH)
         val targetLevel = when {
+            longEdge >= 3840 && safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel52
             longEdge >= 3840 -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            longEdge >= 2560 && safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
             longEdge >= 2560 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
+            longEdge >= 1920 && safeFps >= 80 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
+            longEdge >= 1920 && safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
             longEdge >= 1920 || safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
             else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
         }

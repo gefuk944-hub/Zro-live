@@ -91,12 +91,12 @@ class BgmiStreamingOptimizationTest {
         assertEquals(240, ZroStreamingEngine.resolveVirtualDisplayDpi(1280, 720))
         assertEquals(320, ZroStreamingEngine.resolveVirtualDisplayDpi(1920, 1080))
 
-        // Crisp CBR bitrates: 4500 (720p30), 5500 (720p60), 7000 (1080p30), 8000 (1080p60) & 1s GOP
+        // Crisp CBR bitrates: 4500 (720p30), 5500 (720p60), 7000 (1080p30), 8000 (1080p60) & 2s GOP
         assertEquals(4500, ZroStreamingEngine.recommendedBitrateKbps(1280, 720, 30))
         assertEquals(5500, ZroStreamingEngine.recommendedBitrateKbps(1280, 720, 60))
         assertEquals(7000, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 30))
         assertEquals(8000, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 60))
-        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
 
         // Default StreamSettings & presets stay crisp at 30 FPS
         val defaults = StreamSettings()

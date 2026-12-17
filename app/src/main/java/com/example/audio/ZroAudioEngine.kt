@@ -377,9 +377,22 @@ object ZroAudioEngine {
                 var lastMeterEmitMs = 0L
                 var prevSpeaking = false
 
+                // Drain any pre-buffered stale game audio queued between startRecording() and loop entry
+                gameAudioRecord?.let { gRec ->
+                    repeat(8) {
+                        val drained = runCatching {
+                            gRec.read(gameBuf, 0, FRAME_SAMPLES, AudioRecord.READ_NON_BLOCKING)
+                        }.getOrDefault(0)
+                        if (drained <= 0) return@repeat
+                    }
+                }
+
                 while (isActive && isCapturing.get()) {
                     val read = record.read(micBuf, 0, FRAME_SAMPLES)
                     if (read <= 0) continue
+                    val captureEndUs = System.nanoTime() / 1000L
+                    val frameDurationUs = (read.toLong() * 1_000_000L) / SAMPLE_RATE
+                    val frameStartPtsUs = (captureEndUs - frameDurationUs).coerceAtLeast(0L)
 
                     val currentSettings = settingsRef.get()
                     val isLight = lightweightDsp
@@ -509,7 +522,7 @@ object ZroAudioEngine {
                         if (consumer != null) {
                             val outBytes = if (stereo) masterStereoBytes else masterMonoBytes
                             val outLen = if (stereo) read * 4 else read * 2
-                            consumer.invoke(outBytes, outLen, System.nanoTime() / 1000L)
+                            consumer.invoke(outBytes, outLen, frameStartPtsUs)
                         }
 
                         // Throttled UI meter state update (skips completely when gaming in background!)

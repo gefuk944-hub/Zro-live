@@ -43,10 +43,10 @@ class RtmpPublisher {
         private const val SOCKET_CONNECT_TIMEOUT_MS = 8_000
         private const val HANDSHAKE_READ_TIMEOUT_MS = 6_000
 
-        /** BGMI Ping Guard: bounded TCP send buffer (96 KB, within 64–128 KB) prevents upload bufferbloat. */
-        const val RTMP_SEND_BUFFER_BYTES = 96 * 1024
+        /** BGMI Ping Guard: bounded TCP send buffer (128 KB, within 64–128 KB) prevents upload bufferbloat while supporting 20 Mbps bursts. */
+        const val RTMP_SEND_BUFFER_BYTES = 128 * 1024
 
-        /** Bounded RTMP send queue capacity (~35 frames / ~1.2–1.5s at 30 FPS). */
+        /** Default bounded RTMP send queue capacity (~35 frames at 30 FPS). */
         const val MAX_SEND_QUEUE_FRAMES = 35
 
         /** Maximum age before stale droppable P-frames are evicted under congestion. */
@@ -68,18 +68,25 @@ class RtmpPublisher {
         )
 
         /**
-         * Bounded thread-safe RTMP frame queue (~35 frames / 1.5s max age) that drops stale
-         * non-keyframe P-frames under network congestion while preserving audio, metadata,
+         * Bounded thread-safe RTMP frame queue (~1.3–1.5s window, scaling dynamically with FPS) that drops
+         * stale non-keyframe P-frames under network congestion while preserving audio, metadata,
          * sequence headers, and IDR keyframes.
          */
         class BoundedRtmpSendQueue(
-            val maxFrames: Int = MAX_SEND_QUEUE_FRAMES,
+            maxFrames: Int = MAX_SEND_QUEUE_FRAMES,
             val maxAgeMs: Long = MAX_FRAME_QUEUE_AGE_MS
         ) {
+            @Volatile
+            var maxFrames: Int = maxFrames
+                private set
             private val lock = Object()
             private val deque = ArrayDeque<QueuedRtmpPacket>(maxFrames + 4)
             private var closed = false
             private var droppedPFrames = 0L
+
+            fun updateMaxFrames(newMax: Int) = synchronized(lock) {
+                maxFrames = newMax.coerceAtLeast(MAX_SEND_QUEUE_FRAMES)
+            }
 
             val droppedPFramesCount: Long
                 get() = synchronized(lock) { droppedPFrames }
@@ -332,41 +339,62 @@ class RtmpPublisher {
          * and 4-byte 00 00 00 01 start codes). If no start code is found, treats the whole buffer as one NALU.
          */
         fun splitAnnexBNalus(data: ByteArray, length: Int): List<NalSlice> {
-            val limit = minOf(length, data.size)
-            if (limit <= 0) return emptyList()
+            val out = ArrayList<NalSlice>(4)
+            splitAnnexBNalusInto(data, length, out, IntArray(16), IntArray(16))
+            return out
+        }
 
-            val starts = ArrayList<Pair<Int, Int>>(4) // (startCodePos, startCodeLen)
+        internal fun splitAnnexBNalusInto(
+            data: ByteArray,
+            length: Int,
+            outSlices: MutableList<NalSlice>,
+            startPosBuf: IntArray,
+            startLenBuf: IntArray
+        ) {
+            outSlices.clear()
+            val limit = minOf(length, data.size)
+            if (limit <= 0) return
+
+            var posArr = startPosBuf
+            var lenArr = startLenBuf
+            var startCount = 0
             var i = 0
             while (i + 2 < limit) {
                 if (data[i] == 0.toByte() && data[i + 1] == 0.toByte()) {
-                    if (i + 3 < limit && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte()) {
-                        starts.add(i to 4)
-                        i += 4
-                        continue
-                    } else if (data[i + 2] == 1.toByte()) {
-                        starts.add(i to 3)
-                        i += 3
+                    val codeLen = when {
+                        i + 3 < limit && data[i + 2] == 0.toByte() && data[i + 3] == 1.toByte() -> 4
+                        data[i + 2] == 1.toByte() -> 3
+                        else -> 0
+                    }
+                    if (codeLen > 0) {
+                        if (startCount >= posArr.size) {
+                            posArr = posArr.copyOf(posArr.size * 2)
+                            lenArr = lenArr.copyOf(lenArr.size * 2)
+                        }
+                        posArr[startCount] = i
+                        lenArr[startCount] = codeLen
+                        startCount++
+                        i += codeLen
                         continue
                     }
                 }
                 i++
             }
 
-            if (starts.isEmpty()) {
+            if (startCount == 0) {
                 val nalType = data[0].toInt() and 0x1F
-                return listOf(NalSlice(0, limit, nalType))
+                outSlices.add(NalSlice(0, limit, nalType))
+                return
             }
 
-            val slices = ArrayList<NalSlice>(starts.size)
-            for (idx in starts.indices) {
-                val nalStart = starts[idx].first + starts[idx].second
-                val nalEnd = if (idx + 1 < starts.size) starts[idx + 1].first else limit
+            for (idx in 0 until startCount) {
+                val nalStart = posArr[idx] + lenArr[idx]
+                val nalEnd = if (idx + 1 < startCount) posArr[idx + 1] else limit
                 if (nalEnd > nalStart) {
                     val nalType = data[nalStart].toInt() and 0x1F
-                    slices.add(NalSlice(nalStart, nalEnd - nalStart, nalType))
+                    outSlices.add(NalSlice(nalStart, nalEnd - nalStart, nalType))
                 }
             }
-            return slices
         }
 
         /**
@@ -452,9 +480,13 @@ class RtmpPublisher {
     private val incomingHeaders = HashMap<Int, ChunkHeaderState>()
     private val incomingPayloads = HashMap<Int, ByteArrayOutputStream>()
 
-    // Reusable scratch buffers guarded by sendLock
-    private var videoScratch = ByteArray(192 * 1024)
+    // Reusable scratch buffers & NAL lists guarded by sendLock (zero per-frame allocs at 60-90 FPS)
+    private var videoScratch = ByteArray(256 * 1024)
     private var audioScratch = ByteArray(16 * 1024)
+    private val reusableAllNalus = ArrayList<NalSlice>(8)
+    private val reusableVideoNalus = ArrayList<NalSlice>(8)
+    private val reusableStartPos = IntArray(16)
+    private val reusableStartLen = IntArray(16)
     private var congestedUntilNextKey = false
 
     // BGMI Ping Guard: bounded async send queue + 1-second socket write latency window
@@ -463,6 +495,16 @@ class RtmpPublisher {
     private var writerThread: Thread? = null
     private val latestWriteLatencyMsCounter = AtomicLong(0L)
     private val maxWriteLatencyWindowMsCounter = AtomicLong(0L)
+
+    /**
+     * Scales the RTMP send queue capacity cleanly for 30 / 60 / 90 FPS (~1.35s frame headroom)
+     * so high-FPS gameplay never triggers premature congestion frame drops.
+     */
+    fun configureTargetFps(fps: Int) {
+        val safeFps = fps.coerceIn(15, 90)
+        val targetCapacity = maxOf(MAX_SEND_QUEUE_FRAMES, (safeFps * 1.35f).toInt())
+        sendQueue.updateMaxFrames(targetCapacity)
+    }
 
     val isConnected: Boolean
         get() = connected.get()
@@ -493,7 +535,7 @@ class RtmpPublisher {
 
     /** True when the RTMP send queue is >= 65% full so compositor can drop non-essential pre-encode frames. */
     val isQueueCongested: Boolean
-        get() = sendQueue.size >= (MAX_SEND_QUEUE_FRAMES * 2 / 3)
+        get() = sendQueue.size >= (sendQueue.maxFrames * 2 / 3)
 
     /**
      * Returns the peak RTMP socket write latency (ms) observed since the previous call
@@ -811,27 +853,30 @@ class RtmpPublisher {
     fun sendVideoFrame(nalData: ByteArray, nalLength: Int, isKeyFrame: Boolean, timestampMs: Int): Boolean {
         if (!connected.get() || nalLength <= 0) return false
         synchronized(sendLock) {
-            val nalus = splitAnnexBNalus(nalData, nalLength)
-            if (nalus.isEmpty()) return false
+            splitAnnexBNalusInto(nalData, nalLength, reusableAllNalus, reusableStartPos, reusableStartLen)
+            if (reusableAllNalus.isEmpty()) return false
 
             var inlineSps: ByteArray? = null
             var inlinePps: ByteArray? = null
             var hasIdr = false
             var avccPayloadBytes = 0
-            val videoNalus = ArrayList<NalSlice>(nalus.size)
+            reusableVideoNalus.clear()
 
-            for (nal in nalus) {
+            for (idx in 0 until reusableAllNalus.size) {
+                val nal = reusableAllNalus[idx]
                 when (nal.nalType) {
                     7 -> inlineSps = nalData.copyOfRange(nal.offset, nal.offset + nal.length)
                     8 -> inlinePps = nalData.copyOfRange(nal.offset, nal.offset + nal.length)
                     9 -> Unit // Access Unit Delimiter — skip
                     else -> {
                         if (nal.nalType == 5) hasIdr = true
-                        videoNalus.add(nal)
+                        reusableVideoNalus.add(nal)
                         avccPayloadBytes += 4 + nal.length
                     }
                 }
             }
+
+            val videoNalus = reusableVideoNalus
 
             if (inlineSps != null) cachedSps = inlineSps
             if (inlinePps != null) cachedPps = inlinePps

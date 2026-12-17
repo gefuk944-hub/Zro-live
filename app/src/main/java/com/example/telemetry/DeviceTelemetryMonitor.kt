@@ -363,7 +363,7 @@ class DeviceTelemetryMonitor(private val context: Context) {
     companion object {
         const val MIN_BITRATE_KBPS = 1_000
         const val UNLOCKED_MAX_BITRATE_KBPS = 20_000
-        const val MAX_PLATFORM_BITRATE_KBPS = 40_000
+        const val MAX_PLATFORM_BITRATE_KBPS = 20_000
 
         /** Android 14 (API 34) introduced single-app MediaProjection capture via MediaProjectionConfig. */
         fun supportsSingleAppCapture(): Boolean =
@@ -399,8 +399,7 @@ class DeviceTelemetryMonitor(private val context: Context) {
         }
 
         /**
-         * Returns the unlocked maximum video bitrate ceiling (always at least 20,000 kbps / 20.0 Mbps,
-         * and up to 40,000 kbps when hardware supports higher) without imposing a 2.5 Mbps cap.
+         * Returns the customizable maximum video bitrate ceiling (20,000 kbps / 20.0 Mbps max).
          */
         fun maxAllowedBitrateKbps(
             telemetry: DeviceTelemetry,

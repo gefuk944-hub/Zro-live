@@ -254,6 +254,10 @@ class StreamingLayerChromaVerificationTest {
 
             val idrAnnexB = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x65, 0x88.toByte(), 0x84.toByte(), 0x21)
             assertTrue(publisher.sendVideoFrame(idrAnnexB, idrAnnexB.size, isKeyFrame = true, timestampMs = 0))
+            val flushDeadline = System.currentTimeMillis() + 500L
+            while (publisher.videoFramesConfirmed < 1L && System.currentTimeMillis() < flushDeadline) {
+                Thread.sleep(10L)
+            }
             assertEquals(1L, publisher.videoFramesConfirmed)
             assertTrue(publisher.totalBytesSent > 0L)
             publisher.close()
