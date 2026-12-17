@@ -272,11 +272,11 @@ class ZroProductionUpgradesTest {
     }
 
     @Test
-    fun `web client id resolver rejects android client id and accepts web client id`(): Unit {
+    fun `web client id resolver uses verified web client id and validates format`(): Unit {
         val defaultRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(context, "")
         assertTrue(defaultRes.isSuccess)
         assertEquals(
-            "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+            "136937306025-kr0b9is6cb71ltft9ji94ohlemt0tbbb.apps.googleusercontent.com",
             defaultRes.getOrNull()
         )
 
@@ -285,12 +285,12 @@ class ZroProductionUpgradesTest {
         assertTrue(customRes.isSuccess)
         assertEquals(customWeb, customRes.getOrNull())
 
-        val androidClientRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(
+        val invalidRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(
             context,
-            "767228593249-8s2099h60t8fhvr38e5daiivvvm51eo9.apps.googleusercontent.com"
+            "not-a-valid-client-id"
         )
-        assertTrue(androidClientRes.isFailure)
-        assertTrue(androidClientRes.exceptionOrNull()?.message.orEmpty().contains("Android Client ID"))
+        assertTrue(invalidRes.isFailure)
+        assertTrue(invalidRes.exceptionOrNull()?.message.orEmpty().contains("Invalid Google Web Client ID format"))
     }
 
     @Test

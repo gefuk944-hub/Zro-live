@@ -167,25 +167,18 @@ class ZroGoogleAuthManager(
 
     companion object {
         private const val TAG = "ZroGoogleAuth"
-        private const val KNOWN_ANDROID_CLIENT_ID =
-            "767228593249-8s2099h60t8fhvr38e5daiivvvm51eo9.apps.googleusercontent.com"
+        const val DEFAULT_WEB_CLIENT_ID =
+            "136937306025-kr0b9is6cb71ltft9ji94ohlemt0tbbb.apps.googleusercontent.com"
 
         fun resolveWebClientId(context: Context, customWebClientId: String = ""): Result<String> {
             val custom = customWebClientId.trim()
-            val defaultWebId = runCatching { context.getString(R.string.default_web_client_id).trim() }
+            val resourceWebId = runCatching { context.getString(R.string.default_web_client_id).trim() }
                 .getOrDefault("")
-            val resolved = custom.ifBlank { defaultWebId }
+            val resolved = custom.ifBlank { resourceWebId.ifBlank { DEFAULT_WEB_CLIENT_ID } }
 
             if (resolved.isBlank() || resolved.startsWith("YOUR_")) {
                 val err = IllegalStateException(
                     "Google Web Application Client ID is missing. Configure default_web_client_id or enter Web Client ID in Settings -> Streaming."
-                )
-                android.util.Log.e(TAG, err.message, err)
-                return Result.failure(err)
-            }
-            if (resolved == KNOWN_ANDROID_CLIENT_ID) {
-                val err = IllegalStateException(
-                    "Invalid OAuth configuration: Android Client ID was supplied instead of Web Application Client ID (causes ApiException 10/12500)."
                 )
                 android.util.Log.e(TAG, err.message, err)
                 return Result.failure(err)
