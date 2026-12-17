@@ -145,27 +145,37 @@ jobs:
               | tr '[:upper:]' '[:lower:]'
           }
 
-          # Always use the permanent debug keystore matching app/google-services.json
-          # (never generate a new keystore on CI, and do not allow a stale DEBUG_KEYSTORE_BASE64 secret to break SHA-1).
-          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
-            echo "Decoding debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64..."
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
-            SECRET_HASH="$(extract_sha1_hex debug.keystore || true)"
-            if [ -n "$EXPECTED_HASH" ] && [ "$SECRET_HASH" != "$EXPECTED_HASH" ] && [ -s debug.keystore.base64 ]; then
-              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > /tmp/repo-debug.keystore
-              REPO_HASH="$(extract_sha1_hex /tmp/repo-debug.keystore || true)"
-              if [ "$REPO_HASH" = "$EXPECTED_HASH" ]; then
-                echo "::warning::GitHub Secret DEBUG_KEYSTORE_BASE64 SHA-1 ($SECRET_HASH) is stale and does not match app/google-services.json ($EXPECTED_HASH). Using permanent repository debug.keystore.base64 instead!"
-                mv /tmp/repo-debug.keystore debug.keystore
-              else
-                rm -f /tmp/repo-debug.keystore
-              fi
-            fi
-          elif [ -s debug.keystore.base64 ]; then
-            echo "DEBUG_KEYSTORE_BASE64 secret not set; decoding permanent repository debug.keystore.base64..."
+          # Lock to the single permanent keystore matching app/google-services.json (36:72:5F:61:...).
+          # Prioritize permanent repository debug.keystore.base64 first so a stale DEBUG_KEYSTORE_BASE64 secret
+          # (e.g. 18:F7:...) can never override the verified permanent SHA-1.
+          RESOLVED_FROM=""
+          if [ -s debug.keystore.base64 ]; then
             tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-          elif [ ! -s debug.keystore ]; then
-            echo "::error::Missing DEBUG_KEYSTORE_BASE64 secret (and no debug.keystore.base64 in repo). Add DEBUG_KEYSTORE_BASE64 in GitHub Repository Secrets so SHA-1 stays fixed."
+            REPO_HASH="$(extract_sha1_hex debug.keystore || true)"
+            if [ -n "$EXPECTED_HASH" ] && [ "$REPO_HASH" = "$EXPECTED_HASH" ]; then
+              RESOLVED_FROM="debug.keystore.base64"
+              echo "Decoded permanent debug.keystore from repository debug.keystore.base64 (SHA-1 matches $EXPECTED_HASH)."
+            else
+              echo "::warning::Repository debug.keystore.base64 SHA-1 ($REPO_HASH) does not match expected ($EXPECTED_HASH)."
+            fi
+          fi
+
+          if [ -z "$RESOLVED_FROM" ] && [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > /tmp/secret-debug.keystore
+            SECRET_HASH="$(extract_sha1_hex /tmp/secret-debug.keystore || true)"
+            if [ -n "$EXPECTED_HASH" ] && [ "$SECRET_HASH" = "$EXPECTED_HASH" ]; then
+              mv /tmp/secret-debug.keystore debug.keystore
+              RESOLVED_FROM="DEBUG_KEYSTORE_BASE64"
+              echo "Decoded permanent debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64 (SHA-1 matches $EXPECTED_HASH)."
+            else
+              rm -f /tmp/secret-debug.keystore
+              echo "::error::GitHub Secret DEBUG_KEYSTORE_BASE64 has mismatched SHA-1 ($SECRET_HASH != $EXPECTED_HASH) and repository debug.keystore.base64 does not match $EXPECTED_HASH. Push the updated debug.keystore.base64 from AI Studio or update DEBUG_KEYSTORE_BASE64 secret."
+              exit 1
+            fi
+          fi
+
+          if [ -z "$RESOLVED_FROM" ] && [ ! -s debug.keystore ]; then
+            echo "::error::Permanent debug.keystore (SHA-1 $EXPECTED_HASH) is missing. Push debug.keystore.base64 from AI Studio to the repository."
             exit 1
           fi
 
