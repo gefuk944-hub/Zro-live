@@ -120,24 +120,6 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Always use the single fixed keystore from GitHub Secret DEBUG_KEYSTORE_BASE64
-          # (never generate a new keystore on CI, otherwise SHA-1 changes and breaks Google/YouTube Sign-In).
-          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
-            echo "Decoding fixed debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64..."
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
-          elif [ -s debug.keystore.base64 ]; then
-            echo "DEBUG_KEYSTORE_BASE64 secret not set; decoding repository debug.keystore.base64..."
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
-          elif [ ! -s debug.keystore ]; then
-            echo "::error::Missing DEBUG_KEYSTORE_BASE64 secret (and no debug.keystore.base64 in repo). Add DEBUG_KEYSTORE_BASE64 in GitHub Repository Secrets so SHA-1 stays fixed."
-            exit 1
-          fi
-
-          if ! keytool -list -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android >/dev/null 2>&1; then
-            echo "::error::Invalid debug.keystore: expected alias 'androiddebugkey' with storepass/keypass 'android'."
-            exit 1
-          fi
-
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
@@ -150,6 +132,45 @@ jobs:
           fi
           if [ ! -s app/google-services.json ]; then
             echo "::error::app/google-services.json is missing. Push app/google-services.json to the repository or configure the GOOGLE_SERVICES_JSON GitHub secret."
+            exit 1
+          fi
+
+          EXPECTED_HASH="$(sed -n 's/.*"certificate_hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app/google-services.json | head -n 1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+
+          extract_sha1_hex() {
+            keytool -list -v -keystore "$1" -alias androiddebugkey -storepass android -keypass android 2>/dev/null \
+              | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' \
+              | head -n 1 \
+              | tr -d '[:space:]:' \
+              | tr '[:upper:]' '[:lower:]'
+          }
+
+          # Always use the permanent debug keystore matching app/google-services.json
+          # (never generate a new keystore on CI, and do not allow a stale DEBUG_KEYSTORE_BASE64 secret to break SHA-1).
+          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "Decoding debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64..."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
+            SECRET_HASH="$(extract_sha1_hex debug.keystore || true)"
+            if [ -n "$EXPECTED_HASH" ] && [ "$SECRET_HASH" != "$EXPECTED_HASH" ] && [ -s debug.keystore.base64 ]; then
+              tr -d '\r\n ' < debug.keystore.base64 | base64 -d > /tmp/repo-debug.keystore
+              REPO_HASH="$(extract_sha1_hex /tmp/repo-debug.keystore || true)"
+              if [ "$REPO_HASH" = "$EXPECTED_HASH" ]; then
+                echo "::warning::GitHub Secret DEBUG_KEYSTORE_BASE64 SHA-1 ($SECRET_HASH) is stale and does not match app/google-services.json ($EXPECTED_HASH). Using permanent repository debug.keystore.base64 instead!"
+                mv /tmp/repo-debug.keystore debug.keystore
+              else
+                rm -f /tmp/repo-debug.keystore
+              fi
+            fi
+          elif [ -s debug.keystore.base64 ]; then
+            echo "DEBUG_KEYSTORE_BASE64 secret not set; decoding permanent repository debug.keystore.base64..."
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+          elif [ ! -s debug.keystore ]; then
+            echo "::error::Missing DEBUG_KEYSTORE_BASE64 secret (and no debug.keystore.base64 in repo). Add DEBUG_KEYSTORE_BASE64 in GitHub Repository Secrets so SHA-1 stays fixed."
+            exit 1
+          fi
+
+          if ! keytool -list -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android >/dev/null 2>&1; then
+            echo "::error::Invalid debug.keystore: expected alias 'androiddebugkey' with storepass/keypass 'android'."
             exit 1
           fi
 
@@ -176,7 +197,8 @@ jobs:
           if [ -n "$GS_HASH" ]; then
             echo "google-services.json cert hash: ${GS_HASH}"
             if [ "$SHA1_HEX" != "$GS_HASH" ]; then
-              echo "::warning::Keystore SHA-1 ($SHA1_HEX) differs from app/google-services.json certificate_hash ($GS_HASH). Update DEBUG_KEYSTORE_BASE64 secret to match debug.keystore.base64, or register $SHA1 in Google Cloud Console & Firebase."
+              echo "::error::Keystore SHA-1 ($SHA1_HEX) differs from app/google-services.json certificate_hash ($GS_HASH). Refusing to build a mismatched APK!"
+              exit 1
             else
               echo "MATCH: Keystore SHA-1 matches app/google-services.json!"
             fi
@@ -198,6 +220,58 @@ jobs:
         run: |
           gradle --version
           gradle :app:processDebugGoogleServices :app:assembleDebug --no-daemon --no-configuration-cache --stacktrace
+
+      - name: Verify built APK signature & print APK SHA-1
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "::error::Built APK not found at $APK_PATH"
+            exit 1
+          fi
+
+          echo "=========================================="
+          echo "BUILT APK SIGNING CERTIFICATE"
+          keytool -printcert -jarfile "$APK_PATH" || true
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER_BIN="$SDK_ROOT/build-tools/36.0.0/apksigner"
+          if [ ! -x "$APKSIGNER_BIN" ]; then
+            APKSIGNER_BIN="$(find "$SDK_ROOT/build-tools" -maxdepth 2 -type f -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          if [ -z "$APKSIGNER_BIN" ] || [ ! -x "$APKSIGNER_BIN" ]; then
+            echo "::error::apksigner not found in $SDK_ROOT/build-tools"
+            exit 1
+          fi
+
+          APKSIGNER_OUT="$("$APKSIGNER_BIN" verify --verbose --print-certs "$APK_PATH")"
+          echo "$APKSIGNER_OUT"
+
+          APK_SHA1_HEX="$(printf '%s\n' "$APKSIGNER_OUT" | sed -n 's/.*SHA-1 digest:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          APK_SHA256_HEX="$(printf '%s\n' "$APKSIGNER_OUT" | sed -n 's/.*SHA-256 digest:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')"
+          APK_SHA1="$(printf '%s' "$APK_SHA1_HEX" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')"
+          APK_SHA256="$(printf '%s' "$APK_SHA256_HEX" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//')"
+          EXPECTED_SHA1="36:72:5F:61:9E:E8:AA:A1:A2:58:D4:7E:CE:0F:DD:6E:7A:93:B5:73"
+
+          echo "Built APK SHA-1  : ${APK_SHA1}"
+          echo "Built APK SHA-256: ${APK_SHA256}"
+          echo "Expected SHA-1   : ${EXPECTED_SHA1}"
+
+          if [ "$APK_SHA1" != "$EXPECTED_SHA1" ]; then
+            echo "::error::Built APK SHA-1 (${APK_SHA1}) does NOT match expected permanent SHA-1 (${EXPECTED_SHA1})!"
+            exit 1
+          fi
+          echo "VERIFIED: Built APK is signed with the permanent keystore (${APK_SHA1})."
+          echo "=========================================="
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### Verified Built APK Certificate"
+              echo "- **APK:** \`${APK_PATH}\`"
+              echo "- **APK SHA-1:** \`${APK_SHA1}\`"
+              echo "- **APK SHA-256:** \`${APK_SHA256}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Determine release version & rename APK
         id: release_meta

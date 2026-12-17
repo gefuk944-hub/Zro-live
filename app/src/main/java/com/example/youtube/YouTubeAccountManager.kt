@@ -64,14 +64,20 @@ class YouTubeAccountManager(context: Context) {
     ): Result<Intent> {
         val activity = uiContext.findActivity()
             ?: return Result.failure(IllegalStateException("Activity context is required to connect YouTube."))
-        val webClientId = ZroGoogleAuthManager.resolveWebClientId(appContext, customWebClientId)
-            .getOrElse { return Result.failure(it) }
+        val customTrimmed = customWebClientId.trim()
+        if (customTrimmed.isNotBlank()) {
+            // Still validate if the user explicitly entered an override in Settings so typos/Android Client IDs are caught early
+            ZroGoogleAuthManager.resolveWebClientId(appContext, customTrimmed)
+                .getOrElse { return Result.failure(it) }
+        }
 
         return try {
+            // GoogleAuthUtil.getToken() fetches the YouTube OAuth2 access token directly using the
+            // Android OAuth Client ID (com.zrolive.app + SHA-1). Passing requestIdToken /
+            // requestServerAuthCode is unnecessary for YouTube Data API v3 and can trigger
+            // ApiException 10 (DEVELOPER_ERROR) when combined with YouTube scopes or cross-project IDs.
             val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
                 .requestEmail()
-                .requestIdToken(webClientId)
-                .requestServerAuthCode(webClientId)
                 .requestScopes(
                     Scope(SCOPE_YOUTUBE),
                     Scope(SCOPE_YOUTUBE_FORCE_SSL)
@@ -279,14 +285,15 @@ class YouTubeAccountManager(context: Context) {
 
         const val SCOPE_YOUTUBE = "https://www.googleapis.com/auth/youtube"
         const val SCOPE_YOUTUBE_FORCE_SSL = "https://www.googleapis.com/auth/youtube.force-ssl"
+        const val SCOPE_YOUTUBE_READONLY = "https://www.googleapis.com/auth/youtube.readonly"
         const val OAUTH2_YOUTUBE_SCOPES = "oauth2:$SCOPE_YOUTUBE $SCOPE_YOUTUBE_FORCE_SSL"
 
         fun formatApiExceptionMessage(prefix: String, e: ApiException): String {
             val code = e.statusCode
             val codeName = CommonStatusCodes.getStatusCodeString(code)
             val detailHint = when (code) {
-                10 -> "Developer error — verify SHA-1 & Web Client ID (not Android Client ID)"
-                12500 -> "Sign-in failed — verify Web Client ID, OAuth consent Test Users & Play Services"
+                10 -> "Developer error — verify installed APK SHA-1 (36:72:5F:61:...) & package com.zrolive.app in Google Cloud Console"
+                12500 -> "Sign-in failed — verify OAuth consent Test Users, Google Cloud project & Play Services"
                 12501 -> "Sign-in aborted in Google picker"
                 12502 -> "Sign-in already in progress"
                 7 -> "Network connection error"

@@ -169,16 +169,44 @@ class ZroGoogleAuthManager(
         private const val TAG = "ZroGoogleAuth"
         const val DEFAULT_WEB_CLIENT_ID =
             "136937306025-kr0b9is6cb71ltft9ji94ohlemt0tbbb.apps.googleusercontent.com"
+        private const val ANDROID_OAUTH_CLIENT_ID =
+            "136937306025-anbm827f2m1amor58uqjkhkkodp819bk.apps.googleusercontent.com"
+        private val STALE_OVERRIDE_CLIENT_IDS = setOf(
+            ANDROID_OAUTH_CLIENT_ID,
+            "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
+            "23794630152-n9vbma1pj3l85oeg9ggm8ic3ptgu6oi5.apps.googleusercontent.com",
+            "767228593249-5u563iqqo5n5p14r384j666l4k4d5b6s.apps.googleusercontent.com"
+        )
+
+        fun sanitizeCustomWebClientId(raw: String): String {
+            val trimmed = raw.trim()
+            return if (trimmed in STALE_OVERRIDE_CLIENT_IDS) "" else trimmed
+        }
 
         fun resolveWebClientId(context: Context, customWebClientId: String = ""): Result<String> {
             val custom = customWebClientId.trim()
+            if (custom == ANDROID_OAUTH_CLIENT_ID) {
+                val err = IllegalStateException(
+                    "Android Client ID cannot be used as Web Client ID. Leave blank or enter your Web Application Client ID (client_type 3)."
+                )
+                android.util.Log.e(TAG, err.message, err)
+                return Result.failure(err)
+            }
+            val effectiveCustom = sanitizeCustomWebClientId(custom)
             val resourceWebId = runCatching { context.getString(R.string.default_web_client_id).trim() }
                 .getOrDefault("")
-            val resolved = custom.ifBlank { resourceWebId.ifBlank { DEFAULT_WEB_CLIENT_ID } }
+            val resolved = effectiveCustom.ifBlank { resourceWebId.ifBlank { DEFAULT_WEB_CLIENT_ID } }
 
             if (resolved.isBlank() || resolved.startsWith("YOUR_")) {
                 val err = IllegalStateException(
                     "Google Web Application Client ID is missing. Configure default_web_client_id or enter Web Client ID in Settings -> Streaming."
+                )
+                android.util.Log.e(TAG, err.message, err)
+                return Result.failure(err)
+            }
+            if (resolved == ANDROID_OAUTH_CLIENT_ID) {
+                val err = IllegalStateException(
+                    "Resolved Client ID matches Android OAuth Client ID; Web Client ID (client_type 3) is required."
                 )
                 android.util.Log.e(TAG, err.message, err)
                 return Result.failure(err)

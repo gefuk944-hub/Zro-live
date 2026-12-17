@@ -272,12 +272,32 @@ class ZroProductionUpgradesTest {
     }
 
     @Test
-    fun `web client id resolver uses verified web client id and validates format`(): Unit {
+    fun `web client id resolver uses verified web client id, rejects android id, and sanitizes stale overrides`(): Unit = runBlocking {
         val defaultRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(context, "")
         assertTrue(defaultRes.isSuccess)
         assertEquals(
             "136937306025-kr0b9is6cb71ltft9ji94ohlemt0tbbb.apps.googleusercontent.com",
             defaultRes.getOrNull()
+        )
+
+        val androidIdErr = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(
+            context,
+            "136937306025-anbm827f2m1amor58uqjkhkkodp819bk.apps.googleusercontent.com"
+        )
+        assertTrue(androidIdErr.isFailure)
+        assertTrue(androidIdErr.exceptionOrNull()?.message.orEmpty().contains("Android Client ID"))
+
+        assertEquals(
+            "",
+            com.example.auth.ZroGoogleAuthManager.sanitizeCustomWebClientId(
+                "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com"
+            )
+        )
+        assertEquals(
+            "",
+            com.example.auth.ZroGoogleAuthManager.sanitizeCustomWebClientId(
+                "136937306025-anbm827f2m1amor58uqjkhkkodp819bk.apps.googleusercontent.com"
+            )
         )
 
         val customWeb = "1234567890-customwebclient.apps.googleusercontent.com"

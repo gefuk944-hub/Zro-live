@@ -314,7 +314,9 @@ class SettingsStore(private val context: Context) {
                     themeStyle = ZroThemeStyle.entries.firstOrNull { it.name == p[Keys.THEME_STYLE] } ?: ZroThemeStyle.OBSIDIAN,
                     onboardingCompleted = p[Keys.ONBOARDING_DONE] ?: false,
                     guestModeSelected = p[Keys.GUEST_MODE_SELECTED] ?: false,
-                    customWebClientId = p[Keys.CUSTOM_WEB_CLIENT_ID] ?: ""
+                    customWebClientId = com.example.auth.ZroGoogleAuthManager.sanitizeCustomWebClientId(
+                        p[Keys.CUSTOM_WEB_CLIENT_ID] ?: ""
+                    )
                 )
             )
         }
@@ -607,7 +609,8 @@ class SettingsStore(private val context: Context) {
             p[Keys.THEME_STYLE] = g.themeStyle.name
             p[Keys.ONBOARDING_DONE] = g.onboardingCompleted
             p[Keys.GUEST_MODE_SELECTED] = g.guestModeSelected
-            p[Keys.CUSTOM_WEB_CLIENT_ID] = g.customWebClientId.trim()
+            p[Keys.CUSTOM_WEB_CLIENT_ID] =
+                com.example.auth.ZroGoogleAuthManager.sanitizeCustomWebClientId(g.customWebClientId)
         }
     }
 
@@ -999,8 +1002,10 @@ class SettingsStore(private val context: Context) {
         val generalObj = JSONObject().apply {
             put("language", settings.general.language)
             put("themeStyle", settings.general.themeStyle.name)
-            if (settings.general.customWebClientId.isNotBlank()) {
-                put("customWebClientId", settings.general.customWebClientId)
+            val sanitizedWebId =
+                com.example.auth.ZroGoogleAuthManager.sanitizeCustomWebClientId(settings.general.customWebClientId)
+            if (sanitizedWebId.isNotBlank()) {
+                put("customWebClientId", sanitizedWebId)
             }
         }
         root.put("general", generalObj)
@@ -1101,8 +1106,13 @@ class SettingsStore(private val context: Context) {
                 root.optJSONObject("general")?.let { g ->
                     p[Keys.LANGUAGE] = g.optString("language", "English")
                     p[Keys.THEME_STYLE] = g.optString("themeStyle", ZroThemeStyle.OBSIDIAN.name)
-                    g.optString("customWebClientId", "").trim().takeIf { it.isNotBlank() }?.let {
-                        p[Keys.CUSTOM_WEB_CLIENT_ID] = it
+                    val importedWebId = com.example.auth.ZroGoogleAuthManager.sanitizeCustomWebClientId(
+                        g.optString("customWebClientId", "")
+                    )
+                    if (importedWebId.isNotBlank()) {
+                        p[Keys.CUSTOM_WEB_CLIENT_ID] = importedWebId
+                    } else {
+                        p.remove(Keys.CUSTOM_WEB_CLIENT_ID)
                     }
                 }
 
