@@ -276,7 +276,7 @@ class ZroProductionUpgradesTest {
         val defaultRes = com.example.auth.ZroGoogleAuthManager.resolveWebClientId(context, "")
         assertTrue(defaultRes.isSuccess)
         assertEquals(
-            "767228593249-5u56gcciu0jso4vs53n9tdsrhaocf4tn.apps.googleusercontent.com",
+            "74001634963-f0q8im43p5a5m111qk1b7i792850q1i0.apps.googleusercontent.com",
             defaultRes.getOrNull()
         )
 
