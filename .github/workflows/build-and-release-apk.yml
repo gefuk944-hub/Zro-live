@@ -113,24 +113,31 @@ jobs:
           gradle-version: "9.3.1"
 
       - name: Prepare debug signing keystore, env, and google-services.json
+        shell: bash
         env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
           GOOGLE_SERVICES_JSON_SECRET: ${{ secrets.GOOGLE_SERVICES_JSON }}
         run: |
-          if [ ! -s debug.keystore ] && [ -f debug.keystore.base64 ]; then
-            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore || rm -f debug.keystore
+          set -euo pipefail
+
+          # Always use the single fixed keystore from GitHub Secret DEBUG_KEYSTORE_BASE64
+          # (never generate a new keystore on CI, otherwise SHA-1 changes and breaks Google/YouTube Sign-In).
+          if [ -n "${DEBUG_KEYSTORE_BASE64:-}" ]; then
+            echo "Decoding fixed debug.keystore from GitHub Secret DEBUG_KEYSTORE_BASE64..."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 -d > debug.keystore
+          elif [ -s debug.keystore.base64 ]; then
+            echo "DEBUG_KEYSTORE_BASE64 secret not set; decoding repository debug.keystore.base64..."
+            tr -d '\r\n ' < debug.keystore.base64 | base64 -d > debug.keystore
+          elif [ ! -s debug.keystore ]; then
+            echo "::error::Missing DEBUG_KEYSTORE_BASE64 secret (and no debug.keystore.base64 in repo). Add DEBUG_KEYSTORE_BASE64 in GitHub Repository Secrets so SHA-1 stays fixed."
+            exit 1
           fi
-          if ! keytool -list -keystore debug.keystore -storepass android >/dev/null 2>&1; then
-            rm -f debug.keystore
-            keytool -genkeypair -v \
-              -keystore debug.keystore \
-              -storepass android \
-              -alias androiddebugkey \
-              -keypass android \
-              -keyalg RSA \
-              -keysize 2048 \
-              -validity 10000 \
-              -dname "CN=Android Debug,O=Android,C=US"
+
+          if ! keytool -list -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android >/dev/null 2>&1; then
+            echo "::error::Invalid debug.keystore: expected alias 'androiddebugkey' with storepass/keypass 'android'."
+            exit 1
           fi
+
           if [ ! -f .env ] && [ -f .env.example ]; then
             cp .env.example .env
           fi
@@ -157,6 +164,7 @@ jobs:
           echo "=========================================="
           echo "FIREBASE CONSOLE SIGNING FINGERPRINTS"
           echo "Package Name : com.aistudio.zrolive.kxrvqm"
+          echo "Alias        : androiddebugkey"
           echo "SHA-1        : ${SHA1}"
           echo "SHA-256      : ${SHA256}"
           echo "=========================================="
@@ -164,6 +172,7 @@ jobs:
             {
               echo "### Android Signing Fingerprints"
               echo "- **Package:** \`com.aistudio.zrolive.kxrvqm\`"
+              echo "- **Alias:** \`androiddebugkey\`"
               echo "- **SHA-1:** \`${SHA1}\`"
               echo "- **SHA-256:** \`${SHA256}\`"
             } >> "$GITHUB_STEP_SUMMARY"
