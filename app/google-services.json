@@ -1,0 +1,47 @@
+{
+  "project_info": {
+    "project_number": "136937306025",
+    "project_id": "zro-live-52299",
+    "storage_bucket": "zro-live-52299.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:136937306025:android:86f18dd05e696e7e1e36b8",
+        "android_client_info": {
+          "package_name": "com.zrolive.app"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "136937306025-anbm827f2m1amor58uqjkhkkodp819bk.apps.googleusercontent.com",
+          "client_type": 1,
+          "android_info": {
+            "package_name": "com.zrolive.app",
+            "certificate_hash": "36725f619ee8aaa1a258d47ece0fdd6e7a93b573"
+          }
+        },
+        {
+          "client_id": "136937306025-kr0b9is6cb71ltft9ji94ohlemt0tbbb.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA9xab9IVHjvQvqsXLZYfpaEr_ascfeX5o"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "136937306025-kr0b9is6cb71ltft9ji94ohlemt0tbbb.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
