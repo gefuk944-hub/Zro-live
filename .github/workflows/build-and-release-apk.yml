@@ -159,21 +159,35 @@ jobs:
           set -euo pipefail
           KEYTOOL_OUT="$(keytool -list -v -keystore debug.keystore -alias androiddebugkey -storepass android -keypass android)"
           echo "$KEYTOOL_OUT"
-          SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -n 1)"
-          SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1)"
+          SHA1="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA1:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          SHA256="$(printf '%s\n' "$KEYTOOL_OUT" | sed -n 's/^[[:space:]]*SHA256:[[:space:]]*//p' | head -n 1 | tr -d '[:space:]' | tr '[:lower:]' '[:upper:]')"
+          if ! printf '%s' "$SHA1" | grep -Eq '^[0-9A-F]{2}(:[0-9A-F]{2}){19}$'; then
+            echo "::error::Extracted SHA-1 is not a valid 20-pair hex fingerprint: ${SHA1}"
+            exit 1
+          fi
+          SHA1_HEX="$(printf '%s' "$SHA1" | tr -d ':' | tr '[:upper:]' '[:lower:]')"
+          GS_HASH="$(sed -n 's/.*"certificate_hash"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' app/google-services.json | head -n 1 | tr '[:upper:]' '[:lower:]')"
           echo "=========================================="
-          echo "FIREBASE CONSOLE SIGNING FINGERPRINTS"
-          echo "Package Name : com.aistudio.zrolive.kxrvqm"
+          echo "FIREBASE & GOOGLE OAUTH SIGNING FINGERPRINTS"
+          echo "Package Name : com.zrolive.app"
           echo "Alias        : androiddebugkey"
-          echo "SHA-1        : ${SHA1}"
+          echo "SHA-1 (20p)  : ${SHA1}"
           echo "SHA-256      : ${SHA256}"
+          if [ -n "$GS_HASH" ]; then
+            echo "google-services.json cert hash: ${GS_HASH}"
+            if [ "$SHA1_HEX" != "$GS_HASH" ]; then
+              echo "::warning::Keystore SHA-1 ($SHA1_HEX) differs from app/google-services.json certificate_hash ($GS_HASH). Update DEBUG_KEYSTORE_BASE64 secret to match debug.keystore.base64, or register $SHA1 in Google Cloud Console & Firebase."
+            else
+              echo "MATCH: Keystore SHA-1 matches app/google-services.json!"
+            fi
+          fi
           echo "=========================================="
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
               echo "### Android Signing Fingerprints"
-              echo "- **Package:** \`com.aistudio.zrolive.kxrvqm\`"
+              echo "- **Package:** \`com.zrolive.app\`"
               echo "- **Alias:** \`androiddebugkey\`"
-              echo "- **SHA-1:** \`${SHA1}\`"
+              echo "- **SHA-1 (20 pairs):** \`${SHA1}\`"
               echo "- **SHA-256:** \`${SHA256}\`"
             } >> "$GITHUB_STEP_SUMMARY"
           fi
