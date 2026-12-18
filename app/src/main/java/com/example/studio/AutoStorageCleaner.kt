@@ -45,6 +45,8 @@ object AutoStorageCleaner {
         "network persistent state"
     )
 
+    private val leftoverVideoExtensions = setOf("mp4", "mkv", "webm", "mov", "3gp", "avi", "m4v")
+
     private val cleanupRunning = AtomicBoolean(false)
 
     data class CleanupReport(
@@ -135,13 +137,22 @@ object AutoStorageCleaner {
             }
         }
 
-        // Remove any leftover temporary import directories/files under filesDir
+        // Remove any leftover temporary import directories/files or copied video blobs under filesDir
         context.filesDir.listFiles()?.forEach { entry ->
             val lower = entry.name.lowercase()
-            if (lower.startsWith("tmp_") || lower.startsWith("temp_media")) {
+            if (lower.startsWith("tmp_") || lower.startsWith("temp_media") || isOrphanedVideoFile(entry, canonicalReferenced)) {
                 val (count, bytes) = deleteRecursivelySafe(entry, canonicalReferenced)
                 deletedCount += count
                 reclaimedBytes += bytes
+            }
+        }
+
+        // Sweep any leftover copied/transcoded videos inside getExternalFilesDir(null)
+        runCatching {
+            context.getExternalFilesDir(null)?.let { extFiles ->
+                val (extCount, extBytes) = sweepLeftoverVideoBlobs(extFiles, canonicalReferenced)
+                deletedCount += extCount
+                reclaimedBytes += extBytes
             }
         }
 
@@ -265,12 +276,47 @@ object AutoStorageCleaner {
                 }
             } else if (entry.isFile) {
                 val canonical = runCatching { entry.canonicalPath }.getOrNull()
-                if (canonical != null && canonical !in canonicalReferenced) {
+                val forceDeleteTempTranscode = entry.name.startsWith("tmp_1080p_", ignoreCase = true) ||
+                    entry.name.startsWith("tmp_", ignoreCase = true)
+                val unreferenced = canonical != null && canonical !in canonicalReferenced
+                if (forceDeleteTempTranscode || unreferenced) {
                     val len = entry.length().coerceAtLeast(0L)
                     if (runCatching { entry.delete() }.getOrDefault(false)) {
                         deleted++
                         bytes += len
                     }
+                }
+            }
+        }
+        return deleted to bytes
+    }
+
+    private fun isOrphanedVideoFile(file: File, canonicalReferenced: Set<String>): Boolean {
+        if (!file.isFile) return false
+        val ext = file.extension.lowercase()
+        if (ext !in leftoverVideoExtensions) return false
+        if (file.name.startsWith("tmp_", ignoreCase = true)) return true
+        val canonical = runCatching { file.canonicalPath }.getOrNull() ?: return true
+        return canonical !in canonicalReferenced
+    }
+
+    private fun sweepLeftoverVideoBlobs(
+        dir: File,
+        canonicalReferenced: Set<String>
+    ): Pair<Int, Long> {
+        if (!dir.exists() || !dir.isDirectory) return 0 to 0L
+        var deleted = 0
+        var bytes = 0L
+        dir.listFiles()?.forEach { entry ->
+            if (entry.isDirectory) {
+                val (subC, subB) = sweepLeftoverVideoBlobs(entry, canonicalReferenced)
+                deleted += subC
+                bytes += subB
+            } else if (isOrphanedVideoFile(entry, canonicalReferenced)) {
+                val len = entry.length().coerceAtLeast(0L)
+                if (runCatching { entry.delete() }.getOrDefault(false)) {
+                    deleted++
+                    bytes += len
                 }
             }
         }

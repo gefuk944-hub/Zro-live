@@ -202,6 +202,21 @@ enum class OverlayIconSize(val label: String, val dpValue: Int) {
     }
 }
 
+enum class OverlayChatFontSize(
+    val label: String,
+    val shortLabel: String,
+    val spValue: Int
+) {
+    SMALL("Small", "S", 13),
+    MEDIUM("Medium", "M", 16),
+    LARGE("Large", "L", 19);
+
+    companion object {
+        fun fromName(raw: String?): OverlayChatFontSize =
+            entries.firstOrNull { it.name == raw } ?: MEDIUM
+    }
+}
+
 enum class StreamPlatform(val label: String, val defaultRtmpUrl: String) {
     YOUTUBE("YouTube Live", "rtmp://a.rtmp.youtube.com/live2"),
     CUSTOM_RTMP("Custom RTMP", "rtmp://");
@@ -450,7 +465,8 @@ data class OverlaySettings(
     val customLogoUri: String? = null,
     val position: OverlayCorner = OverlayCorner.TOP_RIGHT,
     val showChatBubble: Boolean = true,
-    val showQuickControls: Boolean = true
+    val showQuickControls: Boolean = true,
+    val chatFontSize: OverlayChatFontSize = OverlayChatFontSize.MEDIUM
 ) {
     /** Computes effective (widthDp, heightDp) respecting Shape + Size preset or Custom Size. */
     fun effectiveDimensionsDp(): Pair<Int, Int> {

@@ -43,6 +43,7 @@ import org.junit.Assert.assertTrue
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.sin
+import kotlinx.coroutines.flow.first
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -1011,46 +1012,39 @@ class ZroLiveUpgradeVerificationTest {
         assertFalse(com.example.streaming.ZroStreamCoordinator.uiScrollInProgress.get())
     }
 
-    // --- 27. Heavy Video Overlay Transcoder Rules (4K/75MB -> Crisp 1080p 8 Mbps MP4) ---
+    // --- 27. Zero-Copy Persistable Video Overlay Import (No Compression / No File Duplication) ---
 
     @Test
-    fun videoOverlayTranscoder_targetsCrisp1080p8MbpsAndAlignsDimensions() {
-        // 75 MB 4K video MUST trigger 1080p 8 Mbps transcode
+    fun studioMediaStore_neverCopiesOrCompressesVideoOverlays_andPersistsUriDirectly(): Unit = kotlinx.coroutines.runBlocking {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val overlaysDir = File(ctx.filesDir, StudioMediaStore.OVERLAYS_DIR_NAME)
+        overlaysDir.deleteRecursively()
+
+        val fakeGalleryVideo = File(ctx.cacheDir, "sample_4k_gameplay_intro.mp4").apply {
+            writeBytes(ByteArray(4096) { (it % 97).toByte() })
+        }
+        val sourceUri = android.net.Uri.fromFile(fakeGalleryVideo)
+
+        val res = StudioMediaStore.importMediaToAppStorage(
+            context = ctx,
+            sourceUri = sourceUri,
+            isVideoHint = true
+        ).getOrThrow()
+
+        assertTrue("Expected isVideo = true", res.isVideo)
+        assertEquals(
+            "Video overlay must store original URI directly without copying or transcoding",
+            sourceUri.toString(),
+            res.persistentUri
+        )
+        val copiedFiles = overlaysDir.listFiles()?.filter { it.isFile }.orEmpty()
         assertTrue(
-            com.example.studio.VideoOverlayTranscoder.shouldTranscodeVideo(
-                widthPx = 3840,
-                heightPx = 2160,
-                fileSizeBytes = 75L * 1024L * 1024L
-            )
+            "Zero files should be copied or transcoded into filesDir/overlays/ for video overlays",
+            copiedFiles.isEmpty()
         )
-        // Small 1080p 8 MB clip does NOT need re-encoding
-        assertFalse(
-            com.example.studio.VideoOverlayTranscoder.shouldTranscodeVideo(
-                widthPx = 1920,
-                heightPx = 1080,
-                fileSizeBytes = 8L * 1024L * 1024L
-            )
-        )
-        // Heavy 1080p 35 MB clip MUST trigger transcode to bring size down cleanly
-        assertTrue(
-            com.example.studio.VideoOverlayTranscoder.shouldTranscodeVideo(
-                widthPx = 1920,
-                heightPx = 1080,
-                fileSizeBytes = 35L * 1024L * 1024L
-            )
-        )
-        // Target bitrate is crisp 8 Mbps H.264
-        assertEquals(8_000_000, com.example.studio.VideoOverlayTranscoder.TARGET_BITRATE_BPS)
-        // Landscape 4K -> exact 1920x1080 (8px aligned)
-        val (lw, lh) = com.example.studio.VideoOverlayTranscoder.computeTargetDimensions(3840, 2160)
-        assertEquals(1920, lw)
-        assertEquals(1080, lh)
-        assertEquals(0, lw % 8)
-        assertEquals(0, lh % 8)
-        // Portrait 4K -> exact 1080x1920 (8px aligned)
-        val (pw, ph) = com.example.studio.VideoOverlayTranscoder.computeTargetDimensions(2160, 3840)
-        assertEquals(1080, pw)
-        assertEquals(1920, ph)
+        fakeGalleryVideo.delete()
+        overlaysDir.deleteRecursively()
+        Unit
     }
 
     // --- 28. Ultra-Sharp Zero-Downscale H.264 Encoder & Highp Crisp GL OES Shader ---
@@ -1073,6 +1067,154 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(12_500_000, ZroStreamingEngine.resolveUserVideoBitrateBps(12500))
         assertEquals(20_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(20000))
         assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+    }
+
+    // --- 29. Floating Chat Font Size Preference & Preview Frame Sequence Watchdog ---
+
+    @Test
+    fun overlayChatFontSize_andPreviewSequenceTrackCleanly(): Unit = kotlinx.coroutines.runBlocking {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val store = com.example.data.SettingsStore(ctx)
+        val initialOverlay = com.example.data.model.OverlaySettings(
+            chatFontSize = com.example.data.model.OverlayChatFontSize.LARGE
+        )
+        store.saveOverlaySettings(initialOverlay)
+        val loaded = store.settingsFlow.first()
+        assertEquals(com.example.data.model.OverlayChatFontSize.LARGE, loaded.overlay.chatFontSize)
+        assertEquals(19, loaded.overlay.chatFontSize.spValue)
+
+        // Frame sequence increments monotonically on every captured preview frame
+        val seqBefore = com.example.streaming.ZroStreamCoordinator.localCapturedFrameSeq.value
+        val bmp = Bitmap.createBitmap(64, 36, Bitmap.Config.ARGB_8888)
+        com.example.streaming.ZroStreamCoordinator.updateLocalCapturedFrame(bmp)
+        val seqAfter = com.example.streaming.ZroStreamCoordinator.localCapturedFrameSeq.value
+        assertTrue("Captured frame sequence must increment monotonically", seqAfter > seqBefore)
+        com.example.streaming.ZroStreamCoordinator.updateLocalCapturedFrame(null)
+        Unit
+    }
+
+    // --- 30. Orphaned Leftover Video Blob Cleanup Without Touching Referenced Assets ---
+
+    @Test
+    fun autoStorageCleaner_sweepsLeftoverVideoCopiesAndPreservesReferencedAssets() {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val overlaysDir = File(ctx.filesDir, com.example.studio.AutoStorageCleaner.OVERLAYS_DIR).apply { mkdirs() }
+        val leftoverTranscode = File(overlaysDir, "tmp_1080p_deadbeef.mp4").apply { writeText("leftover_video") }
+        val orphanVideo = File(overlaysDir, "old_copy.mp4").apply { writeText("orphan_video") }
+        val activeOverlay = File(overlaysDir, "overlay_keep.webp").apply { writeText("active_webp") }
+
+        val referenced = setOf(android.net.Uri.fromFile(activeOverlay).toString())
+        val (deleted, _) = com.example.studio.AutoStorageCleaner.cleanupAssetDirectories(ctx, referenced)
+
+        assertTrue("Expected leftover video blobs deleted (deleted=$deleted)", deleted >= 2)
+        assertFalse("Leftover transcoded video must be deleted", leftoverTranscode.exists())
+        assertFalse("Unreferenced copied video must be deleted", orphanVideo.exists())
+        assertTrue("Referenced overlay WebP must remain intact", activeOverlay.exists())
+
+        overlaysDir.deleteRecursively()
+    }
+
+    // --- 31. YouTube liveBroadcasts.transition(complete) URL, Error Parsing & Active Broadcast Persistence ---
+
+    @Test
+    fun youTubeLiveTransitionApi_buildsExactCompleteUrlAndPersistsBroadcastIdUntilCompleted(): Unit = kotlinx.coroutines.runBlocking {
+        val url = com.example.youtube.YouTubeLiveApiClient.buildTransitionBroadcastUrl(
+            broadcastId = "yt_bc_12345",
+            broadcastStatus = "complete"
+        )
+        assertTrue(url.contains("/youtube/v3/liveBroadcasts/transition?"))
+        assertTrue(url.contains("broadcastStatus=complete"))
+        assertTrue(url.contains("id=yt_bc_12345"))
+        assertTrue(url.contains("part=status"))
+
+        assertEquals(
+            "complete",
+            com.example.youtube.YouTubeLiveApiClient.parseTransitionLifeCycleStatus(
+                """{"id":"yt_bc_12345","status":{"lifeCycleStatus":"complete"}}"""
+            )
+        )
+        assertTrue(
+            com.example.youtube.YouTubeLiveApiClient.isAlreadyCompleteError(
+                statusCode = 403,
+                errorReason = "redundantTransition",
+                errorMessage = "Redundant transition"
+            )
+        )
+
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val store = com.example.data.SettingsStore(ctx)
+        store.saveActiveYouTubeBroadcast("yt_bc_12345", "UC_channel_1")
+        assertEquals("yt_bc_12345" to "UC_channel_1", store.getActiveYouTubeBroadcast())
+        store.clearActiveYouTubeBroadcast()
+        assertEquals("" to "", store.getActiveYouTubeBroadcast())
+    }
+
+    // --- 32. Shared Stop Handler Transitions YouTube, Retries Once on Blip, and Skips Manual RTMP ---
+
+    @Test
+    fun sharedStopHandler_transitionsYouTubeRetriesOnceAndPreservesIdOnDoubleFailure(): Unit = kotlinx.coroutines.runBlocking {
+        val ctx = org.robolectric.RuntimeEnvironment.getApplication()
+        val store = com.example.data.SettingsStore(ctx)
+
+        // Case A: Momentary network blip on attempt 1 -> retries once automatically -> succeeds & clears broadcastId
+        com.example.streaming.ZroStreamCoordinator.setActiveYouTubeBroadcast("bc_blip_99", "chan_99")
+        store.saveActiveYouTubeBroadcast("bc_blip_99", "chan_99")
+        var attempts = 0
+        var errorFeedbackCount = 0
+        val recovered = com.example.streaming.ZroStreamCoordinator.completeActiveYouTubeBroadcastInternal(
+            context = ctx,
+            retryDelayMs = 0L,
+            transitionRunner = { _, bid ->
+                attempts++
+                assertEquals("bc_blip_99", bid)
+                if (attempts == 1) Result.failure(java.io.IOException("Temporary timeout"))
+                else Result.success("complete")
+            },
+            tokenProvider = { _, _ -> "ya29.valid_token_sample" },
+            onErrorUiFeedback = { errorFeedbackCount++ }
+        )
+        assertTrue("Expected retry attempt 2 to succeed", recovered)
+        assertEquals("Expected exact 2 attempts (initial + 1 automatic retry)", 2, attempts)
+        assertEquals("No error toast should appear after retry succeeds", 0, errorFeedbackCount)
+        assertFalse(com.example.streaming.ZroStreamCoordinator.hasPendingActiveYouTubeBroadcast())
+        assertEquals("" to "", store.getActiveYouTubeBroadcast())
+
+        // Case B: Double failure keeps broadcastId saved and notifies user once
+        com.example.streaming.ZroStreamCoordinator.setActiveYouTubeBroadcast("bc_fail_77", "chan_77")
+        store.saveActiveYouTubeBroadcast("bc_fail_77", "chan_77")
+        var failAttempts = 0
+        var lastErrorMsg = ""
+        val failedBoth = com.example.streaming.ZroStreamCoordinator.completeActiveYouTubeBroadcastInternal(
+            context = ctx,
+            retryDelayMs = 0L,
+            transitionRunner = { _, _ ->
+                failAttempts++
+                Result.failure(java.io.IOException("Offline"))
+            },
+            tokenProvider = { _, _ -> "ya29.valid_token_sample" },
+            onErrorUiFeedback = { lastErrorMsg = it }
+        )
+        assertFalse("Expected false when both attempts fail", failedBoth)
+        assertEquals(2, failAttempts)
+        assertTrue("Failure feedback should be surfaced", lastErrorMsg.contains("failed to end broadcast", ignoreCase = true))
+        assertEquals("yt broadcastId must stay saved if complete fails", "bc_fail_77", com.example.streaming.ZroStreamCoordinator.activeYouTubeBroadcastId)
+        assertEquals("bc_fail_77" to "chan_77", store.getActiveYouTubeBroadcast())
+
+        // Clean up state for Case C: Manual RTMP-only mode skips YouTube transition API completely
+        com.example.streaming.ZroStreamCoordinator.clearActiveYouTubeBroadcastState()
+        store.clearActiveYouTubeBroadcast()
+        var rtmpModeCalls = 0
+        val manualOk = com.example.streaming.ZroStreamCoordinator.completeActiveYouTubeBroadcastInternal(
+            context = ctx,
+            retryDelayMs = 0L,
+            transitionRunner = { _, _ ->
+                rtmpModeCalls++
+                Result.success("complete")
+            },
+            tokenProvider = { _, _ -> "ya29.valid_token_sample" }
+        )
+        assertTrue(manualOk)
+        assertEquals("Manual RTMP-only mode must never call YouTube transition API", 0, rtmpModeCalls)
     }
 }
 

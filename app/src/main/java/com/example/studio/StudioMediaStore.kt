@@ -21,14 +21,12 @@ import java.util.UUID
 /**
  * Smart, Gallery-Safe Deduped Media Storage for Zro live Studio overlays & scene music.
  *
- * - Stores every imported overlay & audio track inside `context.filesDir/overlays/` under a
- *   SHA-256 content-hash filename so re-adding the same file NEVER creates duplicate copies,
- *   and deleting the source photo/video from the user's Gallery never breaks overlays.
- * - Converts imported static images (PNG/JPG/WebP, up to 2560px long edge) on [Dispatchers.IO]
- *   into **lossless WebP** (`WEBP_LOSSLESS` on API 30+, `WEBP` 100 on API <30), preserving full
- *   alpha transparency at ~150–300 KB.
- * - Hardware-transcodes heavy video overlays (`> 1080p` or `> 20 MB`, e.g. 75 MB 4K) on
- *   [Dispatchers.IO] via [VideoOverlayTranscoder] into crisp `1080p` `8 Mbps` H.264 MP4 (~10–15 MB).
+ * - Stores small static image & audio overlays inside `context.filesDir/overlays/` under a
+ *   SHA-256 content-hash filename so re-adding the same small asset never creates duplicate copies.
+ * - Converts small static images (PNG/JPG/WebP, up to 2560px long edge) on [Dispatchers.IO]
+ *   into lossless/lean WebP (~150–300 KB).
+ * - Keeps ALL video overlays and persistable `content://` gallery media at full original quality
+ *   via persistable URI references with ZERO file copying and ZERO video compression.
  * - Immediately hard-deletes app-managed files (`overlays/`, legacy `active_assets/` &
  *   `studio_media/`) when no scene references them.
  */
@@ -38,7 +36,7 @@ object StudioMediaStore {
     const val ACTIVE_ASSETS_DIR_NAME = AutoStorageCleaner.ACTIVE_ASSETS_DIR
     const val LEGACY_MEDIA_DIR_NAME = AutoStorageCleaner.LEGACY_MEDIA_DIR
     const val MAX_STATIC_IMAGE_DIM_PX = 2560
-    private const val MAX_COPY_BYTES = 250L * 1024L * 1024L // 250 MB safety guard (allows heavy 4K import for transcode)
+    private const val MAX_COPY_BYTES = 60L * 1024L * 1024L // Safety guard for non-persistable small images
     private const val MAX_AUDIO_COPY_BYTES = 60L * 1024L * 1024L // 60 MB audio safety guard
 
     data class PersistedMediaResult(
@@ -67,9 +65,10 @@ object StudioMediaStore {
             val isVideo = isVideoHint || mime.startsWith("video/")
             val isGif = !isVideo && (mime.contains("gif") || sourceUri.toString().endsWith(".gif", ignoreCase = true))
 
-            // Zero-bloat 4K media overlays: when backed by a persistable OpenDocument content:// grant,
-            // read dimensions directly from the document URI without duplicating multi-MB 4K files into filesDir.
-            if (isPersistableContentUri(context, sourceUri)) {
+            // Zero-bloat URI reference: ALWAYS keep videos and persistable content:// gallery URIs as direct
+            // URI references without copying large files or compressing/transcoding video overlays.
+            val hasPersistableGrant = tryTakePersistableReadPermission(context, sourceUri)
+            if (isVideo || hasPersistableGrant || sourceUri.scheme == ContentResolver.SCHEME_CONTENT) {
                 val (w, h) = if (isVideo) {
                     probeVideoDimensionsFromUri(context, sourceUri)
                 } else {
@@ -119,25 +118,6 @@ object StudioMediaStore {
                         finalTemp = encodedWebp
                         ext = "webp"
                         runCatching { tempRaw.delete() }
-                    }
-                } else if (isVideo) {
-                    // Hardware-transcode heavy video overlays (> 1080p or > 20 MB) to crisp 1080p 8 Mbps MP4
-                    val (rawW, rawH) = probeVideoDimensions(tempRaw)
-                    if (VideoOverlayTranscoder.shouldTranscodeVideo(rawW, rawH, tempRaw.length())) {
-                        val transcodedCandidate = File(dir, "tmp_1080p_${UUID.randomUUID().toString().take(12)}.mp4")
-                        val transcodeResult = VideoOverlayTranscoder.transcodeTo1080pMp4(
-                            sourceFile = tempRaw,
-                            outputFile = transcodedCandidate
-                        )
-                        val transcodedFile = transcodeResult.getOrNull()
-                        if (transcodedFile != null && transcodedFile.exists() && transcodedFile.length() > 0L) {
-                            tempOptimized = transcodedFile
-                            finalTemp = transcodedFile
-                            ext = "mp4"
-                            runCatching { tempRaw.delete() }
-                        } else {
-                            runCatching { transcodedCandidate.delete() }
-                        }
                     }
                 }
 
@@ -507,6 +487,22 @@ object StudioMediaStore {
                 perm.isReadPermission && perm.uri.toString() == target
             }
         }.getOrDefault(false)
+    }
+
+    /**
+     * Takes a persistable read URI grant when possible so gallery media works cleanly across restarts
+     * without copying files into internal storage.
+     */
+    fun tryTakePersistableReadPermission(context: Context, uri: Uri): Boolean {
+        if (uri.scheme != ContentResolver.SCHEME_CONTENT) return false
+        if (isPersistableContentUri(context, uri)) return true
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        return isPersistableContentUri(context, uri)
     }
 
     /**

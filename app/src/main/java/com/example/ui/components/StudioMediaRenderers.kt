@@ -7,6 +7,8 @@ import android.graphics.Matrix
 import android.graphics.SurfaceTexture
 import android.media.MediaPlayer
 import android.net.Uri
+import java.io.File
+import java.io.FileNotFoundException
 import android.net.http.SslError
 import android.os.Build
 import android.view.Surface
@@ -92,7 +94,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.concurrent.Executors
 
 /**
@@ -439,9 +440,12 @@ private fun startVideoPlayback(
     onPrepared: () -> Unit,
     onError: (String) -> Unit
 ) {
-    runCatching {
-        playerHolder[0]?.release()
-        val surface = Surface(surfaceTexture)
+    var createdSurface: Surface? = null
+    var createdPlayer: MediaPlayer? = null
+    try {
+        runCatching { playerHolder[0]?.release() }
+        playerHolder[0] = null
+        val surface = Surface(surfaceTexture).also { createdSurface = it }
         val mp = MediaPlayer().apply {
             isLooping = true
             setVolume(0f, 0f) // Keep canvas preview muted so it doesn't feedback into mic
@@ -450,8 +454,7 @@ private fun startVideoPlayback(
             if (parsedUri.scheme == "file" || mediaUri.startsWith("/")) {
                 val path = parsedUri.path ?: mediaUri
                 if (!File(path).exists()) {
-                    onError("Video file missing")
-                    return
+                    throw FileNotFoundException("Missing video file: $path")
                 }
                 setDataSource(path)
             } else {
@@ -459,7 +462,7 @@ private fun startVideoPlayback(
             }
             setOnPreparedListener {
                 onPrepared()
-                it.start()
+                runCatching { it.start() }
             }
             setOnErrorListener { _, _, _ ->
                 onError("Video decode error")
@@ -467,8 +470,19 @@ private fun startVideoPlayback(
             }
             prepareAsync()
         }
+        createdPlayer = mp
         playerHolder[0] = mp
-    }.onFailure {
+    } catch (_: SecurityException) {
+        runCatching { createdPlayer?.release() }
+        runCatching { createdSurface?.release() }
+        onError("Gallery access revoked (re-pick video)")
+    } catch (_: FileNotFoundException) {
+        runCatching { createdPlayer?.release() }
+        runCatching { createdSurface?.release() }
+        onError("Source video moved or deleted")
+    } catch (_: Throwable) {
+        runCatching { createdPlayer?.release() }
+        runCatching { createdSurface?.release() }
         onError("Cannot play video")
     }
 }

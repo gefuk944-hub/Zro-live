@@ -25,6 +25,12 @@ data class YouTubeAutoStreamSetupResult(
     val broadcastTitle: String
 )
 
+class YouTubeApiHttpException(
+    val statusCode: Int,
+    val errorReason: String,
+    message: String
+) : IllegalStateException(message)
+
 /**
  * YouTube Data API v3 REST client using user-scoped OAuth Bearer tokens.
  * Automates fetching channel profile metadata (never email PII) and
@@ -157,9 +163,80 @@ class YouTubeLiveApiClient(
         }
     }
 
+    /**
+     * Transitions an active YouTube LiveBroadcast (e.g. `broadcastStatus = "complete"`) using the
+     * YouTube Data API v3 `liveBroadcasts.transition` endpoint with `part=status`.
+     */
+    suspend fun transitionBroadcast(
+        accessToken: String,
+        broadcastId: String,
+        broadcastStatus: String = "complete"
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = accessToken.trim()
+            val cleanBroadcastId = broadcastId.trim()
+            require(cleanToken.isNotBlank()) { "Missing YouTube OAuth access token." }
+            require(cleanBroadcastId.isNotBlank()) { "Missing active YouTube broadcastId." }
+
+            val req = Request.Builder()
+                .url(buildTransitionBroadcastUrl(cleanBroadcastId, broadcastStatus))
+                .header("Authorization", "Bearer $cleanToken")
+                .post("".toRequestBody(jsonMediaType))
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val (errMsg, errReason) = extractApiErrorDetails(
+                        body,
+                        "Failed to end YouTube broadcast (HTTP ${resp.code})."
+                    )
+                    if (isAlreadyCompleteError(resp.code, errReason, errMsg)) {
+                        return@runCatching broadcastStatus
+                    }
+                    throw YouTubeApiHttpException(
+                        statusCode = resp.code,
+                        errorReason = errReason,
+                        message = errMsg
+                    )
+                }
+                parseTransitionLifeCycleStatus(body).ifBlank { broadcastStatus }
+            }
+        }
+    }
+
     private fun isoNowUtc(): String = formatIsoNowUtc()
 
     companion object {
+        fun buildTransitionBroadcastUrl(
+            broadcastId: String,
+            broadcastStatus: String = "complete"
+        ): String {
+            val encodedId = java.net.URLEncoder.encode(broadcastId.trim(), "UTF-8")
+            val encodedStatus = java.net.URLEncoder.encode(broadcastStatus.trim(), "UTF-8")
+            return "https://www.googleapis.com/youtube/v3/liveBroadcasts/transition?broadcastStatus=$encodedStatus&id=$encodedId&part=status"
+        }
+
+        fun parseTransitionLifeCycleStatus(rawJson: String): String {
+            return runCatching {
+                JSONObject(rawJson)
+                    .optJSONObject("status")
+                    ?.optString("lifeCycleStatus", "")
+                    .orEmpty()
+                    .trim()
+            }.getOrDefault("")
+        }
+
+        fun isAlreadyCompleteError(
+            statusCode: Int,
+            errorReason: String,
+            errorMessage: String
+        ): Boolean {
+            if (statusCode != 400 && statusCode != 403) return false
+            if (errorReason.equals("redundantTransition", ignoreCase = true)) return true
+            return errorMessage.contains("already", ignoreCase = true) &&
+                errorMessage.contains("complete", ignoreCase = true)
+        }
         private fun formatIsoNowUtc(): String {
             val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
             fmt.timeZone = TimeZone.getTimeZone("UTC")
@@ -297,13 +374,22 @@ class YouTubeLiveApiClient(
             }
         }
 
-        private fun extractApiError(rawBody: String, fallback: String): String {
+        private fun extractApiErrorDetails(rawBody: String, fallback: String): Pair<String, String> {
             return runCatching {
                 val obj = JSONObject(rawBody)
                 val err = obj.optJSONObject("error")
-                val msg = err?.optString("message", "").orEmpty().trim()
-                msg.ifBlank { fallback }
-            }.getOrDefault(fallback)
+                val msg = err?.optString("message", "").orEmpty().trim().ifBlank { fallback }
+                val errorsArr = err?.optJSONArray("errors")
+                val reason = if (errorsArr != null && errorsArr.length() > 0) {
+                    errorsArr.optJSONObject(0)?.optString("reason", "").orEmpty().trim()
+                } else {
+                    ""
+                }
+                msg to reason
+            }.getOrDefault(fallback to "")
         }
+
+        private fun extractApiError(rawBody: String, fallback: String): String =
+            extractApiErrorDetails(rawBody, fallback).first
     }
 }

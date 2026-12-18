@@ -293,6 +293,24 @@ class StreamingForegroundService : Service() {
                 }
             }
         }
+        serviceScope.launch {
+            ZroStreamCoordinator.previewRefreshEvents.collect {
+                glCompositor?.requestThumbnailNow()
+                if (!isStreaming.get() && mediaProjection != null && localCaptureVirtualDisplay == null) {
+                    val cfg = ZroStreamCoordinator.currentStreamSettings
+                    val (w, h) = resolveDimensions(cfg.resolution.width, cfg.resolution.height, cfg.effectiveOrientation())
+                    startLocalScreenFrameCapture(mediaProjection!!, w, h)
+                } else {
+                    localCaptureVirtualDisplay?.let { vd ->
+                        runCatching {
+                            val w = activeStreamWidth.takeIf { it > 0 } ?: 1280
+                            val h = activeStreamHeight.takeIf { it > 0 } ?: 720
+                            vd.resize(w, h, resolveDensityDpi())
+                        }
+                    }
+                }
+            }
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -546,6 +564,7 @@ class StreamingForegroundService : Service() {
             },
             onResized = { width, height ->
                 if (width > 0 && height > 0) {
+                    glCompositor?.updateSourceDimensions(width, height)
                     ZroStreamCoordinator.updateTelemetry {
                         it.copy(capturedWidth = width, capturedHeight = height)
                     }
@@ -734,6 +753,7 @@ class StreamingForegroundService : Service() {
                         },
                         onResized = { width, height ->
                             if (width > 0 && height > 0) {
+                                glCompositor?.updateSourceDimensions(width, height)
                                 ZroStreamCoordinator.updateTelemetry {
                                     it.copy(capturedWidth = width, capturedHeight = height)
                                 }
@@ -1032,6 +1052,7 @@ class StreamingForegroundService : Service() {
             var paddedTmp: Bitmap? = null
             val srcCrop = Rect(0, 0, capW, capH)
             val dstCrop = Rect(0, 0, capW, capH)
+            val copyPaint = android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG)
 
             // Reuse a single downscaled mirror buffer when acting as Dual-Phone Phone 1 (eliminates a 2nd VirtualDisplay!)
             val mirrorW = 854
@@ -1070,7 +1091,7 @@ class StreamingForegroundService : Service() {
                         }
                         tmp.copyPixelsFromBuffer(plane.buffer)
                         val dstCanvas = frontCanvases[nextIdx] ?: Canvas(outBmp).also { frontCanvases[nextIdx] = it }
-                        dstCanvas.drawBitmap(tmp, srcCrop, dstCrop, null)
+                        dstCanvas.drawBitmap(tmp, srcCrop, dstCrop, copyPaint)
                     }
                     writeIndex = nextIdx
                     ZroStreamCoordinator.updateLocalCapturedFrame(outBmp)
@@ -1582,6 +1603,7 @@ class StreamingForegroundService : Service() {
 
     private fun createOrUpdateVirtualDisplay(projection: MediaProjection, width: Int, height: Int, surface: Surface?) {
         val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+        glCompositor?.updateSourceDimensions(sharpW, sharpH)
         virtualDisplay = streamingEngine.createOrUpdateVirtualDisplay(
             projection = projection,
             name = "ZroLiveCapture",
@@ -2470,6 +2492,10 @@ class StreamingForegroundService : Service() {
         }
 
         ZroStreamCoordinator.resetToIdle(error = error)
+        if (wasCleanStop) {
+            // RTMP encoder & socket are now closed cleanly — transition YouTube broadcast to "complete" if active
+            ZroStreamCoordinator.completeActiveYouTubeBroadcastIfNeeded(applicationContext)
+        }
         if (wasStreaming || finishedSessionId != null) {
             ZroStreamCoordinator.notifyStreamFinalized(
                 ZroStreamCoordinator.StreamFinalStats(

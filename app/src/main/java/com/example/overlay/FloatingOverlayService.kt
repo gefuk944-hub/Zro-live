@@ -14,10 +14,15 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.IBinder
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.Settings
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -25,33 +30,30 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceError
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import com.example.MainActivity
 import com.example.R
+import com.example.audio.BackgroundMusicEngine
+import com.example.chat.LiveStreamStats
 import com.example.chat.YouTubeLiveChatAutoResolver
+import com.example.data.model.OverlayChatFontSize
 import com.example.data.model.OverlayCorner
 import com.example.data.model.OverlayIconShape
 import com.example.data.model.StreamLifecycleState
+import com.example.data.model.YouTubeChatMessage
 import com.example.dualphone.DualPhoneEngine
 import com.example.streaming.StreamNotificationManager
 import com.example.streaming.StreamStateManager
 import com.example.streaming.ZroStreamCoordinator
 import com.example.studio.SceneSlot
-import android.text.SpannableStringBuilder
-import android.text.Spanned
-import android.text.style.ForegroundColorSpan
-import com.example.audio.BackgroundMusicEngine
-import com.example.chat.LiveStreamStats
 import com.example.studio.StudioWorkspaceReducer
 import com.example.telemetry.DeviceTelemetryMonitor
 import kotlinx.coroutines.CoroutineScope
@@ -61,6 +63,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
@@ -198,13 +201,18 @@ class FloatingOverlayService : Service() {
     private var previewTabContainer: LinearLayout? = null
     private var previewImageView: ImageView? = null
     private var previewHintText: TextView? = null
+    private var previewWatchdogJob: Job? = null
+    @Volatile private var lastPreviewFrameArrivalMs: Long = 0L
 
     private var chatTabContainer: LinearLayout? = null
-    private var chatWebHostView: FrameLayout? = null
+    private var chatFeedHostView: FrameLayout? = null
+    private var chatScrollView: ScrollView? = null
+    private var chatMessagesColumn: LinearLayout? = null
+    private var chatStatusText: TextView? = null
     private var chatEmptyStateText: TextView? = null
-    private var chatWebView: WebView? = null
+    private var chatFontButtons: Map<OverlayChatFontSize, TextView> = emptyMap()
+    private var chatInputField: EditText? = null
     private var ownChatResolveJob: Job? = null
-    private var chatWebLoaded = false
     private var lastLoadedChatVideoId: String? = null
 
     private var controlsTabContainer: LinearLayout? = null
@@ -595,7 +603,7 @@ class FloatingOverlayService : Service() {
         previewTabContainer = previewSection
         panel.addView(previewSection)
 
-        // --- TAB 2: CLEAN OWN-CHANNEL-ONLY LIVE CHAT (NO SIGN-IN BAR / NO BROWSE PAGE) ---
+        // --- TAB 2: AUTO-SYNCED NATIVE LIVE CHAT (FONT SIZE CONTROLS + SEND MESSAGE) ---
         val chatSection = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
@@ -605,7 +613,45 @@ class FloatingOverlayService : Service() {
             ).apply { bottomMargin = dp(8) }
         }
 
-        val chatWebHost = FrameLayout(this).apply {
+        // Top Chat Header: Status + S/M/L Font Size Pills + Refresh
+        val chatToolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = dp(6) }
+        }
+        val chatStatusTv = TextView(this).apply {
+            text = ZroStreamCoordinator.liveChatStatusText.value
+            setTextColor(Color.parseColor("#94A3B8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            typeface = Typeface.DEFAULT_BOLD
+            maxLines = 1
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        chatStatusText = chatStatusTv
+        chatToolbar.addView(chatStatusTv)
+
+        val fontPillMap = linkedMapOf<OverlayChatFontSize, TextView>()
+        OverlayChatFontSize.entries.forEach { fontOpt ->
+            val pill = createMicroPill(fontOpt.shortLabel) {
+                ZroStreamCoordinator.requestUpdateOverlayChatFontSize(fontOpt)
+            }
+            fontPillMap[fontOpt] = pill
+            chatToolbar.addView(pill)
+        }
+        chatFontButtons = fontPillMap
+
+        val refreshChatPill = createMicroPill("↻") {
+            ZroStreamCoordinator.requestRefreshLiveChat()
+            discoverLiveVideoIdForOverlay(force = true)
+        }
+        chatToolbar.addView(refreshChatPill)
+        chatSection.addView(chatToolbar)
+
+        // Live Chat Feed Container
+        val chatHost = FrameLayout(this).apply {
             id = View.generateViewId()
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -623,10 +669,31 @@ class FloatingOverlayService : Service() {
                 }
             }
         }
+        val chatScroll = ScrollView(this).apply {
+            isVerticalScrollBarEnabled = true
+            overScrollMode = View.OVER_SCROLL_NEVER
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        val messagesCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+        chatScroll.addView(messagesCol)
+        chatScrollView = chatScroll
+        chatMessagesColumn = messagesCol
+        chatHost.addView(chatScroll)
+
         val emptyChatTv = TextView(this).apply {
             text = "Waiting for your live chat..."
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, ZroStreamCoordinator.overlayChatFontSize.value.spValue.toFloat())
             gravity = Gravity.CENTER
             setPadding(dp(14), dp(12), dp(14), dp(12))
             layoutParams = FrameLayout.LayoutParams(
@@ -635,9 +702,77 @@ class FloatingOverlayService : Service() {
             )
         }
         chatEmptyStateText = emptyChatTv
-        chatWebHost.addView(emptyChatTv)
-        chatWebHostView = chatWebHost
-        chatSection.addView(chatWebHost)
+        chatHost.addView(emptyChatTv)
+        chatFeedHostView = chatHost
+        chatSection.addView(chatHost)
+
+        // Bottom Send Message Bar (EditText + Send Button with dynamic IME focus toggle)
+        val composerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(6) }
+        }
+        val inputEt = EditText(this).apply {
+            hint = "Reply to live chat..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            maxLines = 2
+            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF14171D"))
+                cornerRadius = dp(8).toFloat()
+                setStroke(dp(1), Color.parseColor("#475569"))
+            }
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = dp(6)
+            }
+            setOnTouchListener { v, event ->
+                if (event.action == MotionEvent.ACTION_DOWN) {
+                    setOverlayInputFocusEnabled(true)
+                    v.requestFocus()
+                }
+                false
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                setOverlayInputFocusEnabled(hasFocus)
+                if (hasFocus) {
+                    showKeyboardForInput(this)
+                }
+            }
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND) {
+                    submitFloatingChatInput()
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        chatInputField = inputEt
+        composerRow.addView(inputEt)
+
+        val sendChatBtn = TextView(this).apply {
+            text = "Send"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setPadding(dp(14), dp(9), dp(14), dp(9))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FF2563EB"))
+                cornerRadius = dp(8).toFloat()
+            }
+            setOnClickListener { submitFloatingChatInput() }
+        }
+        composerRow.addView(sendChatBtn)
+        chatSection.addView(composerRow)
+
         chatTabContainer = chatSection
         panel.addView(chatSection)
 
@@ -807,7 +942,7 @@ class FloatingOverlayService : Service() {
         val streamBtn = createCompactTile("Start Live", "#2563EB") {
             val state = ZroStreamCoordinator.telemetry.value.state
             if (state.isActive) {
-                ZroStreamCoordinator.requestStopStream(this)
+                ZroStreamCoordinator.stopLiveStream(this)
             } else {
                 ZroStreamCoordinator.requestStartLiveFromOverlay()
                 openAppDestination(ZroStreamCoordinator.DeepLinkTarget.LIVE_CONTROLS)
@@ -883,21 +1018,37 @@ class FloatingOverlayService : Service() {
             }
         }
         scope.launch {
-            ZroStreamCoordinator.localCapturedFrame.collectLatest { bmp ->
+            combine(
+                ZroStreamCoordinator.localCapturedFrame,
+                ZroStreamCoordinator.localCapturedFrameSeq
+            ) { bmp, _ -> bmp }.collectLatest { bmp ->
+                lastPreviewFrameArrivalMs = SystemClock.elapsedRealtime()
                 updateLivePreviewBitmap(bmp)
             }
         }
         scope.launch {
             DualPhoneEngine.shared.mirroredFrame.collectLatest { bmp ->
                 if (ZroStreamCoordinator.localCapturedFrame.value == null) {
+                    lastPreviewFrameArrivalMs = SystemClock.elapsedRealtime()
                     updateLivePreviewBitmap(bmp)
                 }
             }
         }
         scope.launch {
+            combine(
+                ZroStreamCoordinator.liveChatMessages,
+                ZroStreamCoordinator.liveChatStatusText,
+                ZroStreamCoordinator.overlayChatFontSize
+            ) { msgs, status, fontSize ->
+                Triple(msgs, status, fontSize)
+            }.collectLatest { (msgs, status, fontSize) ->
+                renderNativeLiveChat(msgs, status, fontSize)
+            }
+        }
+        scope.launch {
             ZroStreamCoordinator.detectedLiveVideoId.collectLatest { videoId ->
                 if (videoId.isNotBlank() && isExpanded && activeTab == PanelTab.CHAT && videoId != lastLoadedChatVideoId) {
-                    loadOrDiscoverLiveChat(forceReload = false)
+                    discoverLiveVideoIdForOverlay(force = false)
                 }
             }
         }
@@ -1119,15 +1270,27 @@ class FloatingOverlayService : Service() {
         styleTabChip(tabControlsBtn, tab == PanelTab.CONTROLS)
 
         // Activate lightweight GL preview thumbnail ONLY while Preview tab is open and visible
-        ZroStreamCoordinator.setFloatingPreviewActive(isExpanded && tab == PanelTab.PREVIEW)
-
-        if (isExpanded && tab == PanelTab.PREVIEW) {
+        val previewShouldRun = isExpanded && tab == PanelTab.PREVIEW
+        ZroStreamCoordinator.setFloatingPreviewActive(previewShouldRun)
+        if (previewShouldRun) {
+            startPreviewStaleWatchdog()
             val latest = ZroStreamCoordinator.localCapturedFrame.value
                 ?: DualPhoneEngine.shared.mirroredFrame.value
             updateLivePreviewBitmap(latest)
+            ZroStreamCoordinator.requestPreviewRefresh()
+        } else {
+            stopPreviewStaleWatchdog()
+        }
+        if (tab != PanelTab.CHAT) {
+            setOverlayInputFocusEnabled(false)
         }
         if (isExpanded && tab == PanelTab.CHAT) {
-            loadOrDiscoverLiveChat(forceReload = false)
+            renderNativeLiveChat(
+                messages = ZroStreamCoordinator.liveChatMessages.value,
+                statusText = ZroStreamCoordinator.liveChatStatusText.value,
+                fontSize = ZroStreamCoordinator.overlayChatFontSize.value
+            )
+            discoverLiveVideoIdForOverlay(force = false)
         }
     }
 
@@ -1139,7 +1302,7 @@ class FloatingOverlayService : Service() {
             }
             previewCard.requestLayout()
         }
-        val chatHost = chatWebHostView
+        val chatHost = chatFeedHostView
         if (chatHost != null) {
             chatHost.layoutParams = (chatHost.layoutParams as LinearLayout.LayoutParams).apply {
                 height = dp(if (panelTallMode) 296 else 212)
@@ -1152,110 +1315,164 @@ class FloatingOverlayService : Service() {
         val iv = previewImageView ?: return
         if (bmp != null && !bmp.isRecycled) {
             iv.setImageBitmap(bmp)
+            iv.invalidate()
             previewHintText?.visibility = View.GONE
         } else {
             iv.setImageDrawable(null)
+            iv.invalidate()
             previewHintText?.visibility = View.VISIBLE
         }
     }
 
-    private fun showCleanChatWaitingState() {
-        chatWebView?.visibility = View.GONE
-        chatEmptyStateText?.visibility = View.VISIBLE
-    }
-
-    private fun showCleanChatWebView() {
-        chatEmptyStateText?.visibility = View.GONE
-        chatWebView?.visibility = View.VISIBLE
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun ensureChatWebView(): WebView? {
-        chatWebView?.let { return it }
-        val host = chatWebHostView ?: return null
-        return runCatching {
-            val wv = WebView(this).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
-                visibility = View.GONE
-                setBackgroundColor(Color.parseColor("#FF0B0D10"))
-                overScrollMode = View.OVER_SCROLL_NEVER
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    mediaPlaybackRequiresUserGesture = false
-                    mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                    useWideViewPort = true
-                    loadWithOverviewMode = true
-                    userAgentString = YouTubeLiveChatAutoResolver.sanitizeWebViewUserAgent(userAgentString)
-                }
-                val webViewInstance = this
-                CookieManager.getInstance().apply {
-                    setAcceptCookie(true)
-                    setAcceptThirdPartyCookies(webViewInstance, true)
-                    flush()
-                }
-                webChromeClient = WebChromeClient()
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                        val url = request?.url?.toString().orEmpty()
-                        // Strictly block navigation away from live_chat (never show YouTube Home/Search/Sign-in pages)
-                        return !YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl(url)
-                    }
-
-                    override fun onPageFinished(view: WebView?, url: String?) {
-                        super.onPageFinished(view, url)
-                        runCatching { CookieManager.getInstance().flush() }
-                        val currentUrl = url.orEmpty()
-                        if (YouTubeLiveChatAutoResolver.isAllowedPopoutChatUrl(currentUrl)) {
-                            view?.evaluateJavascript(YouTubeLiveChatAutoResolver.HIDE_LIVE_CHAT_SIGNIN_CSS_JS, null)
-                            showCleanChatWebView()
-                        } else {
-                            showCleanChatWaitingState()
-                        }
-                    }
-
-                    override fun onReceivedError(
-                        view: WebView?,
-                        request: WebResourceRequest?,
-                        error: WebResourceError?
-                    ) {
-                        if (request?.isForMainFrame != true) return
-                        showCleanChatWaitingState()
+    private fun startPreviewStaleWatchdog() {
+        if (previewWatchdogJob?.isActive == true) return
+        lastPreviewFrameArrivalMs = SystemClock.elapsedRealtime()
+        previewWatchdogJob = scope.launch {
+            while (isActive && isExpanded && activeTab == PanelTab.PREVIEW) {
+                delay(900L)
+                if (!isExpanded || activeTab != PanelTab.PREVIEW) break
+                val captureRunning = ZroStreamCoordinator.isSessionActive() || ZroStreamCoordinator.isCaptureActive()
+                if (captureRunning) {
+                    val elapsedSinceFrame = SystemClock.elapsedRealtime() - lastPreviewFrameArrivalMs
+                    if (elapsedSinceFrame >= 900L) {
+                        ZroStreamCoordinator.requestPreviewRefresh()
                     }
                 }
             }
-            host.addView(wv, 0)
-            chatWebView = wv
-            wv
-        }.getOrNull()
+        }
     }
 
-    private fun loadOrDiscoverLiveChat(forceReload: Boolean) {
-        val wv = ensureChatWebView() ?: return
+    private fun stopPreviewStaleWatchdog() {
+        previewWatchdogJob?.cancel()
+        previewWatchdogJob = null
+    }
+
+    private fun setOverlayInputFocusEnabled(focusable: Boolean) {
+        val wm = windowManager ?: return
+        val root = rootContainer ?: return
+        val lp = layoutParams ?: return
+        val desiredFlags = if (focusable) {
+            OVERLAY_WINDOW_FLAGS and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+        } else {
+            OVERLAY_WINDOW_FLAGS
+        }
+        if (lp.flags != desiredFlags) {
+            lp.flags = desiredFlags
+            runCatching { wm.updateViewLayout(root, lp) }
+        }
+        if (!focusable) {
+            chatInputField?.let { et ->
+                et.clearFocus()
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(et.windowToken, 0)
+            }
+        }
+    }
+
+    private fun showKeyboardForInput(editText: EditText) {
+        editText.post {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(editText, InputMethodManager.SHOW_IMPLICIT)
+        }
+    }
+
+    private fun submitFloatingChatInput() {
+        val et = chatInputField ?: return
+        val text = et.text?.toString()?.trim().orEmpty()
+        if (text.isNotEmpty()) {
+            ZroStreamCoordinator.requestSendLiveChatMessage(text)
+            et.setText("")
+        }
+        setOverlayInputFocusEnabled(false)
+    }
+
+    private fun renderNativeLiveChat(
+        messages: List<YouTubeChatMessage>,
+        statusText: String,
+        fontSize: OverlayChatFontSize
+    ) {
+        chatStatusText?.text = statusText
+        chatFontButtons.forEach { (sz, btn) ->
+            val selected = sz == fontSize
+            btn.setTextColor(Color.parseColor(if (selected) "#FFFFFFFF" else "#FFE2E8F0"))
+            btn.background = GradientDrawable().apply {
+                setColor(Color.parseColor(if (selected) "#FF2563EB" else "#FF14171D"))
+                cornerRadius = dp(7).toFloat()
+                setStroke(dp(1), Color.parseColor(if (selected) "#FF60A5FA" else "#33FFFFFF"))
+            }
+        }
+
+        val col = chatMessagesColumn ?: return
+        val emptyTv = chatEmptyStateText
+        val sp = fontSize.spValue.toFloat()
+
+        if (messages.isEmpty()) {
+            col.removeAllViews()
+            emptyTv?.visibility = View.VISIBLE
+            emptyTv?.setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+            emptyTv?.text = statusText.ifBlank { "Waiting for chat messages..." }
+            return
+        }
+
+        emptyTv?.visibility = View.GONE
+        col.removeAllViews()
+        val recent = messages.takeLast(60)
+        for (msg in recent) {
+            val rowTv = TextView(this).apply {
+                val authorColor = when {
+                    msg.isOwner -> "#FBBF24"
+                    msg.isModerator -> "#34D399"
+                    else -> "#60A5FA"
+                }
+                val builder = SpannableStringBuilder().apply {
+                    val authorPrefix = if (msg.isOwner) "★ ${msg.authorName}: " else "${msg.authorName}: "
+                    append(authorPrefix)
+                    setSpan(
+                        ForegroundColorSpan(Color.parseColor(authorColor)),
+                        0,
+                        authorPrefix.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                    val msgStart = length
+                    append(msg.messageText)
+                    setSpan(
+                        ForegroundColorSpan(Color.WHITE),
+                        msgStart,
+                        length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
+                }
+                text = builder
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+                setLineSpacing(dp(3).toFloat(), 1.12f)
+                setPadding(dp(8), dp(6), dp(8), dp(6))
+                background = GradientDrawable().apply {
+                    setColor(Color.parseColor("#FF14171D"))
+                    cornerRadius = dp(7).toFloat()
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+            col.addView(rowTv)
+        }
+        chatScrollView?.post {
+            chatScrollView?.fullScroll(View.FOCUS_DOWN)
+        }
+    }
+
+    private fun discoverLiveVideoIdForOverlay(force: Boolean) {
         val knownId = YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(
             ZroStreamCoordinator.detectedLiveVideoId.value.ifBlank {
                 ZroStreamCoordinator.currentStreamSettings.youtubeVideoId
             }
         )
         if (knownId != null) {
-            if (!forceReload && chatWebLoaded && lastLoadedChatVideoId == knownId) {
-                showCleanChatWebView()
-                return
-            }
-            val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(knownId) ?: return
             lastLoadedChatVideoId = knownId
-            chatWebLoaded = true
-            showCleanChatWebView()
-            wv.loadUrl(popout)
             return
         }
-
-        showCleanChatWaitingState()
-        if (ownChatResolveJob?.isActive == true && !forceReload) return
+        if (ownChatResolveJob?.isActive == true && !force) return
         ownChatResolveJob?.cancel()
         ownChatResolveJob = scope.launch {
             val cookies = runCatching {
@@ -1266,16 +1483,8 @@ class FloatingOverlayService : Service() {
                 cookieHeader = cookies
             )
             if (ownVideoId != null) {
-                ZroStreamCoordinator.updateDetectedLiveVideoId(ownVideoId)
-                val popout = YouTubeLiveChatAutoResolver.buildPopoutLiveChatUrl(ownVideoId) ?: return@launch
                 lastLoadedChatVideoId = ownVideoId
-                chatWebLoaded = true
-                showCleanChatWebView()
-                wv.loadUrl(popout)
-            } else {
-                chatWebLoaded = false
-                lastLoadedChatVideoId = null
-                showCleanChatWaitingState()
+                ZroStreamCoordinator.updateDetectedLiveVideoId(ownVideoId)
             }
         }
     }
@@ -1517,16 +1726,26 @@ class FloatingOverlayService : Service() {
             drawerOpacityBtn?.text = "100%"
         }
         drawerPanel?.visibility = if (expand) View.VISIBLE else View.GONE
-        ZroStreamCoordinator.setFloatingPreviewActive(expand && activeTab == PanelTab.PREVIEW)
+        val previewActive = expand && activeTab == PanelTab.PREVIEW
+        ZroStreamCoordinator.setFloatingPreviewActive(previewActive)
         if (expand) {
             if (activeTab == PanelTab.PREVIEW) {
+                startPreviewStaleWatchdog()
                 updateLivePreviewBitmap(
                     ZroStreamCoordinator.localCapturedFrame.value
                         ?: DualPhoneEngine.shared.mirroredFrame.value
                 )
             } else if (activeTab == PanelTab.CHAT) {
-                loadOrDiscoverLiveChat(forceReload = false)
+                renderNativeLiveChat(
+                    messages = ZroStreamCoordinator.liveChatMessages.value,
+                    statusText = ZroStreamCoordinator.liveChatStatusText.value,
+                    fontSize = ZroStreamCoordinator.overlayChatFontSize.value
+                )
+                discoverLiveVideoIdForOverlay(force = false)
             }
+        } else {
+            stopPreviewStaleWatchdog()
+            setOverlayInputFocusEnabled(false)
         }
         refreshControlsText()
     }
@@ -1803,23 +2022,20 @@ class FloatingOverlayService : Service() {
     private fun removeOverlay() {
         realStatsPollJob?.cancel()
         realStatsPollJob = null
+        previewWatchdogJob?.cancel()
+        previewWatchdogJob = null
         ownChatResolveJob?.cancel()
         ownChatResolveJob = null
+        setOverlayInputFocusEnabled(false)
         hideCancelDropTarget()
         ZroStreamCoordinator.setFloatingPreviewActive(false)
-        chatWebView?.let { wv ->
-            runCatching {
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                wv.clearHistory()
-                wv.removeAllViews()
-                wv.destroy()
-            }
-        }
-        chatWebView = null
-        chatWebHostView = null
+        chatFeedHostView = null
+        chatScrollView = null
+        chatMessagesColumn = null
+        chatStatusText = null
         chatEmptyStateText = null
-        chatWebLoaded = false
+        chatFontButtons = emptyMap()
+        chatInputField = null
         lastLoadedChatVideoId = null
 
         rootContainer?.let { view ->

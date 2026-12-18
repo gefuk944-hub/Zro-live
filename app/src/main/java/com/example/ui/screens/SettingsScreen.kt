@@ -806,6 +806,20 @@ fun SettingsScreen(
                                         )
                                     }
                                 }
+
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text("Floating Live Chat Text Size", style = MaterialTheme.typography.titleSmall, color = Color.White)
+                                Spacer(modifier = Modifier.height(6.dp))
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    com.example.data.model.OverlayChatFontSize.entries.forEach { fs ->
+                                        FilterChip(
+                                            selected = settings.overlay.chatFontSize == fs,
+                                            onClick = { onUpdateOverlay(settings.overlay.copy(chatFontSize = fs)) },
+                                            label = { Text("${fs.label} (${fs.spValue}sp)") },
+                                            modifier = Modifier.testTag("overlay_chat_font_${fs.name.lowercase()}")
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

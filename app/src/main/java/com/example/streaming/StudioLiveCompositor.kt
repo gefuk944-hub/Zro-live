@@ -777,7 +777,8 @@ class StudioLiveCompositor(private val context: Context) {
         if (failedKeys.contains(cacheKey)) return null
 
         val rawKey = "uri:$uriStr"
-        val rawBmp = bitmapCache.get(rawKey)?.takeIf { !it.isRecycled } ?: decodeUriBitmap(uriStr)?.also {
+        val isVideoLayer = layer.type == LayerSourceType.VIDEO_OVERLAY
+        val rawBmp = bitmapCache.get(rawKey)?.takeIf { !it.isRecycled } ?: decodeUriBitmap(uriStr, isVideoLayer)?.also {
             bitmapCache.put(rawKey, it)
         }
         if (rawBmp == null) {
@@ -794,7 +795,15 @@ class StudioLiveCompositor(private val context: Context) {
         }
     }
 
-    private fun decodeUriBitmap(uriStr: String): Bitmap? {
+    private fun decodeUriBitmap(uriStr: String, isVideoLayer: Boolean): Bitmap? {
+        if (isVideoLayer) {
+            return com.example.studio.StudioMediaStore.decodeScaledBitmap(
+                context = context,
+                uriString = uriStr,
+                isVideo = true,
+                maxDimensionPx = 1280
+            )
+        }
         return try {
             val uri = Uri.parse(uriStr)
             val (rawW, rawH) = com.example.studio.StudioMediaStore.probeImageDimensionsFromUri(context, uri)
@@ -811,7 +820,7 @@ class StudioLiveCompositor(private val context: Context) {
                 }
                 BitmapFactory.decodeStream(s, null, opts)
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

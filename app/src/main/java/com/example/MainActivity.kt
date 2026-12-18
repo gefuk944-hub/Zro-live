@@ -522,8 +522,20 @@ private fun ZroMainShell(
         )
     }
 
+    val persistableOpenDocument = remember {
+        object : ActivityResultContracts.OpenDocument() {
+            override fun createIntent(context: Context, input: Array<String>): Intent {
+                return super.createIntent(context, input).apply {
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                }
+            }
+        }
+    }
+
     val thumbnailPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -534,7 +546,7 @@ private fun ZroMainShell(
     }
 
     val overlayLogoPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -545,7 +557,7 @@ private fun ZroMainShell(
     }
 
     val imageOverlayPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -556,7 +568,7 @@ private fun ZroMainShell(
     }
 
     val videoOverlayPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         if (uri != null) {
             runCatching {
@@ -567,7 +579,7 @@ private fun ZroMainShell(
     }
 
     val layerBackgroundPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         val layerId = pendingBgLayerId
         pendingBgLayerId = null
@@ -580,7 +592,7 @@ private fun ZroMainShell(
     }
 
     val replaceLayerMediaPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         val layerId = pendingReplaceLayerId
         pendingReplaceLayerId = null
@@ -599,7 +611,7 @@ private fun ZroMainShell(
 
     // Per-screen Background Music picker (ACTION_OPEN_DOCUMENT with persistable read URI permission)
     val sceneBackgroundMusicPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
+        contract = persistableOpenDocument
     ) { uri ->
         val targetSlot = pendingMusicSceneSlot
         pendingMusicSceneSlot = null

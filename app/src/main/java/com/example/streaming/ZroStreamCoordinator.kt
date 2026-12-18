@@ -8,6 +8,7 @@ import com.example.chat.LiveStreamStats
 import com.example.data.model.AudioSettings
 import com.example.data.model.CaptureMode
 import com.example.data.model.LiveVideoSource
+import com.example.data.model.OverlayChatFontSize
 import com.example.data.model.OverlaySettings
 import com.example.data.model.PerformanceSettings
 import com.example.data.model.StreamHealth
@@ -17,7 +18,18 @@ import com.example.data.model.StreamSettings
 import com.example.data.model.YouTubeChatMessage
 import com.example.studio.SceneSlot
 import com.example.studio.StudioWorkspaceState
+import android.os.Handler
+import android.os.Looper
+import android.widget.Toast
+import com.example.data.SettingsStore
 import com.example.telemetry.DeviceTelemetryMonitor
+import com.example.youtube.YouTubeAccountManager
+import com.example.youtube.YouTubeApiHttpException
+import com.example.youtube.YouTubeLiveApiClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -25,6 +37,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
@@ -64,6 +80,10 @@ object ZroStreamCoordinator {
     private val _localCapturedFrame = MutableStateFlow<Bitmap?>(null)
     val localCapturedFrame: StateFlow<Bitmap?> = _localCapturedFrame.asStateFlow()
 
+    /** Monotonic frame sequence incremented on every captured frame push (prevents Bitmap reference staleness). */
+    private val _localCapturedFrameSeq = MutableStateFlow(0L)
+    val localCapturedFrameSeq: StateFlow<Long> = _localCapturedFrameSeq.asStateFlow()
+
     /** Latest live OBS studio workspace (scenes, layers, crops, opacity, text, BRB) rendered straight into the live stream. */
     private val _activeStudioWorkspace = MutableStateFlow(StudioWorkspaceState())
     val activeStudioWorkspace: StateFlow<StudioWorkspaceState> = _activeStudioWorkspace.asStateFlow()
@@ -71,6 +91,14 @@ object ZroStreamCoordinator {
     /** Latest YouTube live chat messages rendered inside CHAT_OVERLAY layers on the live broadcast canvas. */
     private val _liveChatMessages = MutableStateFlow<List<YouTubeChatMessage>>(emptyList())
     val liveChatMessages: StateFlow<List<YouTubeChatMessage>> = _liveChatMessages.asStateFlow()
+
+    /** Human-readable live chat connection status shared across In-App & Floating Live Chat. */
+    private val _liveChatStatusText = MutableStateFlow("Waiting for chat messages...")
+    val liveChatStatusText: StateFlow<String> = _liveChatStatusText.asStateFlow()
+
+    /** Synchronized floating live chat text size preference (Small / Medium / Large). */
+    private val _overlayChatFontSize = MutableStateFlow(OverlayChatFontSize.MEDIUM)
+    val overlayChatFontSize: StateFlow<OverlayChatFontSize> = _overlayChatFontSize.asStateFlow()
 
     /** Latest real phone temperature label (e.g. "36.4°C" or "Unmeasured") shared with Notification & Floating Overlay. */
     private val _deviceTemperatureLabel = MutableStateFlow("Unmeasured")
@@ -96,6 +124,21 @@ object ZroStreamCoordinator {
 
     private val _streamStopCallback = MutableSharedFlow<StreamFinalStats>(extraBufferCapacity = 4)
     val streamStopCallback: SharedFlow<StreamFinalStats> = _streamStopCallback.asSharedFlow()
+
+    private val _previewRefreshEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val previewRefreshEvents: SharedFlow<Unit> = _previewRefreshEvents.asSharedFlow()
+
+    private val _sendChatEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val sendChatEvents: SharedFlow<String> = _sendChatEvents.asSharedFlow()
+
+    private val _refreshChatEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 4)
+    val refreshChatEvents: SharedFlow<Unit> = _refreshChatEvents.asSharedFlow()
+
+    private val _overlayChatFontSizeEvents = MutableSharedFlow<OverlayChatFontSize>(extraBufferCapacity = 4)
+    val overlayChatFontSizeEvents: SharedFlow<OverlayChatFontSize> = _overlayChatFontSizeEvents.asSharedFlow()
+
+    private val _broadcastStopMessages = MutableSharedFlow<String>(extraBufferCapacity = 4)
+    val broadcastStopMessages: SharedFlow<String> = _broadcastStopMessages.asSharedFlow()
 
     enum class AudioQuickAction { TOGGLE_MIC, TOGGLE_GAME, TOGGLE_TEAM, TOGGLE_MUSIC }
 
@@ -129,9 +172,14 @@ object ZroStreamCoordinator {
     @Volatile var currentOverlaySettings: OverlaySettings = OverlaySettings()
     @Volatile var currentPerfSettings: PerformanceSettings = PerformanceSettings()
     @Volatile var activeSceneSlotName: String = SceneSlot.GAMEPLAY_LIVE.name
+    @Volatile var activeYouTubeBroadcastId: String = ""
+    @Volatile var activeYouTubeBroadcastChannelId: String = ""
     @Volatile var pendingMediaProjectionResultCode: Int = 0
     @Volatile var pendingMediaProjectionData: Intent? = null
     @Volatile var pendingCaptureMode: CaptureMode = CaptureMode.FULL_SCREEN
+
+    private val coordinatorIoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val broadcastStopMutex = Mutex()
 
     // Live pre-stream capture preview surface (bound by LiveStudioScreen SurfaceView)
     val previewSurfaceRef = AtomicReference<Surface?>(null)
@@ -173,10 +221,18 @@ object ZroStreamCoordinator {
 
     fun updateLocalCapturedFrame(bitmap: Bitmap?) {
         _localCapturedFrame.value = bitmap
+        _localCapturedFrameSeq.value = _localCapturedFrameSeq.value + 1L
+    }
+
+    fun requestPreviewRefresh() {
+        _previewRefreshEvents.tryEmit(Unit)
     }
 
     fun setFloatingPreviewActive(active: Boolean) {
         _floatingPreviewActive.value = active
+        if (active) {
+            _previewRefreshEvents.tryEmit(Unit)
+        }
     }
 
     fun updateDetectedLiveVideoId(videoId: String) {
@@ -221,6 +277,32 @@ object ZroStreamCoordinator {
 
     fun updateLiveChatMessages(messages: List<YouTubeChatMessage>) {
         _liveChatMessages.value = messages
+    }
+
+    fun updateLiveChatStatus(status: String) {
+        if (status.isNotBlank()) {
+            _liveChatStatusText.value = status
+        }
+    }
+
+    fun requestSendLiveChatMessage(text: String) {
+        val clean = text.trim()
+        if (clean.isNotEmpty()) {
+            _sendChatEvents.tryEmit(clean)
+        }
+    }
+
+    fun requestRefreshLiveChat() {
+        _refreshChatEvents.tryEmit(Unit)
+    }
+
+    fun syncOverlayChatFontSize(size: OverlayChatFontSize) {
+        _overlayChatFontSize.value = size
+    }
+
+    fun requestUpdateOverlayChatFontSize(size: OverlayChatFontSize) {
+        _overlayChatFontSize.value = size
+        _overlayChatFontSizeEvents.tryEmit(size)
     }
 
     fun updateDeviceTemperature(tempC: Float?, label: String) {
@@ -359,6 +441,178 @@ object ZroStreamCoordinator {
         _streamStopCallback.tryEmit(stats)
     }
 
+    fun setActiveYouTubeBroadcast(broadcastId: String, channelId: String) {
+        activeYouTubeBroadcastId = broadcastId.trim()
+        activeYouTubeBroadcastChannelId = channelId.trim()
+    }
+
+    fun clearActiveYouTubeBroadcastState() {
+        activeYouTubeBroadcastId = ""
+        activeYouTubeBroadcastChannelId = ""
+    }
+
+    fun hasPendingActiveYouTubeBroadcast(): Boolean =
+        activeYouTubeBroadcastId.isNotBlank() && activeYouTubeBroadcastChannelId.isNotBlank()
+
+    /**
+     * Single shared Stop Live handler invoked by both in-app Stop buttons and the Floating Overlay
+     * Stop button. Stops RTMP/encoding cleanly first in [StreamingForegroundService], then transitions
+     * the active YouTube Live broadcast to `"complete"` (if started via a connected YouTube channel).
+     */
+    fun stopLiveStream(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        val wasActive = isSessionActive()
+        requestStopStream(appCtx)
+        if (wasActive) {
+            // Watchdog fallback in case the foreground service had already exited before receiving ACTION_STOP_STREAM
+            coordinatorIoScope.launch {
+                delay(1500L)
+                if (!isSessionActive()) {
+                    val (storedBid, storedCid) = runCatching {
+                        SettingsStore(appCtx).getActiveYouTubeBroadcast()
+                    }.getOrDefault("" to "")
+                    if (hasPendingActiveYouTubeBroadcast() || (storedBid.isNotBlank() && storedCid.isNotBlank())) {
+                        completeActiveYouTubeBroadcastIfNeeded(appCtx)
+                    }
+                }
+            }
+        } else {
+            completeActiveYouTubeBroadcastIfNeeded(appCtx)
+        }
+    }
+
+    /**
+     * Transitions the currently active YouTube broadcast to `"complete"` after RTMP push stops.
+     * Uses an independent IO scope so `StreamingForegroundService.onDestroy()` never cancels the HTTP call.
+     */
+    fun completeActiveYouTubeBroadcastIfNeeded(context: Context) {
+        val appCtx = context.applicationContext ?: context
+        coordinatorIoScope.launch {
+            completeActiveYouTubeBroadcastInternal(appCtx)
+        }
+    }
+
+    internal suspend fun completeActiveYouTubeBroadcastInternal(
+        context: Context,
+        retryDelayMs: Long = 1200L,
+        transitionRunner: (suspend (accessToken: String, broadcastId: String) -> Result<String>)? = null,
+        tokenProvider: (suspend (channelId: String, forceRefresh: Boolean) -> String?)? = null,
+        onErrorUiFeedback: ((String) -> Unit)? = null
+    ): Boolean = broadcastStopMutex.withLock {
+        val store = SettingsStore(context)
+        var broadcastId = activeYouTubeBroadcastId.trim()
+        var channelId = activeYouTubeBroadcastChannelId.trim()
+
+        if (broadcastId.isBlank() || channelId.isBlank()) {
+            val (persistedBid, persistedCid) = runCatching { store.getActiveYouTubeBroadcast() }
+                .getOrDefault("" to "")
+            if (broadcastId.isBlank()) broadcastId = persistedBid
+            if (channelId.isBlank()) channelId = persistedCid
+        }
+
+        // Manual RTMP-only mode (no active YouTube broadcastId/channel): nothing to transition
+        if (broadcastId.isBlank() || channelId.isBlank()) {
+            return@withLock true
+        }
+
+        val apiClient by lazy { YouTubeLiveApiClient() }
+        val accountManager by lazy { YouTubeAccountManager(context) }
+
+        suspend fun resolveToken(forceRefresh: Boolean): String? {
+            if (tokenProvider != null) {
+                return tokenProvider(channelId, forceRefresh)
+            }
+            if (!forceRefresh) {
+                accountManager.getCachedToken(channelId)?.takeIf { it.isNotBlank() }?.let { return it }
+                store.getYouTubeChannelToken(channelId)?.takeIf { it.isNotBlank() }?.let { saved ->
+                    accountManager.cacheChannelToken(channelId, saved)
+                    return saved
+                }
+            } else {
+                accountManager.clearAndEvictChannelToken(channelId)
+            }
+            return when (val outcome = accountManager.tryRefreshChannelToken(channelId)) {
+                is YouTubeAccountManager.TokenOutcome.Authorized -> {
+                    accountManager.cacheChannelToken(channelId, outcome.accessToken)
+                    store.saveYouTubeChannelToken(channelId, outcome.accessToken)
+                    outcome.accessToken
+                }
+                else -> null
+            }
+        }
+
+        suspend fun executeTransitionAttempt(accessToken: String): Result<String> {
+            return transitionRunner?.invoke(accessToken, broadcastId)
+                ?: apiClient.transitionBroadcast(
+                    accessToken = accessToken,
+                    broadcastId = broadcastId,
+                    broadcastStatus = "complete"
+                )
+        }
+
+        var token = resolveToken(forceRefresh = false)
+        var lastError: Throwable? = null
+
+        for (attempt in 1..2) {
+            if (token.isNullOrBlank()) {
+                token = resolveToken(forceRefresh = true)
+            }
+            if (token.isNullOrBlank()) {
+                lastError = IllegalStateException("YouTube OAuth token unavailable for channel.")
+            } else {
+                var result = executeTransitionAttempt(token)
+                val authExpired = (result.exceptionOrNull() as? YouTubeApiHttpException)?.statusCode == 401
+                if (result.isFailure && authExpired) {
+                    val refreshed = resolveToken(forceRefresh = true)
+                    if (!refreshed.isNullOrBlank()) {
+                        token = refreshed
+                        result = executeTransitionAttempt(token)
+                    }
+                }
+                if (result.isSuccess) {
+                    clearActiveYouTubeBroadcastState()
+                    runCatching { store.clearActiveYouTubeBroadcast() }
+                    runCatching { store.clearChannelBroadcastId(channelId) }
+                    _telemetry.update { cur ->
+                        if (!cur.state.isActive) {
+                            cur.copy(statusDetail = "Offline — YouTube broadcast ended cleanly.")
+                        } else {
+                            cur
+                        }
+                    }
+                    return@withLock true
+                }
+                lastError = result.exceptionOrNull()
+            }
+            // Retry once automatically on transient network/API failure before giving up
+            if (attempt == 1) {
+                if (retryDelayMs > 0L) delay(retryDelayMs)
+            }
+        }
+
+        val errReason = lastError?.localizedMessage?.takeIf { it.isNotBlank() }
+            ?: "Could not reach YouTube."
+        val userMsg = "Stream stopped locally, but YouTube failed to end broadcast ($errReason)."
+        _telemetry.update { cur ->
+            if (!cur.state.isActive) {
+                cur.copy(statusDetail = userMsg)
+            } else {
+                cur
+            }
+        }
+        _broadcastStopMessages.tryEmit(userMsg)
+        if (onErrorUiFeedback != null) {
+            onErrorUiFeedback(userMsg)
+        } else {
+            runCatching {
+                Handler(Looper.getMainLooper()).post {
+                    runCatching { Toast.makeText(context, userMsg, Toast.LENGTH_LONG).show() }
+                }
+            }
+        }
+        false
+    }
+
     fun requestStopStream(context: Context) {
         val intent = Intent(context, StreamingForegroundService::class.java).apply {
             action = StreamingForegroundService.ACTION_STOP_STREAM
@@ -416,6 +670,7 @@ object ZroStreamCoordinator {
         releaseCaptureLock()
         clearPendingMediaProjection()
         _localCapturedFrame.value = null
+        _localCapturedFrameSeq.value = _localCapturedFrameSeq.value + 1L
         resetLiveStreamStats()
         val prevTemp = _telemetry.value.deviceTempCelsius
         val prevThermal = _telemetry.value.thermalLabel

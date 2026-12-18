@@ -41,7 +41,12 @@ class YouTubeLiveChatClient {
 
     private fun isLikelyOAuthToken(credential: String): Boolean {
         val trimmed = credential.trim()
-        return trimmed.startsWith("ya29.") || trimmed.startsWith("Bearer ", ignoreCase = true)
+        // Google API keys always start with AIza; any ya29. / Bearer / long opaque token is treated as OAuth Bearer
+        if (trimmed.isBlank()) return false
+        if (trimmed.startsWith("AIza")) return false
+        return trimmed.startsWith("ya29.") ||
+            trimmed.startsWith("Bearer ", ignoreCase = true) ||
+            trimmed.length > 48
     }
 
     private fun applyCredential(urlBuilder: StringBuilder, reqBuilder: Request.Builder, credential: String) {
@@ -62,11 +67,11 @@ class YouTubeLiveChatClient {
         val videoId = extractVideoId(videoIdRaw)
         val cred = apiKeyOrToken.trim()
         if (videoId.isBlank()) {
-            return@withContext Result.failure(IllegalArgumentException("Enter a valid YouTube Live Video ID or URL."))
+            return@withContext Result.failure(IllegalArgumentException("Enter a valid YouTube Live Video ID or URL, or link your YouTube channel."))
         }
         if (cred.isBlank()) {
             return@withContext Result.failure(
-                IllegalArgumentException("Enter a YouTube Data API Key (read-only) or OAuth Access Token (read + send), or open YouTube Live directly.")
+                IllegalArgumentException("Connect your YouTube channel or enter a YouTube API Key / OAuth token to sync Live Chat.")
             )
         }
         try {
@@ -81,7 +86,12 @@ class YouTubeLiveChatClient {
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val apiMsg = parseGoogleApiError(bodyStr) ?: "HTTP ${resp.code}"
-                    return@withContext Result.failure(IllegalStateException("YouTube API error: $apiMsg"))
+                    val ex = if (resp.code == 401) {
+                        UnauthorizedTokenException("YouTube OAuth expired (HTTP 401): $apiMsg")
+                    } else {
+                        IllegalStateException("YouTube API error: $apiMsg")
+                    }
+                    return@withContext Result.failure(ex)
                 }
                 val json = JSONObject(bodyStr)
                 val items = json.optJSONArray("items")
@@ -123,7 +133,12 @@ class YouTubeLiveChatClient {
                 val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val apiMsg = parseGoogleApiError(bodyStr) ?: "HTTP ${resp.code}"
-                    return@withContext Result.failure(IllegalStateException("Chat sync error: $apiMsg"))
+                    val ex = if (resp.code == 401) {
+                        UnauthorizedTokenException("Chat auth expired (HTTP 401): $apiMsg")
+                    } else {
+                        IllegalStateException("Chat sync error: $apiMsg")
+                    }
+                    return@withContext Result.failure(ex)
                 }
                 val json = JSONObject(bodyStr)
                 val nextToken = json.optString("nextPageToken", "").ifBlank { null }
@@ -162,12 +177,19 @@ class YouTubeLiveChatClient {
         liveChatId: String,
         oauthToken: String,
         messageText: String
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<Unit> = sendMessageAndReturn(liveChatId, oauthToken, messageText).map { Unit }
+
+    suspend fun sendMessageAndReturn(
+        liveChatId: String,
+        oauthToken: String,
+        messageText: String,
+        fallbackAuthorName: String = "You"
+    ): Result<YouTubeChatMessage> = withContext(Dispatchers.IO) {
         val text = messageText.trim()
         if (text.isBlank()) return@withContext Result.failure(IllegalArgumentException("Message cannot be empty."))
         if (!isLikelyOAuthToken(oauthToken)) {
             return@withContext Result.failure(
-                IllegalStateException("Sending YouTube Live Chat messages requires an OAuth 2.0 Access Token (starting with 'ya29.'). API keys are read-only.")
+                IllegalStateException("Sending live chat messages requires a signed-in YouTube channel (OAuth 2.0). API keys are read-only.")
             )
         }
         try {
@@ -186,22 +208,43 @@ class YouTubeLiveChatClient {
                 "Bearer ${oauthToken.trim()}"
             }
             val req = Request.Builder()
-                .url("https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet")
+                .url("https://www.googleapis.com/youtube/v3/liveChat/messages?part=snippet,authorDetails")
                 .header("Authorization", bearer)
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
             client.newCall(req).execute().use { resp ->
+                val bodyStr = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    val apiMsg = parseGoogleApiError(resp.body?.string().orEmpty()) ?: "HTTP ${resp.code}"
-                    return@withContext Result.failure(IllegalStateException("Failed to send message: $apiMsg"))
+                    val apiMsg = parseGoogleApiError(bodyStr) ?: "HTTP ${resp.code}"
+                    val ex = if (resp.code == 401) {
+                        UnauthorizedTokenException("Chat auth expired (HTTP 401): $apiMsg")
+                    } else {
+                        IllegalStateException("Failed to send message: $apiMsg")
+                    }
+                    return@withContext Result.failure(ex)
                 }
-                Result.success(Unit)
+                val item = runCatching { JSONObject(bodyStr) }.getOrNull()
+                val snippet = item?.optJSONObject("snippet")
+                val author = item?.optJSONObject("authorDetails")
+                val msg = YouTubeChatMessage(
+                    id = item?.optString("id", "")?.ifBlank { null } ?: "local_${System.nanoTime()}",
+                    authorName = author?.optString("displayName", fallbackAuthorName)?.ifBlank { fallbackAuthorName } ?: fallbackAuthorName,
+                    authorAvatarUrl = author?.optString("profileImageUrl", "")?.ifBlank { null },
+                    messageText = snippet?.optString("displayMessage", text)?.ifBlank { text } ?: text,
+                    publishedAt = snippet?.optString("publishedAt", "") ?: "",
+                    isOwner = author?.optBoolean("isChatOwner", true) ?: true,
+                    isModerator = author?.optBoolean("isChatModerator", false) ?: false,
+                    isHighlightedNew = true
+                )
+                Result.success(msg)
             }
         } catch (e: Exception) {
             Result.failure(e)
         }
     }
+
+    class UnauthorizedTokenException(message: String) : IllegalStateException(message)
 
     companion object {
         fun extractVideoId(input: String): String {

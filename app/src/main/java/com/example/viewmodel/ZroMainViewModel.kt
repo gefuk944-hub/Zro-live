@@ -11,6 +11,7 @@ import androidx.lifecycle.ViewModel
 import java.util.concurrent.atomic.AtomicBoolean
 import androidx.lifecycle.viewModelScope
 import com.example.audio.ZroAudioEngine
+import com.example.chat.YouTubeLiveChatAutoResolver
 import com.example.chat.YouTubeLiveChatClient
 import com.example.data.SettingsStore
 import com.example.data.ZroFirestoreRepository
@@ -109,9 +110,11 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
@@ -488,11 +491,100 @@ class ZroMainViewModel(
             }
         }
 
-        // Sync live chat messages to compositor so CHAT_OVERLAY layers appear in actual RTMP output
+        // Sync live chat messages & status across In-App, Stream Canvas CHAT_OVERLAY, and Floating Live Chat
         viewModelScope.launch {
             _chatState.collect { st ->
                 val msgs = (st as? YouTubeChatState.Connected)?.messages.orEmpty()
                 ZroStreamCoordinator.updateLiveChatMessages(msgs)
+                val statusText = when (st) {
+                    is YouTubeChatState.Connected -> if (msgs.isEmpty()) {
+                        "Live chat connected • Waiting for viewer messages..."
+                    } else {
+                        "Live chat synced (${msgs.size} messages)"
+                    }
+                    is YouTubeChatState.Connecting -> "Connecting to YouTube Live Chat..."
+                    is YouTubeChatState.Error -> st.message
+                    YouTubeChatState.Disconnected -> "Waiting for chat messages..."
+                }
+                ZroStreamCoordinator.updateLiveChatStatus(statusText)
+            }
+        }
+
+        // Handle send / refresh / font-size actions triggered from Floating Live Chat panel
+        viewModelScope.launch {
+            ZroStreamCoordinator.sendChatEvents.collect { msgText ->
+                sendYouTubeChatMessage(msgText)
+            }
+        }
+        viewModelScope.launch {
+            ZroStreamCoordinator.refreshChatEvents.collect {
+                refreshYouTubeLiveChat()
+            }
+        }
+        viewModelScope.launch {
+            ZroStreamCoordinator.overlayChatFontSizeEvents.collect { fontSize ->
+                val curOverlay = settings.value.overlay
+                if (curOverlay.chatFontSize != fontSize) {
+                    updateOverlaySettings(curOverlay.copy(chatFontSize = fontSize))
+                }
+            }
+        }
+
+        // Sync live bitrate changes made in FloatingOverlayService (-500 / +500 kbps) with in-app settings
+        viewModelScope.launch {
+            ZroStreamCoordinator.telemetry
+                .map { it.state.isActive to it.selectedBitrateKbps }
+                .distinctUntilChanged()
+                .collect { (isActive, activeBitrateKbps) ->
+                    if (isActive && activeBitrateKbps > 0) {
+                        val safeKbps = activeBitrateKbps.coerceIn(
+                            DeviceTelemetryMonitor.MIN_BITRATE_KBPS,
+                            DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS
+                        )
+                        val cur = settings.value.stream
+                        if (cur.bitrateKbps != safeKbps) {
+                            updateStreamSettings(cur.copy(bitrateKbps = safeKbps))
+                        }
+                    }
+                }
+        }
+
+        // Surface YouTube broadcast completion failures/alerts from the shared stop handler
+        viewModelScope.launch {
+            ZroStreamCoordinator.broadcastStopMessages.collect { msg ->
+                showMessage(msg)
+            }
+        }
+
+        // Auto-connect YouTube Live Chat the moment a broadcast goes active (zero manual refresh needed)
+        viewModelScope.launch {
+            combine(
+                ZroStreamCoordinator.telemetry.map { it.state.isActive }.distinctUntilChanged(),
+                ZroStreamCoordinator.detectedLiveVideoId,
+                settings.map { Triple(it.stream.youtubeVideoId, it.stream.youtubeApiKeyOrToken, it.stream.chatEnabled) }.distinctUntilChanged(),
+                activeYouTubeChannelId
+            ) { isLiveActive, detectedVid, streamChatCfg, _ ->
+                QuadChatSyncInput(
+                    isLiveActive = isLiveActive,
+                    detectedVideoId = detectedVid,
+                    configuredVideoId = streamChatCfg.first,
+                    configuredCredential = streamChatCfg.second,
+                    chatEnabled = streamChatCfg.third
+                )
+            }.distinctUntilChanged().collect { syncInput ->
+                if (!syncInput.chatEnabled) {
+                    if (_chatState.value !is YouTubeChatState.Disconnected) {
+                        disconnectYouTubeLiveChat()
+                    }
+                } else if (syncInput.isLiveActive) {
+                    val currentChat = _chatState.value
+                    val hasVideoHint = syncInput.detectedVideoId.isNotBlank() || syncInput.configuredVideoId.isNotBlank()
+                    val shouldConnect = currentChat is YouTubeChatState.Disconnected ||
+                        (currentChat is YouTubeChatState.Error && hasVideoHint)
+                    if (shouldConnect) {
+                        connectYouTubeLiveChat(autoTriggered = true)
+                    }
+                }
             }
         }
 
@@ -643,6 +735,7 @@ class ZroMainViewModel(
                 ZroStreamCoordinator.currentStreamSettings = cfg.stream
                 ZroStreamCoordinator.currentAudioSettings = cfg.audio
                 ZroStreamCoordinator.currentOverlaySettings = cfg.overlay
+                ZroStreamCoordinator.syncOverlayChatFontSize(cfg.overlay.chatFontSize)
                 ZroStreamCoordinator.currentPerfSettings = cfg.performance
                 CrashRecoveryStore.updateSecretsToScrub(cfg.stream.streamKey, cfg.stream.shortsStreamKey)
                 ZroAudioEngine.updateSettings(appContext, cfg.audio)
@@ -1314,6 +1407,7 @@ class ZroMainViewModel(
                     youtubeVideoId = setup.videoId,
                     streamTitle = setup.broadcastTitle
                 )
+                ZroStreamCoordinator.updateDetectedLiveVideoId(setup.videoId)
                 updateStreamSettings(updated)
                 freshYouTubeSetupChannelId = channelId
                 settingsStore.saveChannelConfig(
@@ -2087,6 +2181,30 @@ class ZroMainViewModel(
         val isReconnect = !reuseId.isNullOrBlank()
 
         viewModelScope.launch {
+            // Track active YouTube broadcastId in memory & preferences ONLY when started via a connected channel
+            val activeChanId = activeYouTubeChannelId.value.takeIf { it.isNotBlank() }
+                ?: youTubeChannels.value.firstOrNull()?.channelId.orEmpty()
+            if (streamCfg.platform == StreamPlatform.YOUTUBE && activeChanId.isNotBlank()) {
+                val chanCfgBroadcastId = withContext(Dispatchers.IO) {
+                    settingsStore.channelConfigsFlow.first()[activeChanId]?.liveBroadcastId.orEmpty().trim()
+                }
+                val resolvedBroadcastId = chanCfgBroadcastId
+                    .ifBlank {
+                        ZroStreamCoordinator.activeYouTubeBroadcastId.takeIf {
+                            it.isNotBlank() && ZroStreamCoordinator.activeYouTubeBroadcastChannelId == activeChanId
+                        }.orEmpty()
+                    }
+                if (resolvedBroadcastId.isNotBlank()) {
+                    ZroStreamCoordinator.setActiveYouTubeBroadcast(resolvedBroadcastId, activeChanId)
+                    withContext(Dispatchers.IO) {
+                        settingsStore.saveActiveYouTubeBroadcast(resolvedBroadcastId, activeChanId)
+                    }
+                }
+            } else {
+                ZroStreamCoordinator.clearActiveYouTubeBroadcastState()
+                withContext(Dispatchers.IO) { settingsStore.clearActiveYouTubeBroadcast() }
+            }
+
             val sessionId = if (isReconnect) {
                 reuseId
             } else if (!isGuest) {
@@ -2129,11 +2247,13 @@ class ZroMainViewModel(
         ZroStreamCoordinator.requestPauseResumeStream(appContext)
     }
 
-    fun endStream() {
+    fun stopLiveStream() {
         freshYouTubeSetupChannelId = null
         pendingStartLiveOnReady = null
-        ZroStreamCoordinator.requestStopStream(appContext)
+        ZroStreamCoordinator.stopLiveStream(appContext)
     }
+
+    fun endStream() = stopLiveStream()
 
     // --- TEAM VOICE ROOM (WORKS DIRECTLY WITHOUT LOGIN) ---
 
@@ -2369,7 +2489,67 @@ class ZroMainViewModel(
 
     // --- YOUTUBE LIVE CHAT (WORKS IN GUEST & SIGNED-IN MODES) ---
 
-    fun connectYouTubeLiveChat() {
+    private suspend fun resolveLiveChatCredential(
+        forceRefresh: Boolean = false,
+        preferOAuthForSending: Boolean = false
+    ): String {
+        val activeChanId = activeYouTubeChannelId.value
+        suspend fun fetchOAuthToken(refreshOnly: Boolean): String? {
+            if (activeChanId.isNullOrBlank()) return null
+            if (!refreshOnly) {
+                ytAccountManager.getCachedToken(activeChanId)?.takeIf { it.isNotBlank() }?.let { return it }
+                settingsStore.getYouTubeChannelToken(activeChanId)?.takeIf { it.isNotBlank() }?.let { saved ->
+                    ytAccountManager.cacheChannelToken(activeChanId, saved)
+                    return saved
+                }
+            }
+            return when (val refreshed = ytAccountManager.tryRefreshChannelToken(activeChanId)) {
+                is YouTubeAccountManager.TokenOutcome.Authorized -> {
+                    ytAccountManager.cacheChannelToken(activeChanId, refreshed.accessToken)
+                    settingsStore.saveYouTubeChannelToken(activeChanId, refreshed.accessToken)
+                    refreshed.accessToken
+                }
+                else -> null
+            }
+        }
+
+        val manual = settings.value.stream.youtubeApiKeyOrToken.trim()
+        if (preferOAuthForSending) {
+            fetchOAuthToken(refreshOnly = forceRefresh)?.let { return it }
+            return manual
+        }
+        if (!forceRefresh && manual.isNotBlank()) return manual
+        fetchOAuthToken(refreshOnly = forceRefresh)?.let { return it }
+        return manual
+    }
+
+    private suspend fun resolveLiveChatVideoId(): String {
+        val direct = YouTubeLiveChatClient.extractVideoId(
+            ZroStreamCoordinator.detectedLiveVideoId.value.ifBlank {
+                settings.value.stream.youtubeVideoId
+            }
+        )
+        if (direct.isNotBlank()) return direct
+
+        val cookies = runCatching {
+            android.webkit.CookieManager.getInstance().getCookie("https://www.youtube.com")
+        }.getOrNull()
+        val channelHint = settings.value.stream.youtubeVideoId.trim()
+            .takeIf { it.isNotBlank() && YouTubeLiveChatAutoResolver.extractVideoIdFromUrl(it) == null }
+            ?: youTubeChannels.value.firstOrNull { it.channelId == activeYouTubeChannelId.value }
+                ?.channelHandle?.takeIf { it.isNotBlank() }
+            ?: YouTubeLiveChatAutoResolver.DEFAULT_OWN_CHANNEL_HANDLE
+        val discovered = YouTubeLiveChatAutoResolver.resolveOwnChannelLiveVideoId(
+            channelHandleOrUrl = channelHint,
+            cookieHeader = cookies
+        ).orEmpty()
+        if (discovered.isNotBlank()) {
+            ZroStreamCoordinator.updateDetectedLiveVideoId(discovered)
+        }
+        return discovered
+    }
+
+    fun connectYouTubeLiveChat(autoTriggered: Boolean = false) {
         val streamCfg = settings.value.stream
         if (!streamCfg.chatEnabled) {
             _chatState.value = YouTubeChatState.Disconnected
@@ -2379,30 +2559,70 @@ class ZroMainViewModel(
         _chatState.value = YouTubeChatState.Connecting
 
         chatPollJob = viewModelScope.launch {
-            val detailsRes = chatClient.resolveLiveBroadcastDetails(
-                videoIdRaw = streamCfg.youtubeVideoId,
-                apiKeyOrToken = streamCfg.youtubeApiKeyOrToken
-            )
-            if (detailsRes.isFailure) {
-                val msg = detailsRes.exceptionOrNull()?.localizedMessage
-                    ?: "Could not connect to YouTube Live Chat API."
-                _chatState.value = YouTubeChatState.Error(msg)
+            var activeCred = resolveLiveChatCredential(forceRefresh = false)
+            var videoId = resolveLiveChatVideoId()
+            var details: YouTubeLiveChatClient.LiveDetailsResult? = null
+            var lastErrorMsg = "Could not connect to YouTube Live Chat API."
+
+            val maxWarmupAttempts = if (autoTriggered) 4 else 1
+            for (attempt in 1..maxWarmupAttempts) {
+                if (!isActive) return@launch
+                if (videoId.isBlank()) videoId = resolveLiveChatVideoId()
+                if (activeCred.isBlank()) activeCred = resolveLiveChatCredential(forceRefresh = false)
+
+                var detailsRes = chatClient.resolveLiveBroadcastDetails(
+                    videoIdRaw = videoId,
+                    apiKeyOrToken = activeCred
+                )
+                if (detailsRes.isFailure && detailsRes.exceptionOrNull() is YouTubeLiveChatClient.UnauthorizedTokenException) {
+                    val refreshed = resolveLiveChatCredential(forceRefresh = true)
+                    if (refreshed.isNotBlank()) {
+                        activeCred = refreshed
+                        detailsRes = chatClient.resolveLiveBroadcastDetails(
+                            videoIdRaw = videoId,
+                            apiKeyOrToken = activeCred
+                        )
+                    }
+                }
+                if (detailsRes.isSuccess) {
+                    details = detailsRes.getOrThrow()
+                    break
+                }
+                lastErrorMsg = detailsRes.exceptionOrNull()?.localizedMessage ?: lastErrorMsg
+                if (attempt < maxWarmupAttempts && ZroStreamCoordinator.telemetry.value.state.isActive) {
+                    delay(4000L)
+                }
+            }
+
+            val resolvedDetails = details
+            if (resolvedDetails == null) {
+                _chatState.value = YouTubeChatState.Error(lastErrorMsg)
                 return@launch
             }
 
-            val details = detailsRes.getOrThrow()
-            ZroStreamCoordinator.updateTelemetry { it.copy(concurrentViewers = details.concurrentViewers) }
+            ZroStreamCoordinator.updateTelemetry { it.copy(concurrentViewers = resolvedDetails.concurrentViewers) }
 
             var pageToken: String? = null
             val accumulated = mutableListOf<YouTubeChatMessage>()
             val seenIds = mutableSetOf<String>()
 
             while (isActive) {
-                val pollRes = chatClient.pollMessages(
-                    liveChatId = details.liveChatId,
-                    apiKeyOrToken = streamCfg.youtubeApiKeyOrToken,
+                var pollRes = chatClient.pollMessages(
+                    liveChatId = resolvedDetails.liveChatId,
+                    apiKeyOrToken = activeCred,
                     pageToken = pageToken
                 )
+                if (pollRes.isFailure && pollRes.exceptionOrNull() is YouTubeLiveChatClient.UnauthorizedTokenException) {
+                    val refreshed = resolveLiveChatCredential(forceRefresh = true)
+                    if (refreshed.isNotBlank()) {
+                        activeCred = refreshed
+                        pollRes = chatClient.pollMessages(
+                            liveChatId = resolvedDetails.liveChatId,
+                            apiKeyOrToken = activeCred,
+                            pageToken = pageToken
+                        )
+                    }
+                }
                 if (pollRes.isFailure) {
                     _chatState.value = YouTubeChatState.Error(
                         pollRes.exceptionOrNull()?.localizedMessage ?: "Live chat polling interrupted."
@@ -2411,6 +2631,13 @@ class ZroMainViewModel(
                 }
                 val batch = pollRes.getOrThrow()
                 pageToken = batch.nextPageToken
+                // Merge any optimistically echoed owner messages without losing existing order
+                val existingNow = (_chatState.value as? YouTubeChatState.Connected)?.messages.orEmpty()
+                for (existingMsg in existingNow) {
+                    if (seenIds.add(existingMsg.id)) {
+                        accumulated.add(existingMsg)
+                    }
+                }
                 for (idx in accumulated.indices) {
                     if (accumulated[idx].isHighlightedNew) {
                         accumulated[idx] = accumulated[idx].copy(isHighlightedNew = false)
@@ -2428,11 +2655,10 @@ class ZroMainViewModel(
                 }
 
                 _chatState.value = YouTubeChatState.Connected(
-                    liveChatId = details.liveChatId,
+                    liveChatId = resolvedDetails.liveChatId,
                     messages = accumulated.toList(),
-                    concurrentViewers = details.concurrentViewers
+                    concurrentViewers = resolvedDetails.concurrentViewers
                 )
-                // Respect Battery Saver / Performance profile by avoiding rapid polling
                 val minDelay = when (settings.value.performance.profile) {
                     PerformanceProfile.BATTERY_SAVER -> 8000L
                     PerformanceProfile.PERFORMANCE -> 6000L
@@ -2450,17 +2676,88 @@ class ZroMainViewModel(
     }
 
     fun sendYouTubeChatMessage(text: String) {
-        val current = _chatState.value
-        if (current !is YouTubeChatState.Connected) {
-            showMessage("Connect to an active YouTube Live Chat first.")
-            return
-        }
-        val token = settings.value.stream.youtubeApiKeyOrToken
+        val cleanText = text.trim()
+        if (cleanText.isBlank()) return
         viewModelScope.launch {
-            val res = chatClient.sendMessage(current.liveChatId, token, text)
+            var token = resolveLiveChatCredential(forceRefresh = false, preferOAuthForSending = true)
+            if (token.isBlank()) {
+                val msg = "Sign in to your YouTube Channel in Live Setup to send live chat messages."
+                ZroStreamCoordinator.updateLiveChatStatus(msg)
+                showMessage(msg)
+                return@launch
+            }
+
+            var liveChatId = (_chatState.value as? YouTubeChatState.Connected)?.liveChatId.orEmpty()
+            if (liveChatId.isBlank()) {
+                val videoId = resolveLiveChatVideoId()
+                if (videoId.isBlank()) {
+                    val msg = "Live chat isn't active yet — start a live broadcast first."
+                    ZroStreamCoordinator.updateLiveChatStatus(msg)
+                    showMessage(msg)
+                    return@launch
+                }
+                var detailsRes = chatClient.resolveLiveBroadcastDetails(videoId, token)
+                if (detailsRes.isFailure && detailsRes.exceptionOrNull() is YouTubeLiveChatClient.UnauthorizedTokenException) {
+                    val refreshed = resolveLiveChatCredential(forceRefresh = true, preferOAuthForSending = true)
+                    if (refreshed.isNotBlank()) {
+                        token = refreshed
+                        detailsRes = chatClient.resolveLiveBroadcastDetails(videoId, token)
+                    }
+                }
+                liveChatId = detailsRes.getOrNull()?.liveChatId.orEmpty()
+                if (liveChatId.isBlank()) {
+                    val msg = detailsRes.exceptionOrNull()?.localizedMessage
+                        ?: "Could not locate active YouTube Live Chat for this stream."
+                    ZroStreamCoordinator.updateLiveChatStatus(msg)
+                    showMessage(msg)
+                    return@launch
+                }
+            }
+
+            val authorFallback = youTubeChannels.value
+                .firstOrNull { it.channelId == activeYouTubeChannelId.value }
+                ?.channelTitle
+                ?.takeIf { it.isNotBlank() }
+                ?: userDisplayName
+            var res = chatClient.sendMessageAndReturn(
+                liveChatId = liveChatId,
+                oauthToken = token,
+                messageText = cleanText,
+                fallbackAuthorName = authorFallback
+            )
+            if (res.isFailure && res.exceptionOrNull() is YouTubeLiveChatClient.UnauthorizedTokenException) {
+                val refreshed = resolveLiveChatCredential(forceRefresh = true, preferOAuthForSending = true)
+                if (refreshed.isNotBlank()) {
+                    token = refreshed
+                    res = chatClient.sendMessageAndReturn(
+                        liveChatId = liveChatId,
+                        oauthToken = token,
+                        messageText = cleanText,
+                        fallbackAuthorName = authorFallback
+                    )
+                }
+            }
             res.onFailure { err ->
-                showMessage(err.localizedMessage ?: "Failed to send chat message.")
-            }.onSuccess {
+                val msg = err.localizedMessage ?: "Failed to send chat message."
+                ZroStreamCoordinator.updateLiveChatStatus(msg)
+                showMessage(msg)
+            }.onSuccess { sentMsg ->
+                val cur = _chatState.value
+                val currentList = (cur as? YouTubeChatState.Connected)?.messages.orEmpty()
+                val nextList = if (currentList.any { it.id == sentMsg.id }) {
+                    currentList
+                } else {
+                    (currentList + sentMsg).takeLast(120)
+                }
+                val viewers = (cur as? YouTubeChatState.Connected)?.concurrentViewers
+                _chatState.value = YouTubeChatState.Connected(
+                    liveChatId = liveChatId,
+                    messages = nextList,
+                    concurrentViewers = viewers
+                )
+                if (cur !is YouTubeChatState.Connected) {
+                    connectYouTubeLiveChat(autoTriggered = true)
+                }
                 showMessage("Message sent to YouTube Live Chat.")
             }
         }
@@ -4010,11 +4307,14 @@ class ZroMainViewModel(
     }
 
     fun refreshYouTubeLiveChat() {
-        if (settings.value.stream.youtubeVideoId.isBlank()) {
-            showMessage("Enter a YouTube Live Video ID to refresh live chat.")
+        val hasDirectId = settings.value.stream.youtubeVideoId.isNotBlank() ||
+            ZroStreamCoordinator.detectedLiveVideoId.value.isNotBlank() ||
+            !activeYouTubeChannelId.value.isNullOrBlank()
+        if (!hasDirectId) {
+            showMessage("Link a YouTube channel or enter a YouTube Live Video ID to sync live chat.")
             return
         }
-        connectYouTubeLiveChat()
+        connectYouTubeLiveChat(autoTriggered = false)
         showMessage("Refreshing YouTube Live Chat…")
     }
 
@@ -4049,4 +4349,12 @@ private data class QuadConnectivityInput(
     val rtmpTest: RtmpTestResult?,
     val isTestingRtmp: Boolean,
     val stunState: Pair<Boolean?, Long>
+)
+
+private data class QuadChatSyncInput(
+    val isLiveActive: Boolean,
+    val detectedVideoId: String,
+    val configuredVideoId: String,
+    val configuredCredential: String,
+    val chatEnabled: Boolean
 )

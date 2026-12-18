@@ -464,6 +464,10 @@ class GlLiveStreamCompositor(
         }
     }
 
+    fun requestThumbnailNow() {
+        floatingPreviewLastCaptureMs = 0L
+    }
+
     fun updateSourceDimensions(width: Int, height: Int) {
         if (width > 0 && height > 0) {
             sourceWidth.set(width)
@@ -500,9 +504,11 @@ class GlLiveStreamCompositor(
     }
 
     private fun ensureSceneCanvasBuffer(): Canvas? {
-        // Cap software canvas buffer cleanly to 1280x720 (or 720x1280) so 2K/4K stays fast & low-RAM
-        val targetW = if (outputWidth >= outputHeight) outputWidth.coerceAtMost(1280) else outputWidth.coerceAtMost(720)
-        val targetH = if (outputWidth >= outputHeight) outputHeight.coerceAtMost(720) else outputHeight.coerceAtMost(1280)
+        // Use sharp 1080p overlay canvas on standard devices (720p on low-RAM) so banners/text match gameplay crispness
+        val maxLong = if (isLowEndDevice) 1280 else 1920
+        val maxShort = if (isLowEndDevice) 720 else 1080
+        val targetW = if (outputWidth >= outputHeight) outputWidth.coerceAtMost(maxLong) else outputWidth.coerceAtMost(maxShort)
+        val targetH = if (outputWidth >= outputHeight) outputHeight.coerceAtMost(maxShort) else outputHeight.coerceAtMost(maxLong)
         if (targetW <= 0 || targetH <= 0) return null
         var bmp = sceneCanvasBitmap
         if (bmp == null || bmp.isRecycled || bmp.width != targetW || bmp.height != targetH) {
@@ -737,7 +743,7 @@ class GlLiveStreamCompositor(
                 (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
             ) {
                 floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail(privacyShieldActive = false)
+                captureFloatingPreviewThumbnail(privacyShieldActive = false, workspace = workspace)
             }
             val submitted = submitFrame(presentationTimeNs)
             renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
@@ -794,7 +800,7 @@ class GlLiveStreamCompositor(
                 (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
             ) {
                 floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail(privacyShieldActive = false)
+                captureFloatingPreviewThumbnail(privacyShieldActive = false, workspace = workspace)
             }
 
         val submitted = submitFrame(presentationTimeNs)
@@ -945,7 +951,10 @@ class GlLiveStreamCompositor(
      * Captures a tiny 320x180 (230 KB) GPU-downscaled preview thumbnail via a dedicated FBO,
      * completely eliminating 4K/1080p full-framebuffer glReadPixels stalls & 33 MB allocations.
      */
-    private fun captureFloatingPreviewThumbnail(privacyShieldActive: Boolean) {
+    private fun captureFloatingPreviewThumbnail(
+        privacyShieldActive: Boolean,
+        workspace: StudioWorkspaceState? = null
+    ) {
         val w = outputWidth
         val h = outputHeight
         if (w <= 0 || h <= 0) return
@@ -968,21 +977,35 @@ class GlLiveStreamCompositor(
                     similarity = 0.35f, smoothness = 0.1f, spill = 0.2f
                 )
             } else {
-                computeAspectLockMatrix(
-                    srcWidth = sourceWidth.get(),
-                    srcHeight = sourceHeight.get(),
-                    dstWidth = thumbW,
-                    dstHeight = thumbH,
-                    fillMode = lockLandscape16x9,
-                    outMatrix = mvpMatrix
-                )
-                drawOesQuad(
-                    mvp = mvpMatrix,
-                    texMat = stMatrix,
-                    cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
-                    alpha = 1f,
-                    forceBypassSharpen = true
-                )
+                val showStaticSceneOnly = workspace != null &&
+                    (workspace.brbActive || workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE)
+                if (!showStaticSceneOnly) {
+                    computeAspectLockMatrix(
+                        srcWidth = sourceWidth.get(),
+                        srcHeight = sourceHeight.get(),
+                        dstWidth = thumbW,
+                        dstHeight = thumbH,
+                        fillMode = lockLandscape16x9,
+                        outMatrix = mvpMatrix
+                    )
+                    drawOesQuad(
+                        mvp = mvpMatrix,
+                        texMat = stMatrix,
+                        cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
+                        alpha = 1f,
+                        forceBypassSharpen = true
+                    )
+                }
+                if (sceneCanvasUploaded && (showStaticSceneOnly || workspace != null)) {
+                    draw2DQuad(
+                        textureId = sceneCanvasTextureId,
+                        mvp = identityMatrix,
+                        cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
+                        alpha = 1f, chromaEnabled = false, isLumaKey = false,
+                        keyR = 0f, keyG = 1f, keyB = 0f,
+                        similarity = 0.35f, smoothness = 0.1f, spill = 0.2f
+                    )
+                }
             }
 
             val byteCount = thumbW * thumbH * 4
@@ -1284,18 +1307,20 @@ class GlLiveStreamCompositor(
         GLES20.glUniform4f(oesCropLoc, cropLeft, cropTop, cropRight, cropBottom)
         GLES20.glUniform1f(oesAlphaLoc, alpha)
         if (oesTexelSizeLoc >= 0) {
+            val texW = sourceWidth.get().takeIf { it > 0 } ?: outputWidth
+            val texH = sourceHeight.get().takeIf { it > 0 } ?: outputHeight
             GLES20.glUniform2f(
                 oesTexelSizeLoc,
-                1f / outputWidth.coerceAtLeast(1).toFloat(),
-                1f / outputHeight.coerceAtLeast(1).toFloat()
+                1f / texW.coerceAtLeast(1).toFloat(),
+                1f / texH.coerceAtLeast(1).toFloat()
             )
         }
         if (oesSharpenStrengthLoc >= 0) {
-            // Bypass extra 4-tap neighbor sampling on low-RAM devices, 90 FPS, or thermal throttling
-            val sharpen = if (forceBypassSharpen || thermalMitigationActive || isLowEndDevice || targetFps > 60) {
-                0.0f
-            } else {
-                0.16f
+            // Apply subtle detail crispness matching overlay layers; relax slightly >60fps, bypass under thermal/low-RAM
+            val sharpen = when {
+                forceBypassSharpen || thermalMitigationActive || isLowEndDevice -> 0.0f
+                targetFps > 60 -> 0.10f
+                else -> 0.22f
             }
             GLES20.glUniform1f(oesSharpenStrengthLoc, sharpen)
         }

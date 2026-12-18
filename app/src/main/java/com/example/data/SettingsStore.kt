@@ -22,6 +22,7 @@ import com.example.data.model.LiveBroadcastMode
 import com.example.data.model.ModeStreamPreset
 import com.example.data.model.NoiseCancellationLevel
 import com.example.data.model.NotificationSettings
+import com.example.data.model.OverlayChatFontSize
 import com.example.data.model.OverlayCorner
 import com.example.data.model.OverlayIconShape
 import com.example.data.model.OverlayIconSize
@@ -84,6 +85,8 @@ class SettingsStore(private val context: Context) {
         val FULL_SCREEN_EXPLICIT = booleanPreferencesKey("full_screen_explicit")
         val YT_VIDEO_ID = stringPreferencesKey("yt_video_id")
         val YT_API_TOKEN = stringPreferencesKey("yt_api_token")
+        val ACTIVE_YT_BROADCAST_ID = stringPreferencesKey("active_yt_broadcast_id")
+        val ACTIVE_YT_BROADCAST_CHANNEL_ID = stringPreferencesKey("active_yt_broadcast_channel_id")
         val CHAT_ENABLED = booleanPreferencesKey("chat_enabled")
         val CHAT_VISIBLE = booleanPreferencesKey("chat_visible")
         val CHAT_NOTIFS = booleanPreferencesKey("chat_notifs")
@@ -117,6 +120,7 @@ class SettingsStore(private val context: Context) {
         val OVERLAY_POS = stringPreferencesKey("overlay_pos")
         val OVERLAY_CHAT_BUBBLE = booleanPreferencesKey("overlay_chat_bubble")
         val OVERLAY_QUICK_CONTROLS = booleanPreferencesKey("overlay_quick_controls")
+        val OVERLAY_CHAT_FONT_SIZE = stringPreferencesKey("overlay_chat_font_size")
 
         val NOTIF_LIVE = booleanPreferencesKey("notif_live")
         val NOTIF_TIMER = booleanPreferencesKey("notif_timer")
@@ -291,7 +295,8 @@ class SettingsStore(private val context: Context) {
                     customLogoUri = p[Keys.OVERLAY_CUSTOM_LOGO_URI]?.takeIf { it.isNotBlank() },
                     position = OverlayCorner.entries.firstOrNull { it.name == p[Keys.OVERLAY_POS] } ?: OverlayCorner.TOP_RIGHT,
                     showChatBubble = p[Keys.OVERLAY_CHAT_BUBBLE] ?: true,
-                    showQuickControls = p[Keys.OVERLAY_QUICK_CONTROLS] ?: true
+                    showQuickControls = p[Keys.OVERLAY_QUICK_CONTROLS] ?: true,
+                    chatFontSize = OverlayChatFontSize.fromName(p[Keys.OVERLAY_CHAT_FONT_SIZE])
                 ),
                 notifications = NotificationSettings(
                     liveNotificationEnabled = p[Keys.NOTIF_LIVE] ?: true,
@@ -578,6 +583,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.OVERLAY_POS] = o.position.name
             p[Keys.OVERLAY_CHAT_BUBBLE] = o.showChatBubble
             p[Keys.OVERLAY_QUICK_CONTROLS] = o.showQuickControls
+            p[Keys.OVERLAY_CHAT_FONT_SIZE] = o.chatFontSize.name
         }
     }
 
@@ -908,6 +914,42 @@ class SettingsStore(private val context: Context) {
             p[Keys.YT_CHANNEL_TOKENS_JSON] = serializeYouTubeChannelTokens(tokens)
             if (p[Keys.ACTIVE_YT_CHANNEL_ID] == channelId) {
                 p[Keys.ACTIVE_YT_CHANNEL_ID] = channels.firstOrNull()?.channelId ?: ""
+            }
+        }
+    }
+
+    suspend fun saveActiveYouTubeBroadcast(broadcastId: String, channelId: String) {
+        val cleanBroadcastId = broadcastId.trim()
+        val cleanChannelId = channelId.trim()
+        if (cleanBroadcastId.isBlank() || cleanChannelId.isBlank()) return
+        context.zroDataStore.edit { p ->
+            p[Keys.ACTIVE_YT_BROADCAST_ID] = cleanBroadcastId
+            p[Keys.ACTIVE_YT_BROADCAST_CHANNEL_ID] = cleanChannelId
+        }
+    }
+
+    suspend fun getActiveYouTubeBroadcast(): Pair<String, String> {
+        val prefs = context.zroDataStore.data.first()
+        val bid = prefs[Keys.ACTIVE_YT_BROADCAST_ID].orEmpty().trim()
+        val cid = prefs[Keys.ACTIVE_YT_BROADCAST_CHANNEL_ID].orEmpty().trim()
+        return bid to cid
+    }
+
+    suspend fun clearActiveYouTubeBroadcast() {
+        context.zroDataStore.edit { p ->
+            p.remove(Keys.ACTIVE_YT_BROADCAST_ID)
+            p.remove(Keys.ACTIVE_YT_BROADCAST_CHANNEL_ID)
+        }
+    }
+
+    suspend fun clearChannelBroadcastId(channelId: String) {
+        if (channelId.isBlank()) return
+        context.zroDataStore.edit { p ->
+            val configs = parseChannelConfigs(p[Keys.CHANNEL_CONFIGS_JSON]).toMutableMap()
+            val existing = configs[channelId] ?: return@edit
+            if (existing.liveBroadcastId.isNotBlank()) {
+                configs[channelId] = existing.copy(liveBroadcastId = "")
+                p[Keys.CHANNEL_CONFIGS_JSON] = serializeChannelConfigs(configs)
             }
         }
     }
