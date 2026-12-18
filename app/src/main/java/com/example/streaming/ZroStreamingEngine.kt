@@ -366,7 +366,11 @@ class ZroStreamingEngine(
         if (!configValidation.valid) {
             return PreflightResult(
                 ready = false,
-                errorMessage = configValidation.errorMessage ?: "Invalid RTMP stream configuration."
+                errorMessage = if (settings.platform == com.example.data.model.StreamPlatform.YOUTUBE) {
+                    "YouTube Channel ingest endpoint is not ready yet. Reconnect your channel or tap Auto-Setup Stream."
+                } else {
+                    configValidation.errorMessage ?: "Invalid RTMP stream configuration."
+                }
             )
         }
 
@@ -546,16 +550,25 @@ class ZroStreamingEngine(
 
     private fun selectHardwareAvcEncoderName(): String? {
         return try {
-            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-            list.codecInfos.firstOrNull { info ->
+            val avcEncoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter { info ->
                 info.isEncoder &&
-                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        info.isHardwareAccelerated
-                    } else {
-                        !info.name.contains("google", ignoreCase = true) && !info.name.startsWith("c2.android.", ignoreCase = true)
-                    }
-            }?.name
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                avcEncoders.firstOrNull { info ->
+                    info.isHardwareAccelerated &&
+                        !info.name.contains("google", ignoreCase = true) &&
+                        !info.name.startsWith("c2.android.", ignoreCase = true)
+                }?.name ?: avcEncoders.firstOrNull { it.isHardwareAccelerated }?.name
+            } else {
+                avcEncoders.firstOrNull { info ->
+                    info.name.startsWith("OMX.", ignoreCase = true) &&
+                        !info.name.startsWith("OMX.google.", ignoreCase = true)
+                }?.name ?: avcEncoders.firstOrNull { info ->
+                    !info.name.contains("google", ignoreCase = true) &&
+                        !info.name.startsWith("c2.android.", ignoreCase = true)
+                }?.name
+            }
         } catch (_: Exception) {
             null
         }

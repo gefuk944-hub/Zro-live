@@ -2,14 +2,22 @@ package com.example
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.SettingsStore
 import com.example.data.model.AudioSettings
+import com.example.data.model.StreamPlatform
 import com.example.data.model.StreamPreset
+import com.example.data.model.StreamSettings
+import com.example.data.model.StreamVisibility
 import com.example.data.model.VideoResolution
 import com.example.streaming.GlLiveStreamCompositor
 import com.example.streaming.RtmpPublisher
 import com.example.streaming.StreamStateManager
 import com.example.streaming.ZroStreamingEngine
 import com.example.studio.StudioMediaStore
+import com.example.youtube.YouTubeLiveApiClient
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -91,5 +99,58 @@ class ZroOptimizationVerificationTest {
         }
         assertTrue(StudioMediaStore.hasTransparentPixels(transparent))
         transparent.recycle()
+    }
+
+    @Test
+    fun youtubeAutoSetupPayload_setsUltraLowLatencyAndLowDelaySocketBuffer() {
+        val (broadcastJson, streamJson) = YouTubeLiveApiClient.buildAutoSetupPayloadsJson(
+            title = "BGMI Custom Room",
+            description = "Ultra low latency test",
+            visibility = StreamVisibility.PUBLIC,
+            resolution = VideoResolution.P1080,
+            fps = 60
+        )
+        val contentDetails = broadcastJson.getJSONObject("contentDetails")
+        assertEquals("ultraLow", contentDetails.getString("latencyPreference"))
+        assertTrue(contentDetails.getBoolean("enableLowLatency"))
+        assertTrue(contentDetails.getBoolean("enableAutoStart"))
+
+        val cdn = streamJson.getJSONObject("cdn")
+        assertEquals("rtmp", cdn.getString("ingestionType"))
+        assertEquals("1080p", cdn.getString("resolution"))
+        assertEquals("60fps", cdn.getString("frameRate"))
+
+        assertEquals(64 * 1024, RtmpPublisher.RTMP_SEND_BUFFER_BYTES)
+    }
+
+    @Test
+    fun streamPlatformTabPersistsInDataStore_andYouTubeModeSkipsManualRtmpUrlError() = runBlocking {
+        val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val store = SettingsStore(ctx)
+        store.saveStreamSettings(StreamSettings(platform = StreamPlatform.CUSTOM_RTMP))
+        val restoredCustom = store.settingsFlow.first().stream
+        assertEquals(StreamPlatform.CUSTOM_RTMP, restoredCustom.platform)
+
+        store.saveStreamSettings(StreamSettings(platform = StreamPlatform.YOUTUBE))
+        val restoredYt = store.settingsFlow.first().stream
+        assertEquals(StreamPlatform.YOUTUBE, restoredYt.platform)
+
+        // Preflight in YouTube mode without manual RTMP URL should NOT say "Stream RTMP URL is required"
+        val engine = ZroStreamingEngine()
+        try {
+            val pre = engine.validatePreflight(
+                context = ctx,
+                settings = StreamSettings(platform = StreamPlatform.YOUTUBE, rtmpUrl = "", streamKey = ""),
+                hasLocalProjectionGrant = true,
+                secondPhoneConnected = false,
+                hasActiveInternet = true
+            )
+            assertFalse(pre.ready)
+            val err = pre.errorMessage.orEmpty()
+            assertFalse(err.contains("Stream RTMP URL is required"))
+            assertTrue(err.contains("YouTube", ignoreCase = true))
+        } finally {
+            engine.shutdown()
+        }
     }
 }

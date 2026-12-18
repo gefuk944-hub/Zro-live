@@ -28,6 +28,7 @@ import com.example.data.model.ProfileUiState
 import com.example.data.model.SecretProfileIdUtils
 import com.example.data.model.SmartRecommendation
 import com.example.data.model.StreamLifecycleState
+import com.example.data.model.StreamPlatform
 import com.example.data.model.StreamPreset
 import com.example.data.model.StreamRuntimeTelemetry
 import com.example.data.model.StreamSessionDoc
@@ -375,6 +376,8 @@ class ZroMainViewModel(
     private val _profileStatusMessage = MutableStateFlow<String?>(null)
     @Volatile private var pendingAutoSetupAfterConsent = false
     @Volatile private var ytConsentRetryCount = 0
+    @Volatile private var freshYouTubeSetupChannelId: String? = null
+    @Volatile private var pendingStartLiveOnReady: (() -> Unit)? = null
     private var autoCloudBackupJob: Job? = null
     @Volatile private var hasSeenActiveRoomDoc = false
 
@@ -955,10 +958,13 @@ class ZroMainViewModel(
                 forceAccountChooser = forceAccountChooser
             )
             intentRes.onSuccess { signInIntent ->
-                onLaunchSignIn(signInIntent)
+                withContext(Dispatchers.Main.immediate) {
+                    onLaunchSignIn(signInIntent)
+                }
             }.onFailure { err ->
                 _isYouTubeConnecting.value = false
                 pendingAutoSetupAfterConsent = false
+                pendingStartLiveOnReady = null
                 showYouTubeAuthError(err.localizedMessage ?: "Failed to prepare YouTube Sign-In.", err)
             }
         }
@@ -978,10 +984,13 @@ class ZroMainViewModel(
                 is YouTubeAccountManager.TokenOutcome.NeedsConsent -> {
                     ytConsentRetryCount = 1
                     _isYouTubeConnecting.value = false
-                    onNeedsUserConsent(outcome.intent)
+                    withContext(Dispatchers.Main.immediate) {
+                        onNeedsUserConsent(outcome.intent)
+                    }
                 }
                 is YouTubeAccountManager.TokenOutcome.Error -> {
                     pendingAutoSetupAfterConsent = false
+                    pendingStartLiveOnReady = null
                     _isYouTubeConnecting.value = false
                     showYouTubeAuthError(outcome.message)
                 }
@@ -1005,15 +1014,19 @@ class ZroMainViewModel(
                     if (ytConsentRetryCount < 2) {
                         ytConsentRetryCount += 1
                         _isYouTubeConnecting.value = false
-                        onNeedsUserConsent(outcome.intent)
+                        withContext(Dispatchers.Main.immediate) {
+                            onNeedsUserConsent(outcome.intent)
+                        }
                     } else {
                         pendingAutoSetupAfterConsent = false
+                        pendingStartLiveOnReady = null
                         _isYouTubeConnecting.value = false
                         showYouTubeAuthError("YouTube authorization consent did not complete after multiple prompts.")
                     }
                 }
                 is YouTubeAccountManager.TokenOutcome.Error -> {
                     pendingAutoSetupAfterConsent = false
+                    pendingStartLiveOnReady = null
                     _isYouTubeConnecting.value = false
                     showYouTubeAuthError(outcome.message)
                 }
@@ -1053,6 +1066,7 @@ class ZroMainViewModel(
                     } else if (primaryCfg == null) {
                         saveCurrentStreamAsChannelConfig(primaryProfile.channelId)
                     }
+                    freshYouTubeSetupChannelId = null
 
                     scheduleAutoCloudBackup()
                     val connectedMsg = if (fetchedChannels.size == 1) {
@@ -1067,6 +1081,7 @@ class ZroMainViewModel(
                     }
                 }.onFailure { err ->
                     pendingAutoSetupAfterConsent = false
+                    pendingStartLiveOnReady = null
                     showYouTubeAuthError(err.localizedMessage ?: "Failed to load YouTube channel details.", err)
                 }
             } finally {
@@ -1077,6 +1092,7 @@ class ZroMainViewModel(
 
     fun switchActiveYouTubeChannel(channelId: String) {
         if (channelId.isBlank() || channelId == activeYouTubeChannelId.value) return
+        freshYouTubeSetupChannelId = null
         viewModelScope.launch(Dispatchers.IO) {
             val prevId = activeYouTubeChannelId.value
             if (prevId.isNotBlank()) {
@@ -1094,7 +1110,7 @@ class ZroMainViewModel(
                 applySavedChannelConfigToStream(targetCfg)
             } else {
                 // Prevent leaking another channel's stream key when switching to a freshly added channel
-                val cur = settings.value.stream
+                val cur = ZroStreamCoordinator.currentStreamSettings
                 updateStreamSettings(cur.copy(streamKey = "", youtubeVideoId = ""))
             }
             scheduleAutoCloudBackup()
@@ -1103,6 +1119,9 @@ class ZroMainViewModel(
     }
 
     fun disconnectYouTubeChannel(channelId: String) {
+        if (freshYouTubeSetupChannelId == channelId) {
+            freshYouTubeSetupChannelId = null
+        }
         viewModelScope.launch(Dispatchers.IO) {
             val wasActive = activeYouTubeChannelId.value == channelId
             ytAccountManager.clearAndEvictChannelToken(channelId)
@@ -1113,7 +1132,7 @@ class ZroMainViewModel(
                 if (nextCfg != null) {
                     applySavedChannelConfigToStream(nextCfg)
                 } else {
-                    val cur = settings.value.stream
+                    val cur = ZroStreamCoordinator.currentStreamSettings
                     updateStreamSettings(cur.copy(streamKey = "", youtubeVideoId = ""))
                 }
             }
@@ -1127,32 +1146,116 @@ class ZroMainViewModel(
         onLaunchSignIn: (Intent) -> Unit,
         onNeedsUserConsent: (Intent) -> Unit
     ) {
+        pendingStartLiveOnReady = null
         val activeId = activeYouTubeChannelId.value
         val activeChan = youTubeChannels.value.firstOrNull { it.channelId == activeId }
+            ?: youTubeChannels.value.firstOrNull()
         if (activeChan == null) {
             pendingAutoSetupAfterConsent = true
             requestYouTubeChannelConnect(activity, forceAccountChooser = true, onLaunchSignIn = onLaunchSignIn)
             return
         }
         viewModelScope.launch {
-            val cached = ytAccountManager.getCachedToken(activeId)
-                ?: settingsStore.getYouTubeChannelToken(activeId)?.also {
-                    ytAccountManager.cacheChannelToken(activeId, it)
+            if (activeChan.channelId != activeId) {
+                settingsStore.saveActiveYouTubeChannelId(activeChan.channelId)
+            }
+            val cached = ytAccountManager.getCachedToken(activeChan.channelId)
+                ?: settingsStore.getYouTubeChannelToken(activeChan.channelId)?.also {
+                    ytAccountManager.cacheChannelToken(activeChan.channelId, it)
                 }
             if (!cached.isNullOrBlank()) {
-                executeAutoSetupWithToken(activeId, activeChan.channelTitle, cached)
+                executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, cached)
                 return@launch
             }
-            when (val refreshed = ytAccountManager.tryRefreshChannelToken(activeId)) {
+            when (val refreshed = ytAccountManager.tryRefreshChannelToken(activeChan.channelId)) {
                 is YouTubeAccountManager.TokenOutcome.Authorized -> {
-                    ytAccountManager.cacheChannelToken(activeId, refreshed.accessToken)
-                    settingsStore.saveYouTubeChannelToken(activeId, refreshed.accessToken)
-                    executeAutoSetupWithToken(activeId, activeChan.channelTitle, refreshed.accessToken)
+                    ytAccountManager.cacheChannelToken(activeChan.channelId, refreshed.accessToken)
+                    settingsStore.saveYouTubeChannelToken(activeChan.channelId, refreshed.accessToken)
+                    executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, refreshed.accessToken)
                 }
                 is YouTubeAccountManager.TokenOutcome.NeedsConsent -> {
                     pendingAutoSetupAfterConsent = true
                     ytConsentRetryCount = 1
-                    onNeedsUserConsent(refreshed.intent)
+                    withContext(Dispatchers.Main.immediate) {
+                        onNeedsUserConsent(refreshed.intent)
+                    }
+                }
+                else -> {
+                    pendingAutoSetupAfterConsent = true
+                    requestYouTubeChannelConnect(activity, forceAccountChooser = true, onLaunchSignIn = onLaunchSignIn)
+                }
+            }
+        }
+    }
+
+    /**
+     * YouTube-mode Start Live entry point: bypasses manual RTMP URL/Key checks, resolves the linked
+     * channel's OAuth token, invokes YouTube Live API (ultraLow latency) to obtain the internal RTMP
+     * ingestionAddress + streamName, persists them internally, and invokes [onReadyToStart] on the main thread.
+     */
+    fun prepareYouTubeBroadcastAndStart(
+        activity: Activity,
+        onLaunchSignIn: (Intent) -> Unit,
+        onNeedsUserConsent: (Intent) -> Unit,
+        onMissingChannel: () -> Unit,
+        onReadyToStart: () -> Unit
+    ) {
+        if (ZroStreamCoordinator.isSessionActive()) {
+            showMessage("A livestream session is already active.")
+            return
+        }
+        if (_isSettingUpYouTubeStream.value || _isYouTubeConnecting.value) {
+            showMessage("Preparing YouTube Live broadcast…")
+            return
+        }
+        val activeId = activeYouTubeChannelId.value
+        val activeChan = youTubeChannels.value.firstOrNull { it.channelId == activeId }
+            ?: youTubeChannels.value.firstOrNull()
+
+        if (activeChan == null) {
+            onMissingChannel()
+            pendingAutoSetupAfterConsent = true
+            pendingStartLiveOnReady = onReadyToStart
+            showMessage("Connect your YouTube channel to start streaming automatically.")
+            requestYouTubeChannelConnect(activity, forceAccountChooser = true, onLaunchSignIn = onLaunchSignIn)
+            return
+        }
+
+        val cur = ZroStreamCoordinator.currentStreamSettings
+        val alreadyPreparedForChannel = freshYouTubeSetupChannelId == activeChan.channelId &&
+            cur.effectivePrimaryServerUrl().isNotBlank() &&
+            cur.streamKey.isNotBlank()
+
+        if (alreadyPreparedForChannel) {
+            onReadyToStart()
+            return
+        }
+
+        pendingStartLiveOnReady = onReadyToStart
+        viewModelScope.launch {
+            if (activeChan.channelId != activeId) {
+                settingsStore.saveActiveYouTubeChannelId(activeChan.channelId)
+            }
+            val cached = ytAccountManager.getCachedToken(activeChan.channelId)
+                ?: settingsStore.getYouTubeChannelToken(activeChan.channelId)?.also {
+                    ytAccountManager.cacheChannelToken(activeChan.channelId, it)
+                }
+            if (!cached.isNullOrBlank()) {
+                executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, cached)
+                return@launch
+            }
+            when (val refreshed = ytAccountManager.tryRefreshChannelToken(activeChan.channelId)) {
+                is YouTubeAccountManager.TokenOutcome.Authorized -> {
+                    ytAccountManager.cacheChannelToken(activeChan.channelId, refreshed.accessToken)
+                    settingsStore.saveYouTubeChannelToken(activeChan.channelId, refreshed.accessToken)
+                    executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, refreshed.accessToken)
+                }
+                is YouTubeAccountManager.TokenOutcome.NeedsConsent -> {
+                    pendingAutoSetupAfterConsent = true
+                    ytConsentRetryCount = 1
+                    withContext(Dispatchers.Main.immediate) {
+                        onNeedsUserConsent(refreshed.intent)
+                    }
                 }
                 else -> {
                     pendingAutoSetupAfterConsent = true
@@ -1169,23 +1272,50 @@ class ZroMainViewModel(
     ) {
         _isSettingUpYouTubeStream.value = true
         try {
-            val cur = settings.value.stream
-            val res = ytApiClient.autoSetupLiveStream(
-                accessToken = accessToken,
+            val cur = ZroStreamCoordinator.currentStreamSettings
+            var activeToken = accessToken
+            var res = ytApiClient.autoSetupLiveStream(
+                accessToken = activeToken,
                 title = cur.streamTitle,
                 description = cur.streamDescription,
                 visibility = cur.visibility,
                 resolution = cur.resolution,
                 fps = cur.fps
             )
+            // Transparent single-retry if cached OAuth token just expired
+            if (res.isFailure) {
+                val msg = res.exceptionOrNull()?.localizedMessage.orEmpty()
+                if (msg.contains("401") || msg.contains("invalid", ignoreCase = true) ||
+                    msg.contains("auth", ignoreCase = true) || msg.contains("credential", ignoreCase = true)
+                ) {
+                    ytAccountManager.clearAndEvictChannelToken(channelId)
+                    val refreshed = ytAccountManager.tryRefreshChannelToken(channelId)
+                    if (refreshed is YouTubeAccountManager.TokenOutcome.Authorized) {
+                        activeToken = refreshed.accessToken
+                        ytAccountManager.cacheChannelToken(channelId, activeToken)
+                        settingsStore.saveYouTubeChannelToken(channelId, activeToken)
+                        res = ytApiClient.autoSetupLiveStream(
+                            accessToken = activeToken,
+                            title = cur.streamTitle,
+                            description = cur.streamDescription,
+                            visibility = cur.visibility,
+                            resolution = cur.resolution,
+                            fps = cur.fps
+                        )
+                    }
+                }
+            }
+
             res.onSuccess { setup ->
                 val updated = cur.copy(
+                    platform = StreamPlatform.YOUTUBE,
                     rtmpUrl = setup.rtmpUrl,
                     streamKey = setup.streamKey,
                     youtubeVideoId = setup.videoId,
                     streamTitle = setup.broadcastTitle
                 )
                 updateStreamSettings(updated)
+                freshYouTubeSetupChannelId = channelId
                 settingsStore.saveChannelConfig(
                     ChannelSavedConfig(
                         channelId = channelId,
@@ -1204,8 +1334,18 @@ class ZroMainViewModel(
                     )
                 )
                 scheduleAutoCloudBackup()
-                showMessage("YouTube Live ready for $channelTitle — press Start Live anytime!")
+                val startLiveCallback = pendingStartLiveOnReady
+                pendingStartLiveOnReady = null
+                if (startLiveCallback != null) {
+                    showMessage("Starting YouTube Live on $channelTitle…")
+                    withContext(Dispatchers.Main.immediate) {
+                        startLiveCallback()
+                    }
+                } else {
+                    showMessage("YouTube Live ready for $channelTitle — press Start Live anytime!")
+                }
             }.onFailure { err ->
+                pendingStartLiveOnReady = null
                 ytAccountManager.clearAndEvictChannelToken(channelId)
                 settingsStore.removeYouTubeChannelToken(channelId)
                 showYouTubeAuthError(
@@ -1271,6 +1411,15 @@ class ZroMainViewModel(
             }
         }
         scheduleAutoCloudBackup()
+    }
+
+    fun selectStreamDestinationPlatform(platform: StreamPlatform) {
+        val current = ZroStreamCoordinator.currentStreamSettings
+        if (current.platform == platform) return
+        if (platform != StreamPlatform.YOUTUBE) {
+            freshYouTubeSetupChannelId = null
+        }
+        updateStreamSettings(current.copy(platform = platform))
     }
 
     fun switchBroadcastMode(targetMode: LiveBroadcastMode) {
@@ -1889,14 +2038,20 @@ class ZroMainViewModel(
             showMessage("A livestream session is already active.")
             return
         }
-        val streamCfg = settings.value.stream
+        val streamCfg = ZroStreamCoordinator.currentStreamSettings
         val configCheck = RtmpPublisher.validateConfig(
             primaryUrl = streamCfg.effectivePrimaryServerUrl(),
             backupUrl = streamCfg.effectiveBackupServerUrl(),
             streamKey = streamCfg.streamKey
         )
         if (!configCheck.valid) {
-            showMessage(configCheck.errorMessage ?: "Invalid RTMP streaming settings.")
+            showMessage(
+                if (streamCfg.platform == StreamPlatform.YOUTUBE) {
+                    "YouTube stream setup is incomplete. Reconnect your channel in Live Setup and try again."
+                } else {
+                    configCheck.errorMessage ?: "Invalid RTMP streaming settings."
+                }
+            )
             return
         }
         if (streamCfg.broadcastMode == LiveBroadcastMode.DUAL_LIVE) {
@@ -1975,6 +2130,8 @@ class ZroMainViewModel(
     }
 
     fun endStream() {
+        freshYouTubeSetupChannelId = null
+        pendingStartLiveOnReady = null
         ZroStreamCoordinator.requestStopStream(appContext)
     }
 

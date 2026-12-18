@@ -95,6 +95,7 @@ import com.example.data.ZroFirestoreRepository
 import com.example.data.model.CaptureMode
 import com.example.data.model.LiveVideoSource
 import com.example.data.model.StreamLifecycleState
+import com.example.data.model.StreamPlatform
 import com.example.data.model.YouTubeChatState
 import com.example.data.model.ZroAppSettings
 import com.example.dualphone.DualPhoneProtocol
@@ -751,42 +752,11 @@ private fun ZroMainShell(
     }
 
     val requestStartBroadcast: () -> Unit = {
-        val streamCheck = RtmpPublisher.validateConfig(
-            primaryUrl = settings.stream.effectivePrimaryServerUrl(),
-            backupUrl = settings.stream.effectiveBackupServerUrl(),
-            streamKey = settings.stream.streamKey
-        )
-        val dualError: String? = if (settings.stream.broadcastMode == com.example.data.model.LiveBroadcastMode.DUAL_LIVE) {
-            val (dualOk, dualReason) = com.example.streaming.StreamingForegroundService.checkDualLiveSupport(context)
-            when {
-                !dualOk -> dualReason
-                else -> {
-                    val shortsCheck = RtmpPublisher.validateConfig(
-                        primaryUrl = settings.stream.effectiveShortsServerUrl(),
-                        backupUrl = "",
-                        streamKey = settings.stream.shortsStreamKey
-                    )
-                    when {
-                        !shortsCheck.valid -> "Dual Live requires a valid Shorts 9:16 RTMP URL & Stream Key in Live Setup."
-                        settings.stream.effectiveShortsServerUrl().equals(settings.stream.effectivePrimaryServerUrl(), ignoreCase = true) &&
-                            settings.stream.shortsStreamKey.trim() == settings.stream.streamKey.trim() ->
-                            "Dual Live requires a separate Stream Key for 9:16 Shorts Live."
-                        else -> null
-                    }
-                }
-            }
-        } else {
-            null
-        }
-        if (!streamCheck.valid) {
-            pushSubpage(AppSubpage.LIVE_SETUP)
-            viewModel.showMessage(streamCheck.errorMessage ?: "Enter your Stream RTMP URL and Stream Key in Live Setup.")
-        } else if (dualError != null) {
-            pushSubpage(AppSubpage.LIVE_SETUP)
-            viewModel.showMessage(dualError)
-        } else {
-            val secondPhoneConnected = dualTelemetry.linkState == DualLinkState.CONNECTED &&
-                dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
+        val currentStreamCfg = settings.stream
+        val secondPhoneConnected = dualTelemetry.linkState == DualLinkState.CONNECTED &&
+            dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
+
+        val proceedCaptureAndStream: () -> Unit = {
             val proceedStart = {
                 when {
                     secondPhoneConnected -> {
@@ -802,7 +772,7 @@ private fun ZroMainShell(
                     }
                     else -> {
                         // Default 1-phone mode: capture full screen of this phone immediately and start live
-                        launchPrivacyAwareCapture(PendingCapturePurpose.GO_LIVE_DIRECT, settings.stream.captureMode, true)
+                        launchPrivacyAwareCapture(PendingCapturePurpose.GO_LIVE_DIRECT, ZroStreamCoordinator.currentStreamSettings.captureMode, true)
                     }
                 }
             }
@@ -810,6 +780,71 @@ private fun ZroMainShell(
                 ensureMicPermissionAndRun(proceedStart)
             } else {
                 proceedStart()
+            }
+        }
+
+        val checkDualLiveError: (com.example.data.model.StreamSettings) -> String? = { cfg ->
+            if (cfg.broadcastMode == com.example.data.model.LiveBroadcastMode.DUAL_LIVE) {
+                val (dualOk, dualReason) = com.example.streaming.StreamingForegroundService.checkDualLiveSupport(context)
+                when {
+                    !dualOk -> dualReason
+                    else -> {
+                        val shortsCheck = RtmpPublisher.validateConfig(
+                            primaryUrl = cfg.effectiveShortsServerUrl(),
+                            backupUrl = "",
+                            streamKey = cfg.shortsStreamKey
+                        )
+                        when {
+                            !shortsCheck.valid -> "Dual Live requires a valid Shorts 9:16 RTMP URL & Stream Key in Live Setup."
+                            cfg.effectiveShortsServerUrl().equals(cfg.effectivePrimaryServerUrl(), ignoreCase = true) &&
+                                cfg.shortsStreamKey.trim() == cfg.streamKey.trim() ->
+                                "Dual Live requires a separate Stream Key for 9:16 Shorts Live."
+                            else -> null
+                        }
+                    }
+                }
+            } else {
+                null
+            }
+        }
+
+        if (currentStreamCfg.platform == StreamPlatform.YOUTUBE) {
+            val hostActivity = context.findActivity()
+            if (hostActivity == null) {
+                viewModel.showMessage("Unable to access Android activity for YouTube setup.")
+            } else {
+                viewModel.prepareYouTubeBroadcastAndStart(
+                    activity = hostActivity,
+                    onLaunchSignIn = { intent -> youTubeSignInLauncher.launch(intent) },
+                    onNeedsUserConsent = { intent -> youTubeConsentLauncher.launch(intent) },
+                    onMissingChannel = { pushSubpage(AppSubpage.LIVE_SETUP) },
+                    onReadyToStart = {
+                        val readyCfg = ZroStreamCoordinator.currentStreamSettings
+                        val dualErr = checkDualLiveError(readyCfg)
+                        if (dualErr != null) {
+                            pushSubpage(AppSubpage.LIVE_SETUP)
+                            viewModel.showMessage(dualErr)
+                        } else {
+                            proceedCaptureAndStream()
+                        }
+                    }
+                )
+            }
+        } else {
+            val streamCheck = RtmpPublisher.validateConfig(
+                primaryUrl = currentStreamCfg.effectivePrimaryServerUrl(),
+                backupUrl = currentStreamCfg.effectiveBackupServerUrl(),
+                streamKey = currentStreamCfg.streamKey
+            )
+            val dualError = checkDualLiveError(currentStreamCfg)
+            if (!streamCheck.valid) {
+                pushSubpage(AppSubpage.LIVE_SETUP)
+                viewModel.showMessage(streamCheck.errorMessage ?: "Enter your Stream RTMP URL and Stream Key in Live Setup.")
+            } else if (dualError != null) {
+                pushSubpage(AppSubpage.LIVE_SETUP)
+                viewModel.showMessage(dualError)
+            } else {
+                proceedCaptureAndStream()
             }
         }
     }
@@ -1116,6 +1151,9 @@ private fun ZroMainShell(
                                         onNeedsUserConsent = { intent -> youTubeConsentLauncher.launch(intent) }
                                     )
                                 }
+                            },
+                            onSelectStreamPlatform = { platform ->
+                                viewModel.selectStreamDestinationPlatform(platform)
                             }
                         )
 

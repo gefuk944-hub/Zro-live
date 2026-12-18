@@ -506,10 +506,11 @@ class StreamingForegroundService : Service() {
             ZroStreamCoordinator.updateTelemetry {
                 it.copy(
                     state = StreamLifecycleState.IDLE,
-                    statusDetail = if (readyConfig) {
-                        "Offline — screen capture preview active. Press START LIVE to connect."
-                    } else {
-                        "Offline — capture preview active. Configure RTMP URL & Stream Key in Live Setup."
+                    statusDetail = when {
+                        readyConfig -> "Offline — screen capture preview active. Press START LIVE to connect."
+                        settings.platform == com.example.data.model.StreamPlatform.YOUTUBE ->
+                            "Offline — capture preview active. Press START LIVE to auto-connect YouTube."
+                        else -> "Offline — capture preview active. Configure RTMP URL & Stream Key in Live Setup."
                     },
                     captureActive = true,
                     capturePreviewActive = true,
@@ -1131,7 +1132,7 @@ class StreamingForegroundService : Service() {
      */
     private fun startLiveTimerLoop() {
         liveTimerJob?.cancel()
-        liveTimerJob = serviceScope.launch {
+        liveTimerJob = serviceScope.launch(Dispatchers.Main.immediate) {
             var tickCount = 0
             while (isActive && isStreaming.get()) {
                 try {

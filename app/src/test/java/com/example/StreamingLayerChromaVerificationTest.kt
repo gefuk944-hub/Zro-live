@@ -510,15 +510,21 @@ class StreamingLayerChromaVerificationTest {
     // --- 8. COMPOSE UI VERIFICATION: LIVE SETUP & OBS STUDIO 8-HANDLE + CHROMA KEY ---
 
     @Test
-    fun `live setup screen renders youtube connect primary backup servers stream key actions and status`() {
+    fun `live setup screen toggles mutually exclusive youtube channel and custom rtmp tabs`() {
         composeRule.setContent {
-            ZroLiveTheme {
-                LiveSetupScreen(
-                    streamSettings = StreamSettings(
+            val currentStreamState = androidx.compose.runtime.remember {
+                androidx.compose.runtime.mutableStateOf(
+                    StreamSettings(
+                        platform = com.example.data.model.StreamPlatform.YOUTUBE,
                         rtmpUrl = RtmpPublisher.YOUTUBE_PRIMARY_RTMP,
                         backupRtmpUrl = RtmpPublisher.YOUTUBE_BACKUP_RTMP,
                         streamKey = "demo-key-1234"
-                    ),
+                    )
+                )
+            }
+            ZroLiveTheme {
+                LiveSetupScreen(
+                    streamSettings = currentStreamState.value,
                     audioSettings = AudioSettings(),
                     streamTelemetry = StreamRuntimeTelemetry(
                         state = StreamLifecycleState.READY,
@@ -527,7 +533,8 @@ class StreamingLayerChromaVerificationTest {
                     dualTelemetry = DualPhoneTelemetry(),
                     workspace = StudioWorkspaceState(),
                     onBack = {},
-                    onUpdateStreamSettings = {},
+                    onUpdateStreamSettings = { currentStreamState.value = it },
+                    onSelectStreamPlatform = { currentStreamState.value = currentStreamState.value.copy(platform = it) },
                     onPickThumbnail = {},
                     onClearThumbnail = {},
                     onSelectScene = {},
@@ -549,15 +556,32 @@ class StreamingLayerChromaVerificationTest {
         }
         composeRule.waitForIdle()
 
-        // YouTube/Google login card must be removed; Live Modes and manual RTMP controls must be visible
-        composeRule.onNodeWithTag("youtube_connect_btn").assertDoesNotExist()
+        // Default YouTube Channel tab shows Quick Connect and hides manual RTMP fields
+        composeRule.onNodeWithTag("live_setup_list")
+            .performScrollToNode(hasTestTag("live_setup_tab_youtube"))
+        composeRule.onNodeWithTag("live_setup_tab_youtube").assertIsDisplayed()
+        composeRule.onNodeWithTag("live_setup_tab_custom_rtmp").assertIsDisplayed()
+        composeRule.onNodeWithTag("live_setup_list")
+            .performScrollToNode(hasTestTag("yt_connect_channel_btn"))
+        composeRule.onNodeWithTag("yt_connect_channel_btn").assertIsDisplayed()
+        composeRule.onNodeWithTag("live_setup_primary_url_input").assertDoesNotExist()
+        composeRule.onNodeWithTag("live_setup_stream_key_input").assertDoesNotExist()
+        composeRule.onNodeWithTag("live_setup_save_config_btn").assertDoesNotExist()
+        composeRule.onNodeWithTag("live_setup_test_connection_btn").assertDoesNotExist()
+
+        // Switching to Custom RTMP tab shows manual RTMP controls and hides YouTube Quick Connect
+        composeRule.onNodeWithTag("live_setup_list")
+            .performScrollToNode(hasTestTag("live_setup_tab_custom_rtmp"))
+        composeRule.onNodeWithTag("live_setup_tab_custom_rtmp").performClick()
+        composeRule.waitForIdle()
+
+        composeRule.onNodeWithTag("yt_connect_channel_btn").assertDoesNotExist()
         composeRule.onNodeWithTag("live_setup_list")
             .performScrollToNode(hasTestTag("live_mode_landscape_16_9"))
         composeRule.onNodeWithTag("live_mode_landscape_16_9").assertIsDisplayed()
         composeRule.onNodeWithTag("live_setup_list")
             .performScrollToNode(hasTestTag("live_setup_primary_url_input"))
         composeRule.onNodeWithTag("live_setup_primary_url_input").assertIsDisplayed()
-        // Removed red-marked controls must NOT exist
         composeRule.onNodeWithTag("live_setup_backup_url_input").assertDoesNotExist()
         composeRule.onNodeWithTag("live_setup_paste_key_btn").assertDoesNotExist()
         composeRule.onNodeWithTag("live_setup_copy_key_btn").assertDoesNotExist()

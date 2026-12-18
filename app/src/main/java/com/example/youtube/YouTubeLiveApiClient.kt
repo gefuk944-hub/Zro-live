@@ -92,40 +92,21 @@ class YouTubeLiveApiClient(
         fps: Int
     ): Result<YouTubeAutoStreamSetupResult> = withContext(Dispatchers.IO) {
         runCatching {
-            val safeTitle = title.trim().ifBlank { "Zro live Gaming Stream" }.take(100)
-            val safeDesc = description.trim().take(400)
-            val privacyStatus = when (visibility) {
-                StreamVisibility.PUBLIC -> "public"
-                StreamVisibility.UNLISTED -> "unlisted"
-                StreamVisibility.PRIVATE -> "private"
-            }
+            val (broadcastPayloadJson, streamPayloadJson) = buildAutoSetupPayloadsJson(
+                title = title,
+                description = description,
+                visibility = visibility,
+                resolution = resolution,
+                fps = fps
+            )
+            val safeTitle = broadcastPayloadJson.optJSONObject("snippet")?.optString("title")
+                ?: "Zro live Gaming Stream"
 
-            // 1. Create liveBroadcast
-            val broadcastPayload = JSONObject().apply {
-                put("snippet", JSONObject().apply {
-                    put("title", safeTitle)
-                    put("description", safeDesc)
-                    put("scheduledStartTime", isoNowUtc())
-                })
-                put("status", JSONObject().apply {
-                    put("privacyStatus", privacyStatus)
-                    put("selfDeclaredMadeForKids", false)
-                })
-                put("contentDetails", JSONObject().apply {
-                    put("enableAutoStart", true)
-                    put("enableAutoStop", false)
-                    put("enableLowLatency", true)
-                    put("latencyPreference", "ultraLow")
-                    put("monitorStream", JSONObject().apply {
-                        put("enableMonitorStream", false)
-                    })
-                })
-            }.toString()
-
+            // 1. Create liveBroadcast (ultra-low latency)
             val broadcastReq = Request.Builder()
                 .url("https://www.googleapis.com/youtube/v3/liveBroadcasts?part=id,snippet,contentDetails,status")
                 .header("Authorization", "Bearer $accessToken")
-                .post(broadcastPayload.toRequestBody(jsonMediaType))
+                .post(broadcastPayloadJson.toString().toRequestBody(jsonMediaType))
                 .build()
 
             val broadcastId = httpClient.newCall(broadcastReq).execute().use { resp ->
@@ -137,28 +118,10 @@ class YouTubeLiveApiClient(
             }
 
             // 2. Create reusable liveStream RTMP ingestion resource
-            val ytRes = when (resolution) {
-                VideoResolution.P2160 -> "2160p"
-                VideoResolution.P1440 -> "1440p"
-                VideoResolution.P1080 -> "1080p"
-                else -> "720p"
-            }
-            val ytFps = if (fps >= 60) "60fps" else "30fps"
-            val streamPayload = JSONObject().apply {
-                put("snippet", JSONObject().apply {
-                    put("title", "$safeTitle (Zro RTMP)")
-                })
-                put("cdn", JSONObject().apply {
-                    put("frameRate", ytFps)
-                    put("ingestionType", "rtmp")
-                    put("resolution", ytRes)
-                })
-            }.toString()
-
             val streamReq = Request.Builder()
                 .url("https://www.googleapis.com/youtube/v3/liveStreams?part=id,snippet,cdn,status")
                 .header("Authorization", "Bearer $accessToken")
-                .post(streamPayload.toRequestBody(jsonMediaType))
+                .post(streamPayloadJson.toString().toRequestBody(jsonMediaType))
                 .build()
 
             val (streamId, rtmpUrl, streamKey) = httpClient.newCall(streamReq).execute().use { resp ->
@@ -194,13 +157,72 @@ class YouTubeLiveApiClient(
         }
     }
 
-    private fun isoNowUtc(): String {
-        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
-        fmt.timeZone = TimeZone.getTimeZone("UTC")
-        return fmt.format(Date(System.currentTimeMillis() + 5_000L))
-    }
+    private fun isoNowUtc(): String = formatIsoNowUtc()
 
     companion object {
+        private fun formatIsoNowUtc(): String {
+            val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US)
+            fmt.timeZone = TimeZone.getTimeZone("UTC")
+            return fmt.format(Date(System.currentTimeMillis() + 5_000L))
+        }
+
+        fun buildAutoSetupPayloadsJson(
+            title: String,
+            description: String,
+            visibility: StreamVisibility,
+            resolution: VideoResolution,
+            fps: Int
+        ): Pair<JSONObject, JSONObject> {
+            val safeTitle = title.trim().ifBlank { "Zro live Gaming Stream" }.take(100)
+            val safeDesc = description.trim().take(400)
+            val privacyStatus = when (visibility) {
+                StreamVisibility.PUBLIC -> "public"
+                StreamVisibility.UNLISTED -> "unlisted"
+                StreamVisibility.PRIVATE -> "private"
+            }
+            val broadcastPayload = JSONObject().apply {
+                put("snippet", JSONObject().apply {
+                    put("title", safeTitle)
+                    put("description", safeDesc)
+                    put("scheduledStartTime", formatIsoNowUtc())
+                })
+                put("status", JSONObject().apply {
+                    put("privacyStatus", privacyStatus)
+                    put("selfDeclaredMadeForKids", false)
+                })
+                put("contentDetails", JSONObject().apply {
+                    put("enableAutoStart", true)
+                    put("enableAutoStop", false)
+                    put("enableLowLatency", true)
+                    put("latencyPreference", "ultraLow")
+                    put("monitorStream", JSONObject().apply {
+                        put("enableMonitorStream", false)
+                    })
+                })
+            }
+            val ytRes = when (resolution) {
+                VideoResolution.P2160 -> "2160p"
+                VideoResolution.P1440 -> "1440p"
+                VideoResolution.P1080 -> "1080p"
+                VideoResolution.P720 -> "720p"
+                VideoResolution.P480 -> "480p"
+                VideoResolution.P360 -> "360p"
+                else -> "240p"
+            }
+            val ytFps = if (fps >= 60) "60fps" else "30fps"
+            val streamPayload = JSONObject().apply {
+                put("snippet", JSONObject().apply {
+                    put("title", "$safeTitle (Zro RTMP)")
+                })
+                put("cdn", JSONObject().apply {
+                    put("frameRate", ytFps)
+                    put("ingestionType", "rtmp")
+                    put("resolution", ytRes)
+                })
+            }
+            return broadcastPayload to streamPayload
+        }
+
         fun parseChannelsJson(rawJson: String): List<YouTubeChannelProfile> {
             val root = JSONObject(rawJson)
             val items = root.optJSONArray("items")

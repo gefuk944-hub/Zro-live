@@ -43,8 +43,8 @@ class RtmpPublisher {
         private const val SOCKET_CONNECT_TIMEOUT_MS = 8_000
         private const val HANDSHAKE_READ_TIMEOUT_MS = 6_000
 
-        /** BGMI Ping Guard: bounded TCP send buffer (128 KB, within 64–128 KB) prevents upload bufferbloat while supporting 20 Mbps bursts. */
-        const val RTMP_SEND_BUFFER_BYTES = 128 * 1024
+        /** Ultra-low latency & BGMI Ping Guard: 64 KB TCP send buffer prevents upload bufferbloat. */
+        const val RTMP_SEND_BUFFER_BYTES = 64 * 1024
 
         /** Default bounded RTMP send queue capacity (~35 frames at 30 FPS). */
         const val MAX_SEND_QUEUE_FRAMES = 35
@@ -64,7 +64,8 @@ class RtmpPublisher {
             val isVideo: Boolean,
             val isKeyFrame: Boolean,
             val isDroppablePFrame: Boolean,
-            val enqueuedElapsedMs: Long
+            val enqueuedElapsedMs: Long,
+            val payloadLength: Int = payload.size
         )
 
         /**
@@ -74,7 +75,8 @@ class RtmpPublisher {
          */
         class BoundedRtmpSendQueue(
             maxFrames: Int = MAX_SEND_QUEUE_FRAMES,
-            val maxAgeMs: Long = MAX_FRAME_QUEUE_AGE_MS
+            val maxAgeMs: Long = MAX_FRAME_QUEUE_AGE_MS,
+            private val onEvict: ((ByteArray) -> Unit)? = null
         ) {
             @Volatile
             var maxFrames: Int = maxFrames
@@ -95,7 +97,9 @@ class RtmpPublisher {
                 get() = synchronized(lock) { deque.size }
 
             fun reset() = synchronized(lock) {
-                deque.clear()
+                while (deque.isNotEmpty()) {
+                    onEvict?.invoke(deque.removeFirst().payload)
+                }
                 closed = false
                 droppedPFrames = 0L
                 lock.notifyAll()
@@ -103,7 +107,9 @@ class RtmpPublisher {
 
             fun close() = synchronized(lock) {
                 closed = true
-                deque.clear()
+                while (deque.isNotEmpty()) {
+                    onEvict?.invoke(deque.removeFirst().payload)
+                }
                 lock.notifyAll()
             }
 
@@ -112,7 +118,10 @@ class RtmpPublisher {
              * Returns `true` if queued, `false` if this droppable P-frame was shed immediately.
              */
             fun enqueue(packet: QueuedRtmpPacket, nowMs: Long = packet.enqueuedElapsedMs): Boolean = synchronized(lock) {
-                if (closed) return false
+                if (closed) {
+                    onEvict?.invoke(packet.payload)
+                    return false
+                }
 
                 // 1. Evict stale droppable P-frames older than maxAgeMs (~1.5s)
                 if (deque.isNotEmpty()) {
@@ -121,6 +130,7 @@ class RtmpPublisher {
                         val existing = iter.next()
                         if (existing.isDroppablePFrame && (nowMs - existing.enqueuedElapsedMs) > maxAgeMs) {
                             iter.remove()
+                            onEvict?.invoke(existing.payload)
                             droppedPFrames++
                         }
                     }
@@ -134,6 +144,7 @@ class RtmpPublisher {
                         val existing = iter.next()
                         if (existing.isDroppablePFrame) {
                             iter.remove()
+                            onEvict?.invoke(existing.payload)
                             droppedPFrames++
                             evicted = true
                             break
@@ -141,6 +152,7 @@ class RtmpPublisher {
                     }
                     if (!evicted) {
                         if (packet.isDroppablePFrame) {
+                            onEvict?.invoke(packet.payload)
                             droppedPFrames++
                             return false
                         }
@@ -150,6 +162,7 @@ class RtmpPublisher {
                             val existing = vidIter.next()
                             if (existing.isVideo) {
                                 vidIter.remove()
+                                onEvict?.invoke(existing.payload)
                                 droppedPFrames++
                                 break
                             }
@@ -489,8 +502,40 @@ class RtmpPublisher {
     private val reusableStartLen = IntArray(16)
     private var congestedUntilNextKey = false
 
+    // Bounded ByteArray pool (leaf lock: never acquires sendQueue or sendLock) for zero per-frame allocs
+    private val packetPoolLock = Any()
+    private val packetBufferPool = ArrayDeque<ByteArray>(48)
+
+    private fun borrowPacketBuffer(minSize: Int): ByteArray {
+        synchronized(packetPoolLock) {
+            for (i in packetBufferPool.indices) {
+                val buf = packetBufferPool[i]
+                if (buf.size >= minSize) {
+                    packetBufferPool.removeAt(i)
+                    return buf
+                }
+            }
+        }
+        // Round up to 4 KB multiple above 4 KB to maximize pool hit rate across varying P-frame sizes
+        val allocSize = if (minSize <= 4096) maxOf(minSize, 1024) else ((minSize + 4095) and 4095.inv())
+        return ByteArray(allocSize)
+    }
+
+    private fun recyclePacketBuffer(buf: ByteArray) {
+        if (buf.size > 512 * 1024) return
+        synchronized(packetPoolLock) {
+            if (packetBufferPool.size < 48) {
+                packetBufferPool.addLast(buf)
+            }
+        }
+    }
+
     // BGMI Ping Guard: bounded async send queue + 1-second socket write latency window
-    private val sendQueue = BoundedRtmpSendQueue(MAX_SEND_QUEUE_FRAMES, MAX_FRAME_QUEUE_AGE_MS)
+    private val sendQueue = BoundedRtmpSendQueue(
+        maxFrames = MAX_SEND_QUEUE_FRAMES,
+        maxAgeMs = MAX_FRAME_QUEUE_AGE_MS,
+        onEvict = ::recyclePacketBuffer
+    )
     @Volatile
     private var writerThread: Thread? = null
     private val latestWriteLatencyMsCounter = AtomicLong(0L)
@@ -926,7 +971,8 @@ class RtmpPublisher {
             val safeTsMs = maxOf(lastVideoTsMs, timestampMs.coerceAtLeast(0))
             lastVideoTsMs = safeTsMs
 
-            val packetBytes = videoScratch.copyOf(totalLen)
+            val packetBytes = borrowPacketBuffer(totalLen)
+            System.arraycopy(videoScratch, 0, packetBytes, 0, totalLen)
             val nowMs = android.os.SystemClock.elapsedRealtime()
             val queued = sendQueue.enqueue(
                 QueuedRtmpPacket(
@@ -938,7 +984,8 @@ class RtmpPublisher {
                     isVideo = true,
                     isKeyFrame = effectiveKey,
                     isDroppablePFrame = !effectiveKey,
-                    enqueuedElapsedMs = nowMs
+                    enqueuedElapsedMs = nowMs,
+                    payloadLength = totalLen
                 ),
                 nowMs = nowMs
             )
@@ -997,7 +1044,8 @@ class RtmpPublisher {
             val safeTsMs = maxOf(lastAudioTsMs, timestampMs.coerceAtLeast(0))
             lastAudioTsMs = safeTsMs
 
-            val packetBytes = audioScratch.copyOf(totalLen)
+            val packetBytes = borrowPacketBuffer(totalLen)
+            System.arraycopy(audioScratch, 0, packetBytes, 0, totalLen)
             val nowMs = android.os.SystemClock.elapsedRealtime()
             return sendQueue.enqueue(
                 QueuedRtmpPacket(
@@ -1009,7 +1057,8 @@ class RtmpPublisher {
                     isVideo = false,
                     isKeyFrame = false,
                     isDroppablePFrame = false,
-                    enqueuedElapsedMs = nowMs
+                    enqueuedElapsedMs = nowMs,
+                    payloadLength = totalLen
                 ),
                 nowMs = nowMs
             )
@@ -1065,10 +1114,11 @@ class RtmpPublisher {
                         typeId = pkt.typeId,
                         streamId = pkt.streamId,
                         payload = pkt.payload,
-                        payloadLength = pkt.payload.size,
+                        payloadLength = pkt.payloadLength,
                         outOverride = null
                     )
                 }
+                recyclePacketBuffer(pkt.payload)
                 val writeMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
                 latestWriteLatencyMsCounter.set(writeMs)
                 var prevMax = maxWriteLatencyWindowMsCounter.get()
@@ -1107,6 +1157,7 @@ class RtmpPublisher {
     fun close() {
         connected.set(false)
         stopWriterThread()
+        synchronized(packetPoolLock) { packetBufferPool.clear() }
         congestedUntilNextKey = false
         avcHeaderSent = false
         aacHeaderSent = false
