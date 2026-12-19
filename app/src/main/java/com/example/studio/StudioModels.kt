@@ -422,7 +422,7 @@ data class StudioWorkspaceState(
                             y = 0f,
                             width = 1f,
                             height = 1f,
-                            scaleMode = LayerScaleMode.STRETCH
+                            scaleMode = LayerScaleMode.FIT
                         ),
                         SceneLayer(
                             id = "s1_branding",
@@ -496,7 +496,7 @@ data class StudioWorkspaceState(
                             y = 0f,
                             width = 1f,
                             height = 1f,
-                            scaleMode = LayerScaleMode.STRETCH
+                            scaleMode = LayerScaleMode.FIT
                         ),
                         SceneLayer(
                             id = "s1_branding",

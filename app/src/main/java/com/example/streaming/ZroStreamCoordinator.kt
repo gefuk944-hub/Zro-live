@@ -194,6 +194,10 @@ object ZroStreamCoordinator {
     val previewSurfaceLock = Any()
     val liveStudioPreviewTarget = AtomicReference<LivePreviewSurfaceTarget?>(null)
 
+    // Shared zero-copy OpenGL ES floating overlay Preview TextureView target (bound by FloatingOverlayService)
+    val floatingPreviewSurfaceLock = Any()
+    val floatingPreviewTarget = AtomicReference<LivePreviewSurfaceTarget?>(null)
+
     /**
      * Tracks whether a primary Compose LazyColumn is actively scrolling so the in-app
      * preview surface pauses texture swaps during touch flings (locking 120fps UI smoothness
@@ -396,6 +400,40 @@ object ZroStreamCoordinator {
             val current = liveStudioPreviewTarget.get()
             if (current?.surface === surface) {
                 liveStudioPreviewTarget.compareAndSet(current, null)
+            }
+            if (releaseAfterClear) {
+                runCatching { surface.release() }
+            }
+        }
+    }
+
+    fun setFloatingPreviewSurface(
+        surface: Surface?,
+        width: Int,
+        height: Int
+    ) {
+        synchronized(floatingPreviewSurfaceLock) {
+            if (surface == null || !surface.isValid || width <= 0 || height <= 0) {
+                floatingPreviewTarget.set(null)
+            } else {
+                floatingPreviewTarget.set(
+                    LivePreviewSurfaceTarget(
+                        surface = surface,
+                        width = width,
+                        height = height,
+                        includeOverlays = true
+                    )
+                )
+            }
+        }
+    }
+
+    fun clearFloatingPreviewSurfaceIfMatches(surface: Surface?, releaseAfterClear: Boolean = false) {
+        if (surface == null) return
+        synchronized(floatingPreviewSurfaceLock) {
+            val current = floatingPreviewTarget.get()
+            if (current?.surface === surface) {
+                floatingPreviewTarget.compareAndSet(current, null)
             }
             if (releaseAfterClear) {
                 runCatching { surface.release() }

@@ -137,6 +137,22 @@ class GlLiveStreamCompositor(
             }
         """
 
+        // Pure opaque blit shader for copying the single composed offscreen FBO texture identically
+        // to all 3 outputs (MediaCodec encoder, in-app Live Studio Preview, floating Preview).
+        private const val BLIT_FRAGMENT_SHADER = """
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
+            precision mediump float;
+            #endif
+            uniform sampler2D uTexture;
+            varying vec2 vTexCoord;
+            void main() {
+                vec3 rgb = texture2D(uTexture, clamp(vTexCoord, vec2(0.0), vec2(1.0))).rgb;
+                gl_FragColor = vec4(rgb, 1.0);
+            }
+        """
+
         // Fullscreen quad: X, Y
         private val QUAD_VERTICES = floatArrayOf(
             -1f, -1f,
@@ -232,6 +248,39 @@ class GlLiveStreamCompositor(
             outMatrix[13] = centerNdcY
         }
 
+        /**
+         * Determines whether gameplay capture should use aspect-FIT (never cropping/zooming out of frame).
+         * Always enforces aspect-FIT when source and destination orientations differ (e.g., 9:16 portrait
+         * phone home screen inside a 16:9 landscape broadcast canvas), guaranteeing the portrait screen
+         * renders centered at full canvas height and expands smoothly to full 16:9 in landscape games.
+         */
+        fun shouldUseAspectFitForGameplay(
+            srcWidth: Int,
+            srcHeight: Int,
+            dstWidth: Int,
+            dstHeight: Int,
+            scaleMode: LayerScaleMode
+        ): Boolean {
+            if (scaleMode == LayerScaleMode.FIT) return true
+            if (srcWidth <= 0 || srcHeight <= 0 || dstWidth <= 0 || dstHeight <= 0) return true
+            val srcPortrait = srcHeight > srcWidth
+            val dstPortrait = dstHeight > dstWidth
+            if (srcPortrait != dstPortrait) return true
+            val srcAspect = srcWidth.toFloat() / srcHeight.toFloat()
+            val dstAspect = dstWidth.toFloat() / dstHeight.toFloat()
+            return kotlin.math.abs(srcAspect - dstAspect) > 0.15f
+        }
+
+        /**
+         * Rejects degenerate/all-zero SurfaceTexture transform matrices that can occur on driver reset
+         * and would otherwise collapse sampled gameplay UVs into a single corner pixel.
+         */
+        fun isValidTransformMatrix(m: FloatArray): Boolean {
+            if (m.size < 16) return false
+            val det2x2 = kotlin.math.abs(m[0] * m[5] - m[1] * m[4])
+            return det2x2.isFinite() && det2x2 > 0.001f
+        }
+
         private fun setIdentity(m: FloatArray) {
             for (i in 0 until 16) m[i] = 0f
             m[0] = 1f
@@ -261,6 +310,25 @@ class GlLiveStreamCompositor(
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var previewLastSwapMs: Long = 0L
 
+    // Optional tertiary zero-copy EGL window surface for Floating Overlay Preview TextureView (30fps throttled)
+    private var boundFloatingSurface: Surface? = null
+    private var floatingEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var floatingLastSwapMs: Long = 0L
+
+    // Single offscreen composed FBO holding the authoritative composed broadcast frame (Gameplay + Overlays)
+    private var composedFboId = 0
+    private var composedTexId = 0
+    private var composedFboW = 0
+    private var composedFboH = 0
+    private var hasValidComposedFrame = false
+    private val eglDimQueryBuf = IntArray(1)
+
+    private var blitProgram = 0
+    private var blitPosLoc = -1
+    private var blitTexLoc = -1
+    private var blitMvpLoc = -1
+    private var blitSamplerLoc = -1
+
     private var oesProgram = 0
     private var oesPosLoc = -1
     private var oesTexLoc = -1
@@ -277,18 +345,7 @@ class GlLiveStreamCompositor(
 
     private var overlayProgram = 0
     private var overlayPosLoc = -1
-    private var floatingPreviewLastCaptureMs = 0L
-    private var floatingPreviewReadBuf: ByteBuffer? = null
-    private var floatingThumbFboId = 0
-    private var floatingThumbTexId = 0
-    private var floatingThumbFboW = 0
-    private var floatingThumbFboH = 0
-    private var floatingThumbRawBitmap: Bitmap? = null
-    // Pre-allocated double-buffered thumbnail bitmaps + Canvas + Matrix (ZERO per-frame allocations)
-    private val floatingThumbBuffers = arrayOfNulls<Bitmap>(2)
-    private val floatingThumbCanvases = arrayOfNulls<Canvas>(2)
-    private var floatingThumbIdx = 0
-    private val floatingThumbMatrix = android.graphics.Matrix()
+    private var lastHealthLogMs = 0L
     private var overlayTexLoc = -1
     private var overlayMvpLoc = -1
     private var overlaySamplerLoc = -1
@@ -438,13 +495,14 @@ class GlLiveStreamCompositor(
                 return false
             }
 
-            // Compile OES gameplay shader + 2D overlay Chroma/Crop shader
+            // Compile OES gameplay shader + 2D overlay Chroma/Crop shader + shared FBO blit shader
             oesProgram = buildProgram(OES_VERTEX_SHADER, OES_FRAGMENT_SHADER)
             overlayProgram = buildProgram(
                 OVERLAY_VERTEX_SHADER,
                 GlChromaShaderSpec.FRAGMENT_SHADER_2D
             )
-            if (oesProgram == 0 || overlayProgram == 0) {
+            blitProgram = buildProgram(OVERLAY_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
+            if (oesProgram == 0 || overlayProgram == 0 || blitProgram == 0) {
                 release()
                 return false
             }
@@ -476,9 +534,15 @@ class GlLiveStreamCompositor(
                 overlaySlots.add(OverlayTextureSlot(id))
             }
 
+            if (!ensureComposedFbo(outputWidth, outputHeight)) {
+                Log.w(TAG, "Composed offscreen FBO unavailable at ${outputWidth}x${outputHeight}; encoder-direct fallback enabled")
+            }
+
             // Create SurfaceTexture + Surface for VirtualDisplay on this exact GL/EGL thread
+            val initSrcW = sourceWidth.get().coerceAtLeast(16)
+            val initSrcH = sourceHeight.get().coerceAtLeast(16)
             val st = SurfaceTexture(oesTextureId).apply {
-                setDefaultBufferSize(outputWidth.coerceAtLeast(16), outputHeight.coerceAtLeast(16))
+                setDefaultBufferSize(initSrcW, initSrcH)
                 setOnFrameAvailableListener({
                     frameAvailable.set(true)
                 }, callbackHandler)
@@ -497,7 +561,11 @@ class GlLiveStreamCompositor(
             if (initGlErr != GLES20.GL_NO_ERROR) {
                 Log.w(TAG, "GL init warning (err=0x${Integer.toHexString(initGlErr)})")
             }
-            Log.i(TAG, "GL compositor ready: ${outputWidth}x${outputHeight} oesTex=$oesTextureId vdSurfaceValid=${inputVirtualSurface?.isValid == true}")
+            Log.i(
+                TAG,
+                "GL compositor ready: out=${outputWidth}x${outputHeight} src=${initSrcW}x${initSrcH} " +
+                    "oesTex=$oesTextureId fbo=$composedFboId vdSurfaceValid=${inputVirtualSurface?.isValid == true}"
+            )
 
             initialized.set(true)
             true
@@ -509,7 +577,7 @@ class GlLiveStreamCompositor(
     }
 
     fun requestThumbnailNow() {
-        floatingPreviewLastCaptureMs = 0L
+        floatingLastSwapMs = 0L
     }
 
     /**
@@ -788,17 +856,24 @@ class GlLiveStreamCompositor(
             drawGameplayLayer(layer, remoteGameplayBitmap, targetWidth, targetHeight, bypassSharpen)
         }
         if (!drewGameplay && !hasVisibleFullBackground(layers)) {
+            val useFit = shouldUseAspectFitForGameplay(
+                srcWidth = sourceWidth.get(),
+                srcHeight = sourceHeight.get(),
+                dstWidth = targetWidth,
+                dstHeight = targetHeight,
+                scaleMode = if (lockLandscape16x9) LayerScaleMode.FIT else LayerScaleMode.STRETCH
+            )
             computeAspectLockMatrix(
                 srcWidth = sourceWidth.get(),
                 srcHeight = sourceHeight.get(),
                 dstWidth = targetWidth,
                 dstHeight = targetHeight,
-                fillMode = lockLandscape16x9,
+                fillMode = !useFit,
                 outMatrix = mvpMatrix
             )
             drawOesQuad(
                 mvp = mvpMatrix,
-                texMat = stMatrix,
+                texMat = if (isValidTransformMatrix(stMatrix)) stMatrix else identityMatrix,
                 cropLeft = 0f,
                 cropTop = 0f,
                 cropRight = 0f,
@@ -863,13 +938,20 @@ class GlLiveStreamCompositor(
                 GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
                 st.updateTexImage()
                 st.getTransformMatrix(stMatrix)
+                if (!isValidTransformMatrix(stMatrix)) {
+                    if ((nowElapsedMs - lastOesErrorLogMs) >= 3_000L) {
+                        lastOesErrorLogMs = nowElapsedMs
+                        Log.w(TAG, "Degenerate SurfaceTexture transform matrix detected; falling back to identity")
+                    }
+                    setIdentity(stMatrix)
+                }
                 val ts = st.timestamp
                 if (ts > 0L) {
                     lastOesTimestampNsValue = ts
-                    if (hasReceivedOesFrame.compareAndSet(false, true)) {
-                        Log.i(TAG, "First live OES gameplay frame received (ts=$ts, src=${sourceWidth.get()}x${sourceHeight.get()})")
-                    }
-                    receivedOesFrameCount.incrementAndGet()
+                }
+                receivedOesFrameCount.incrementAndGet()
+                if (hasReceivedOesFrame.compareAndSet(false, true)) {
+                    Log.i(TAG, "First live OES gameplay frame received (ts=$ts, src=${sourceWidth.get()}x${sourceHeight.get()})")
                 }
             } catch (t: Throwable) {
                 if ((nowElapsedMs - lastOesErrorLogMs) >= 3_000L) {
@@ -879,8 +961,12 @@ class GlLiveStreamCompositor(
             }
         }
 
-        var submitted = false
-        if (submitToEncoder) {
+        // Single authoritative scene composition into offscreen composedFboId.
+        // All 3 outputs (MediaCodec encoder, in-app Live Studio Preview, floating Preview)
+        // blit this exact same composed texture so they are guaranteed pixel-identical.
+        val fboReady = ensureComposedFbo(outputWidth, outputHeight)
+        if (fboReady) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, composedFboId)
             renderSceneContent(
                 targetWidth = outputWidth,
                 targetHeight = outputHeight,
@@ -890,6 +976,26 @@ class GlLiveStreamCompositor(
                 nowElapsedMs = nowElapsedMs,
                 bypassSharpen = false
             )
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            hasValidComposedFrame = true
+        }
+
+        // Output 1: Hardware MediaCodec Encoder Surface (repeats last valid composed frame when static)
+        var submitted = false
+        if (submitToEncoder) {
+            if (hasValidComposedFrame) {
+                blitComposedToCurrentSurface(outputWidth, outputHeight, fitToViewport = false)
+            } else {
+                renderSceneContent(
+                    targetWidth = outputWidth,
+                    targetHeight = outputHeight,
+                    workspace = workspace,
+                    privacyShieldActive = privacyShieldActive,
+                    remoteGameplayBitmap = remoteGameplayBitmap,
+                    nowElapsedMs = nowElapsedMs,
+                    bypassSharpen = false
+                )
+            }
             val glErr = GLES20.glGetError()
             if (glErr != GLES20.GL_NO_ERROR && (nowElapsedMs - lastGlErrorLogMs) >= 3_000L) {
                 lastGlErrorLogMs = nowElapsedMs
@@ -898,33 +1004,34 @@ class GlLiveStreamCompositor(
             submitted = submitFrame(presentationTimeNs)
         }
 
-        // Floating Preview FBO (~4 FPS when open) — exact same composited scene!
-        if (ZroStreamCoordinator.floatingPreviewActive.value &&
-            (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
-        ) {
-            floatingPreviewLastCaptureMs = nowElapsedMs
-            captureFloatingPreviewThumbnail(
-                privacyShieldActive = privacyShieldActive,
-                workspace = workspace,
-                remoteGameplayBitmap = remoteGameplayBitmap,
-                nowElapsedMs = nowElapsedMs
-            )
-        }
-
-        // In-App Live Studio Preview TextureView (up to 30 FPS) — exact same composited scene!
+        // Output 2: In-App Live Studio Preview TextureView (up to 30 FPS) — exact same composed frame!
         renderToInAppPreviewSurfaceIfAttached(
             workspace = workspace,
             privacyShieldActive = privacyShieldActive,
             remoteGameplayBitmap = remoteGameplayBitmap,
             nowElapsedMs = nowElapsedMs
         )
+
+        // Output 3: Floating Overlay Preview TextureView (up to 30 FPS) — exact same composed frame!
+        renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs)
+
+        if ((nowElapsedMs - lastHealthLogMs) >= 5_000L) {
+            lastHealthLogMs = nowElapsedMs
+            Log.i(
+                TAG,
+                "GL health: oesFrames=${receivedOesFrameCount.get()} lastTs=$lastOesTimestampNsValue " +
+                    "src=${sourceWidth.get()}x${sourceHeight.get()} out=${outputWidth}x${outputHeight} " +
+                    "fboValid=$hasValidComposedFrame previewBound=${boundPreviewSurface != null} " +
+                    "floatingBound=${boundFloatingSurface != null}"
+            )
+        }
         return submitted
     }
 
     /**
-     * Zero-copy shared OpenGL ES rendering directly to the in-app `Live Studio Preview` TextureView
-     * Surface (throttled cleanly to 30 FPS or 15 FPS when thermal-throttled, with zero Bitmap allocs).
-     * Renders the exact same composited frame (Gameplay + overlays) when `target.includeOverlays` is true.
+     * Zero-copy shared OpenGL ES blit directly to the in-app `Live Studio Preview` TextureView
+     * Surface (throttled cleanly to 30 FPS or 15 FPS when thermal-throttled, zero Bitmap allocs).
+     * Blits the exact same composed offscreen FBO frame as YouTube Live when `includeOverlays` is true.
      */
     private fun renderToInAppPreviewSurfaceIfAttached(
         workspace: StudioWorkspaceState,
@@ -961,9 +1068,10 @@ class GlLiveStreamCompositor(
                 }
 
                 if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
-                    val pw = target.width.coerceAtLeast(1)
-                    val ph = target.height.coerceAtLeast(1)
-                    if (target.includeOverlays) {
+                    val (pw, ph) = querySurfaceSize(previewEglSurface, target.width, target.height)
+                    if (target.includeOverlays && hasValidComposedFrame) {
+                        blitComposedToCurrentSurface(pw, ph, fitToViewport = true)
+                    } else if (target.includeOverlays) {
                         renderSceneContent(
                             targetWidth = pw,
                             targetHeight = ph,
@@ -987,7 +1095,7 @@ class GlLiveStreamCompositor(
                         )
                         drawOesQuad(
                             mvp = mvpMatrix,
-                            texMat = stMatrix,
+                            texMat = if (isValidTransformMatrix(stMatrix)) stMatrix else identityMatrix,
                             cropLeft = 0f,
                             cropTop = 0f,
                             cropRight = 0f,
@@ -1017,6 +1125,121 @@ class GlLiveStreamCompositor(
         }
     }
 
+    /**
+     * Zero-copy shared OpenGL ES blit directly to the floating overlay `Preview` TextureView
+     * Surface. Attaches/detaches gracefully without ever interrupting the encoder or compositor.
+     */
+    private fun renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs: Long) {
+        if (!hasValidComposedFrame) return
+        val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 66L else IN_APP_PREVIEW_MIN_INTERVAL_MS
+        if ((nowElapsedMs - floatingLastSwapMs) < minIntervalMs) return
+        val cfg = eglConfig ?: return
+
+        synchronized(ZroStreamCoordinator.floatingPreviewSurfaceLock) {
+            val target = ZroStreamCoordinator.floatingPreviewTarget.get()
+            if (target == null || !target.surface.isValid) {
+                destroyFloatingEglSurface()
+                return
+            }
+            try {
+                if (boundFloatingSurface !== target.surface || floatingEglSurface == EGL14.EGL_NO_SURFACE) {
+                    destroyFloatingEglSurface()
+                    val created = EGL14.eglCreateWindowSurface(
+                        eglDisplay,
+                        cfg,
+                        target.surface,
+                        intArrayOf(EGL14.EGL_NONE),
+                        0
+                    )
+                    if (created == null || created == EGL14.EGL_NO_SURFACE) {
+                        return
+                    }
+                    floatingEglSurface = created
+                    boundFloatingSurface = target.surface
+                }
+
+                if (EGL14.eglMakeCurrent(eglDisplay, floatingEglSurface, floatingEglSurface, eglContext)) {
+                    val (fw, fh) = querySurfaceSize(floatingEglSurface, target.width, target.height)
+                    blitComposedToCurrentSurface(fw, fh, fitToViewport = true)
+                    val swapped = EGL14.eglSwapBuffers(eglDisplay, floatingEglSurface)
+                    if (!swapped) {
+                        Log.w(TAG, "Floating preview eglSwapBuffers failed (err=0x${Integer.toHexString(EGL14.eglGetError())}); recreating surface")
+                        destroyFloatingEglSurface()
+                    } else {
+                        floatingLastSwapMs = nowElapsedMs
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Floating preview render error: ${t.message}")
+                destroyFloatingEglSurface()
+            } finally {
+                runCatching {
+                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                    GLES20.glViewport(0, 0, outputWidth, outputHeight)
+                }
+            }
+        }
+    }
+
+    private fun querySurfaceSize(surface: EGLSurface, fallbackW: Int, fallbackH: Int): Pair<Int, Int> {
+        var w = 0
+        var h = 0
+        if (surface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            if (EGL14.eglQuerySurface(eglDisplay, surface, EGL14.EGL_WIDTH, eglDimQueryBuf, 0)) {
+                w = eglDimQueryBuf[0]
+            }
+            if (EGL14.eglQuerySurface(eglDisplay, surface, EGL14.EGL_HEIGHT, eglDimQueryBuf, 0)) {
+                h = eglDimQueryBuf[0]
+            }
+        }
+        val finalW = if (w > 0) w else fallbackW.coerceAtLeast(1)
+        val finalH = if (h > 0) h else fallbackH.coerceAtLeast(1)
+        return finalW to finalH
+    }
+
+    private fun blitComposedToCurrentSurface(dstW: Int, dstH: Int, fitToViewport: Boolean) {
+        val safeW = dstW.coerceAtLeast(1)
+        val safeH = dstH.coerceAtLeast(1)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, safeW, safeH)
+        GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+        GLES20.glDisable(GLES20.GL_BLEND)
+
+        if (fitToViewport) {
+            computeAspectLockMatrix(
+                srcWidth = composedFboW.coerceAtLeast(1),
+                srcHeight = composedFboH.coerceAtLeast(1),
+                dstWidth = safeW,
+                dstHeight = safeH,
+                fillMode = false,
+                outMatrix = mvpMatrix
+            )
+        } else {
+            setIdentity(mvpMatrix)
+        }
+
+        GLES20.glUseProgram(blitProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, composedTexId)
+        GLES20.glUniform1i(blitSamplerLoc, 0)
+        GLES20.glUniformMatrix4fv(blitMvpLoc, 1, false, mvpMatrix, 0)
+
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(blitPosLoc)
+        GLES20.glVertexAttribPointer(blitPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+
+        // OpenGL FBO origin is bottom-left — do NOT flip V when blitting composedTexId.
+        texCoordOesBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(blitTexLoc)
+        GLES20.glVertexAttribPointer(blitTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordOesBuffer)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+
+        GLES20.glDisableVertexAttribArray(blitPosLoc)
+        GLES20.glDisableVertexAttribArray(blitTexLoc)
+    }
+
     private fun destroyPreviewEglSurface() {
         if (previewEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
             runCatching {
@@ -1028,11 +1251,24 @@ class GlLiveStreamCompositor(
         boundPreviewSurface = null
     }
 
-    private fun ensureFloatingThumbFbo(thumbW: Int, thumbH: Int): Boolean {
-        if (floatingThumbFboId != 0 && floatingThumbFboW == thumbW && floatingThumbFboH == thumbH) {
+    private fun destroyFloatingEglSurface() {
+        if (floatingEglSurface != EGL14.EGL_NO_SURFACE && eglDisplay != EGL14.EGL_NO_DISPLAY) {
+            runCatching {
+                EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                EGL14.eglDestroySurface(eglDisplay, floatingEglSurface)
+            }
+        }
+        floatingEglSurface = EGL14.EGL_NO_SURFACE
+        boundFloatingSurface = null
+    }
+
+    private fun ensureComposedFbo(width: Int, height: Int): Boolean {
+        val safeW = width.coerceAtLeast(16)
+        val safeH = height.coerceAtLeast(16)
+        if (composedFboId != 0 && composedTexId != 0 && composedFboW == safeW && composedFboH == safeH) {
             return true
         }
-        destroyFloatingThumbFbo()
+        destroyComposedFbo()
         val ids = IntArray(1)
         GLES20.glGenFramebuffers(1, ids, 0)
         val fboId = ids[0]
@@ -1046,7 +1282,7 @@ class GlLiveStreamCompositor(
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, thumbW, thumbH, 0,
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, safeW, safeH, 0,
             GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
         )
 
@@ -1062,96 +1298,26 @@ class GlLiveStreamCompositor(
             GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
             return false
         }
-        floatingThumbFboId = fboId
-        floatingThumbTexId = texId
-        floatingThumbFboW = thumbW
-        floatingThumbFboH = thumbH
+        composedFboId = fboId
+        composedTexId = texId
+        composedFboW = safeW
+        composedFboH = safeH
+        hasValidComposedFrame = false
         return true
     }
 
-    private fun destroyFloatingThumbFbo() {
-        if (floatingThumbFboId != 0) {
-            runCatching { GLES20.glDeleteFramebuffers(1, intArrayOf(floatingThumbFboId), 0) }
-            floatingThumbFboId = 0
+    private fun destroyComposedFbo() {
+        if (composedFboId != 0) {
+            runCatching { GLES20.glDeleteFramebuffers(1, intArrayOf(composedFboId), 0) }
+            composedFboId = 0
         }
-        if (floatingThumbTexId != 0) {
-            runCatching { GLES20.glDeleteTextures(1, intArrayOf(floatingThumbTexId), 0) }
-            floatingThumbTexId = 0
+        if (composedTexId != 0) {
+            runCatching { GLES20.glDeleteTextures(1, intArrayOf(composedTexId), 0) }
+            composedTexId = 0
         }
-        floatingThumbFboW = 0
-        floatingThumbFboH = 0
-    }
-
-    /**
-     * Captures a tiny 320x180 (230 KB) GPU-downscaled preview thumbnail via a dedicated FBO,
-     * rendering the exact same composited scene (Gameplay + GPU overlays + canvas widgets)
-     * as the live H.264 encoder and in-app preview.
-     */
-    private fun captureFloatingPreviewThumbnail(
-        privacyShieldActive: Boolean,
-        workspace: StudioWorkspaceState,
-        remoteGameplayBitmap: Bitmap?,
-        nowElapsedMs: Long
-    ) {
-        val w = outputWidth
-        val h = outputHeight
-        if (w <= 0 || h <= 0) return
-        val thumbW = if (w >= h) 320 else 180
-        val thumbH = if (w >= h) 180 else 320
-        try {
-            if (!ensureFloatingThumbFbo(thumbW, thumbH)) return
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, floatingThumbFboId)
-            renderSceneContent(
-                targetWidth = thumbW,
-                targetHeight = thumbH,
-                workspace = workspace,
-                privacyShieldActive = privacyShieldActive,
-                remoteGameplayBitmap = remoteGameplayBitmap,
-                nowElapsedMs = nowElapsedMs,
-                bypassSharpen = true
-            )
-
-            val byteCount = thumbW * thumbH * 4
-            var buf = floatingPreviewReadBuf
-            if (buf == null || buf.capacity() != byteCount) {
-                buf = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
-                floatingPreviewReadBuf = buf
-            }
-            buf.clear()
-            GLES20.glReadPixels(0, 0, thumbW, thumbH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
-            buf.rewind()
-
-            var rawBmp = floatingThumbRawBitmap
-            if (rawBmp == null || rawBmp.isRecycled || rawBmp.width != thumbW || rawBmp.height != thumbH) {
-                runCatching { rawBmp?.recycle() }
-                rawBmp = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.ARGB_8888)
-                floatingThumbRawBitmap = rawBmp
-            }
-            rawBmp.copyPixelsFromBuffer(buf)
-
-            val nextIdx = (floatingThumbIdx + 1) % 2
-            var thumb = floatingThumbBuffers[nextIdx]
-            if (thumb == null || thumb.isRecycled || thumb.width != thumbW || thumb.height != thumbH) {
-                runCatching { thumb?.recycle() }
-                thumb = Bitmap.createBitmap(thumbW, thumbH, Bitmap.Config.RGB_565)
-                floatingThumbBuffers[nextIdx] = thumb
-                floatingThumbCanvases[nextIdx] = Canvas(thumb)
-            }
-            val canvas = floatingThumbCanvases[nextIdx] ?: Canvas(thumb).also { floatingThumbCanvases[nextIdx] = it }
-            floatingThumbMatrix.reset()
-            floatingThumbMatrix.postScale(1f, -1f)
-            floatingThumbMatrix.postTranslate(0f, thumbH.toFloat())
-            canvas.drawBitmap(rawBmp, floatingThumbMatrix, null)
-            floatingThumbIdx = nextIdx
-            ZroStreamCoordinator.updateLocalCapturedFrame(thumb)
-        } catch (t: Throwable) {
-            Log.w(TAG, "Floating preview capture warning: ${t.message}")
-        } finally {
-            runCatching {
-                GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-                GLES20.glViewport(0, 0, outputWidth, outputHeight)
-            }
-        }
+        composedFboW = 0
+        composedFboH = 0
+        hasValidComposedFrame = false
     }
 
     private fun hasVisibleFullBackground(layers: List<SceneLayer>): Boolean {
@@ -1173,7 +1339,17 @@ class GlLiveStreamCompositor(
         dstHeight: Int = outputHeight,
         forceBypassSharpen: Boolean = false
     ) {
-        val fillMode = layer.scaleMode != LayerScaleMode.FIT
+        val srcW = if (remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled) {
+            remoteGameplayBitmap.width
+        } else {
+            sourceWidth.get()
+        }
+        val srcH = if (remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled) {
+            remoteGameplayBitmap.height
+        } else {
+            sourceHeight.get()
+        }
+        val fillMode = !shouldUseAspectFitForGameplay(srcW, srcH, dstWidth, dstHeight, layer.scaleMode)
         val cropL = layer.cropLeft.coerceIn(0f, 0.9f)
         val cropT = layer.cropTop.coerceIn(0f, 0.9f)
         val cropR = layer.cropRight.coerceIn(0f, 0.9f)
@@ -1215,8 +1391,8 @@ class GlLiveStreamCompositor(
         }
 
         computeAspectLockMatrix(
-            srcWidth = sourceWidth.get(),
-            srcHeight = sourceHeight.get(),
+            srcWidth = srcW,
+            srcHeight = srcH,
             dstWidth = dstWidth,
             dstHeight = dstHeight,
             fillMode = fillMode,
@@ -1225,7 +1401,7 @@ class GlLiveStreamCompositor(
         Matrix.multiplyMM(tempCombinedMatrix, 0, layerMvpMatrix, 0, mvpMatrix, 0)
         drawOesQuad(
             mvp = tempCombinedMatrix,
-            texMat = stMatrix,
+            texMat = if (isValidTransformMatrix(stMatrix)) stMatrix else identityMatrix,
             cropLeft = cropL,
             cropTop = cropT,
             cropRight = cropR,
@@ -1534,6 +1710,11 @@ class GlLiveStreamCompositor(
         overlaySmoothLoc = GLES20.glGetUniformLocation(overlayProgram, GlChromaShaderSpec.UNIFORM_SMOOTHNESS)
         overlaySpillLoc = GLES20.glGetUniformLocation(overlayProgram, GlChromaShaderSpec.UNIFORM_SPILL_REDUCTION)
         overlayAlphaLoc = GLES20.glGetUniformLocation(overlayProgram, GlChromaShaderSpec.UNIFORM_OPACITY)
+
+        blitPosLoc = GLES20.glGetAttribLocation(blitProgram, "aPosition")
+        blitTexLoc = GLES20.glGetAttribLocation(blitProgram, "aTexCoord")
+        blitMvpLoc = GLES20.glGetUniformLocation(blitProgram, "uMvpMatrix")
+        blitSamplerLoc = GLES20.glGetUniformLocation(blitProgram, "uTexture")
     }
 
     private fun buildProgram(vertexSrc: String, fragmentSrc: String): Int {
@@ -1599,6 +1780,7 @@ class GlLiveStreamCompositor(
             runCatching {
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             }
+            destroyComposedFbo()
             if (oesProgram != 0) {
                 runCatching { GLES20.glDeleteProgram(oesProgram) }
                 oesProgram = 0
@@ -1607,6 +1789,15 @@ class GlLiveStreamCompositor(
                 runCatching { GLES20.glDeleteProgram(overlayProgram) }
                 overlayProgram = 0
             }
+            if (blitProgram != 0) {
+                runCatching { GLES20.glDeleteProgram(blitProgram) }
+                blitProgram = 0
+            }
+            if (floatingEglSurface != EGL14.EGL_NO_SURFACE) {
+                runCatching { EGL14.eglDestroySurface(eglDisplay, floatingEglSurface) }
+                floatingEglSurface = EGL14.EGL_NO_SURFACE
+            }
+            boundFloatingSurface = null
             if (previewEglSurface != EGL14.EGL_NO_SURFACE) {
                 runCatching { EGL14.eglDestroySurface(eglDisplay, previewEglSurface) }
                 previewEglSurface = EGL14.EGL_NO_SURFACE
@@ -1634,14 +1825,5 @@ class GlLiveStreamCompositor(
         sceneCanvasBitmap = null
         sceneCanvas = null
         runCatching { studioCanvasCompositor.release() }
-        floatingPreviewReadBuf = null
-        destroyFloatingThumbFbo()
-        runCatching { floatingThumbRawBitmap?.recycle() }
-        floatingThumbRawBitmap = null
-        for (i in floatingThumbBuffers.indices) {
-            runCatching { floatingThumbBuffers[i]?.recycle() }
-            floatingThumbBuffers[i] = null
-            floatingThumbCanvases[i] = null
-        }
     }
 }

@@ -16,11 +16,13 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import com.example.streaming.DisplayRefreshRateSync
 import com.example.streaming.GlChromaShaderSpec
+import com.example.streaming.GlLiveStreamCompositor
 import com.example.streaming.StreamingForegroundService
 import com.example.streaming.ZroStreamingEngine
 import com.example.studio.ChromaKeyPreset
 import com.example.studio.ChromaKeyProcessor
 import com.example.studio.LayerChromaKeySettings
+import com.example.studio.LayerScaleMode
 import com.example.studio.LayerSourceType
 import com.example.studio.RemoteControlTileId
 import com.example.studio.SceneLayer
@@ -1362,4 +1364,116 @@ class ZroLiveUpgradeVerificationTest {
         assertTrue("Broadcast tab must be declared", liveStudioSrc.contains("BROADCAST(\"Broadcast\")"))
         assertTrue("Broadcast tab must use accessible 48dp min height", liveStudioSrc.contains(".heightIn(min = 48.dp)"))
     }
+
+    @Test
+    fun sharedGlCompositor_aspectFit_matrixGuard_virtualDisplaySync_andFloatingSurface() {
+        // 1. Portrait 9:16 (720x1280) inside 16:9 (1280x720) with FIT stays centered at full height
+        val m = FloatArray(16)
+        GlLiveStreamCompositor.computeAspectLockMatrix(
+            srcWidth = 720,
+            srcHeight = 1280,
+            dstWidth = 1280,
+            dstHeight = 720,
+            fillMode = false,
+            outMatrix = m
+        )
+        val expectedScaleX = (720f / 1280f) / (1280f / 720f)
+        assertEquals(expectedScaleX, m[0], 0.002f)
+        assertEquals(1.0f, m[5], 0.002f)
+        assertEquals(0.0f, m[12], 0.001f)
+        assertEquals(0.0f, m[13], 0.001f)
+
+        // 2. Opposite orientations ALWAYS force aspect-FIT even for legacy STRETCH layers
+        assertTrue(
+            GlLiveStreamCompositor.shouldUseAspectFitForGameplay(
+                srcWidth = 720,
+                srcHeight = 1280,
+                dstWidth = 1280,
+                dstHeight = 720,
+                scaleMode = LayerScaleMode.STRETCH
+            )
+        )
+        assertFalse(
+            GlLiveStreamCompositor.shouldUseAspectFitForGameplay(
+                srcWidth = 1280,
+                srcHeight = 720,
+                dstWidth = 1280,
+                dstHeight = 720,
+                scaleMode = LayerScaleMode.STRETCH
+            )
+        )
+
+        // 3. Transform matrix guard rejects all-zero matrix and accepts identity/90-deg rotation
+        assertFalse(GlLiveStreamCompositor.isValidTransformMatrix(FloatArray(16)))
+        val identity = FloatArray(16).apply { this[0] = 1f; this[5] = 1f; this[10] = 1f; this[15] = 1f }
+        assertTrue(GlLiveStreamCompositor.isValidTransformMatrix(identity))
+        val rot90 = FloatArray(16).apply { this[1] = 1f; this[4] = -1f; this[10] = 1f; this[15] = 1f }
+        assertTrue(GlLiveStreamCompositor.isValidTransformMatrix(rot90))
+
+        // 4. Synchronized VirtualDisplay sizing preserves portrait ratio in portrait and landscape in landscape
+        val (pCapW, pCapH) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
+            displayW = 1080,
+            displayH = 2400,
+            outputW = 1280,
+            outputH = 720
+        )
+        assertTrue("Portrait capture must stay portrait ($pCapW x $pCapH)", pCapH > pCapW)
+        assertEquals(0, pCapW % 2)
+        assertEquals(0, pCapH % 2)
+
+        val (lCapW, lCapH) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
+            displayW = 2400,
+            displayH = 1080,
+            outputW = 1280,
+            outputH = 720
+        )
+        assertTrue("Landscape capture must stay landscape ($lCapW x $lCapH)", lCapW > lCapH)
+        assertEquals(0, lCapW % 2)
+        assertEquals(0, lCapH % 2)
+
+        // 5. Floating preview surface lifecycle attaches/detaches cleanly
+        val st = android.graphics.SurfaceTexture(2)
+        val surf = android.view.Surface(st)
+        try {
+            com.example.streaming.ZroStreamCoordinator.setFloatingPreviewSurface(surf, 640, 360)
+            val target = com.example.streaming.ZroStreamCoordinator.floatingPreviewTarget.get()
+            assertNotNull(target)
+            assertEquals(640, target?.width)
+            assertEquals(360, target?.height)
+            com.example.streaming.ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(surf, releaseAfterClear = false)
+            assertNull(com.example.streaming.ZroStreamCoordinator.floatingPreviewTarget.get())
+        } finally {
+            surf.release()
+            st.release()
+        }
+
+        // 6. Default Scene 1 gameplay layer uses LayerScaleMode.FIT in both orientations
+        val landScene = StudioWorkspaceState.defaultSceneFor(SceneSlot.GAMEPLAY_LIVE, verticalDefault = false)
+        assertEquals(LayerScaleMode.FIT, landScene.layers.first { it.type == LayerSourceType.GAMEPLAY_SCREEN }.scaleMode)
+        val portScene = StudioWorkspaceState.defaultSceneFor(SceneSlot.GAMEPLAY_LIVE, verticalDefault = true)
+        assertEquals(LayerScaleMode.FIT, portScene.layers.first { it.type == LayerSourceType.GAMEPLAY_SCREEN }.scaleMode)
+
+        // 7. Source-level contracts for single shared GL FBO compositor and floating preview TextureView
+        val candidates = listOf(File("src/main/java/com/example"), File("app/src/main/java/com/example"))
+        val srcRoot = candidates.firstOrNull { it.exists() } ?: return
+
+        val glSrc = File(srcRoot, "streaming/GlLiveStreamCompositor.kt").readText()
+        assertTrue(glSrc.contains("composedFboId"))
+        assertTrue(glSrc.contains("blitProgram"))
+        assertTrue(glSrc.contains("eglQuerySurface"))
+        assertTrue(glSrc.contains("floatingEglSurface"))
+        assertTrue(glSrc.contains("previewEglSurface"))
+        assertTrue(glSrc.contains("shouldUseAspectFitForGameplay"))
+        assertTrue(glSrc.contains("isValidTransformMatrix"))
+
+        val overlaySrc = File(srcRoot, "overlay/FloatingOverlayService.kt").readText()
+        assertTrue(overlaySrc.contains("setFloatingPreviewSurface"))
+        assertTrue(overlaySrc.contains("FLAG_HARDWARE_ACCELERATED"))
+        assertTrue(overlaySrc.contains("FLAG_NOT_FOCUSABLE"))
+        assertTrue(overlaySrc.contains("FLAG_NOT_TOUCH_MODAL"))
+
+        val remoteSrc = File(srcRoot, "ui/screens/DualPhoneStudioScreen.kt").readText()
+        assertTrue(remoteSrc.contains("var editLayersInRemote by remember { mutableStateOf(false) }"))
+    }
 }
+

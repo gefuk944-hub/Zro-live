@@ -224,7 +224,7 @@ fun DualPhoneStudioScreen(
     var showStopConfirm by remember { mutableStateOf(false) }
     var editDeckMode by remember { mutableStateOf(false) }
     var showSetupGuide by remember { mutableStateOf(false) }
-    var editLayersInRemote by remember { mutableStateOf(true) }
+    var editLayersInRemote by remember { mutableStateOf(false) }
     var cropModeInRemote by remember { mutableStateOf(false) }
     var renameTargetLayer by remember { mutableStateOf<SceneLayer?>(null) }
     var showRenameCaptureDialog by remember { mutableStateOf(false) }

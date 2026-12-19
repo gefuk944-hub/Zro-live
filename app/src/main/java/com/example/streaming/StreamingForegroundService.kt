@@ -6,6 +6,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.MediaCodec
@@ -134,6 +135,34 @@ class StreamingForegroundService : Service() {
         }
 
         /**
+         * Computes even-aligned VirtualDisplay capture dimensions that preserve the real physical
+         * display aspect ratio (portrait OR landscape) while capping the short edge to the stream
+         * output short edge. Keeps portrait phone screens crisp 9:16 centered inside a 16:9 canvas
+         * and automatically expands to full 16:9 when a landscape game launches.
+         */
+        fun computeCaptureVirtualDisplaySize(
+            displayW: Int,
+            displayH: Int,
+            outputW: Int,
+            outputH: Int
+        ): Pair<Int, Int> {
+            val safeOutW = ((outputW.coerceAtLeast(320) + 1) / 2) * 2
+            val safeOutH = ((outputH.coerceAtLeast(192) + 1) / 2) * 2
+            if (displayW <= 0 || displayH <= 0) return safeOutW to safeOutH
+
+            val outShort = minOf(safeOutW, safeOutH).coerceAtLeast(320)
+            val outLong = maxOf(safeOutW, safeOutH).coerceAtLeast(outShort)
+            val dispShort = minOf(displayW, displayH).toFloat()
+            val dispLong = maxOf(displayW, displayH).toFloat()
+            val scale = minOf(outShort / dispShort, outLong / dispLong).coerceAtMost(1f)
+            val rawW = (displayW * scale).toInt().coerceAtLeast(16)
+            val rawH = (displayH * scale).toInt().coerceAtLeast(16)
+            val alignedW = ((rawW + 1) / 2) * 2
+            val alignedH = ((rawH + 1) / 2) * 2
+            return alignedW to alignedH
+        }
+
+        /**
          * Verifies whether this device can genuinely sustain simultaneous Dual Live (16:9 + 9:16)
          * using two concurrent H.264 video encoders. Never fakes support on constrained devices.
          */
@@ -257,6 +286,11 @@ class StreamingForegroundService : Service() {
     private var cachedAsc: ByteArray? = null
     private var firstVideoPtsUs = -1L
     private var firstAudioPtsUs = -1L
+    private var captureDisplayManager: DisplayManager? = null
+    private var captureDisplayListener: DisplayManager.DisplayListener? = null
+    @Volatile private var lastCaptureDisplayW = 0
+    @Volatile private var lastCaptureDisplayH = 0
+    private var pendingReaderCloseRunnable: Runnable? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -579,10 +613,7 @@ class StreamingForegroundService : Service() {
             },
             onResized = { width, height ->
                 if (width > 0 && height > 0) {
-                    glCompositor?.updateSourceDimensions(width, height)
-                    ZroStreamCoordinator.updateTelemetry {
-                        it.copy(capturedWidth = width, capturedHeight = height)
-                    }
+                    applySynchronizedCaptureResize(width, height)
                 }
             },
             onVisibilityChanged = { isVisible ->
@@ -771,10 +802,7 @@ class StreamingForegroundService : Service() {
                         },
                         onResized = { width, height ->
                             if (width > 0 && height > 0) {
-                                glCompositor?.updateSourceDimensions(width, height)
-                                ZroStreamCoordinator.updateTelemetry {
-                                    it.copy(capturedWidth = width, capturedHeight = height)
-                                }
+                                applySynchronizedCaptureResize(width, height)
                             }
                         },
                         onVisibilityChanged = { isVisible ->
@@ -1152,6 +1180,8 @@ class StreamingForegroundService : Service() {
 
     /** Closes only the preview ImageReader/thread while keeping the sole VirtualDisplay alive for GL handoff. */
     private fun stopLocalScreenFrameCaptureReaderOnly() {
+        pendingReaderCloseRunnable?.let { mainLooperHandler.removeCallbacks(it) }
+        pendingReaderCloseRunnable = null
         runCatching { localCaptureImageReader?.close() }; localCaptureImageReader = null
         runCatching { localCaptureHandlerThread?.quitSafely() }; localCaptureHandlerThread = null
     }
@@ -1219,6 +1249,8 @@ class StreamingForegroundService : Service() {
         glHandler.post {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+            val (physW, physH) = resolveCurrentPhysicalDisplaySize()
+            val (initCapW, initCapH) = computeCaptureVirtualDisplaySize(physW, physH, sharpW, sharpH)
             val compositor = GlLiveStreamCompositor(
                 context = applicationContext,
                 outputWidth = sharpW,
@@ -1226,18 +1258,23 @@ class StreamingForegroundService : Service() {
                 targetFps = activeSessionFps.coerceIn(15, 90),
                 lockLandscape16x9 = lockLandscape16x9
             )
+            compositor.updateSourceDimensions(initCapW, initCapH)
             val glReady = compositor.initialize(primarySurface, glHandler)
             if (glReady) {
                 compositor.thermalMitigationActive = thermalFpsThrottledFlag || ZroStreamCoordinator.currentPerfSettings.lowRamMode
                 glCompositor = compositor
+                lastCaptureDisplayW = initCapW
+                lastCaptureDisplayH = initCapH
+                registerCaptureDisplayListener()
                 val vdSurface = compositor.virtualDisplaySurface
                 if (projection != null && !projectionStopped.get() && vdSurface != null && vdSurface.isValid) {
                     streamingEngine.postOnEngineThread {
                         if (isStreaming.get() && !projectionStopped.get()) {
                             // Bind the SINGLE VirtualDisplay straight to the GL SurfaceTexture surface FIRST
-                            // (resize + vd.surface = vdSurface if already created), then close preview ImageReader!
-                            val boundOk = createOrUpdateVirtualDisplay(projection, sharpW, sharpH, vdSurface)
-                            stopLocalScreenFrameCaptureReaderOnly()
+                            // using real display orientation ratio, then delay closing the old preview ImageReader
+                            // so SurfaceFlinger finishes switching BufferQueue producers cleanly with zero black frames.
+                            val boundOk = createOrUpdateVirtualDisplay(projection, initCapW, initCapH, vdSurface)
+                            scheduleDelayedReaderClose()
                             if (!boundOk) {
                                 Log.e(TAG, "VirtualDisplay failed to bind to GL SurfaceTexture — projection invalid or revoked")
                                 projectionStopped.set(true)
@@ -2391,82 +2428,93 @@ class StreamingForegroundService : Service() {
         return arr.copyOfRange(offset, arr.size)
     }
 
-    /**
-     * When running as Phone 1 (Gameplay Device) with user-authorized MediaProjection capture,
-     * mirrors lightweight 640x360 JPEG gameplay frames (~10-12 FPS) to Phone 2 Studio Preview.
-     * Respects Privacy Shield: stops sending frames whenever captured game is hidden or paused.
-     */
-    private fun startDualPhoneMirrorCaptureIfNeeded(projection: MediaProjection) {
-        val dt = DualPhoneEngine.shared.telemetry.value
-        if (dt.role != DualPhoneRole.PHONE1_GAMEPLAY) return
-        stopDualPhoneMirrorCapture()
-        runCatching {
-            val mirrorW = 854
-            val mirrorH = 480
-            val thread = HandlerThread("ZroDualMirror").apply { start() }
-            mirrorHandlerThread = thread
-            val handler = Handler(thread.looper)
-            val reader = ImageReader.newInstance(mirrorW, mirrorH, PixelFormat.RGBA_8888, 2)
-            mirrorImageReader = reader
-            val baos = ByteArrayOutputStream(48 * 1024)
-            var lastPushMs = 0L
-            var reusablePaddedBmp: Bitmap? = null
-            var reusableCroppedBmp: Bitmap? = null
-            var reusableCropCanvas: Canvas? = null
-            val srcRect = Rect(0, 0, mirrorW, mirrorH)
-            val dstRect = Rect(0, 0, mirrorW, mirrorH)
-
-            reader.setOnImageAvailableListener({ r ->
-                val img = runCatching { r.acquireLatestImage() }.getOrNull() ?: return@setOnImageAvailableListener
-                try {
-                    if (isPrivacyShieldActive.get() || isPaused.get()) return@setOnImageAvailableListener
-                    if (DualPhoneEngine.shared.telemetry.value.linkState != DualLinkState.CONNECTED) {
-                        return@setOnImageAvailableListener
-                    }
-                    val now = System.currentTimeMillis()
-                    if (now - lastPushMs < 33L) return@setOnImageAvailableListener
-                    lastPushMs = now
-
-                    val plane = img.planes.firstOrNull() ?: return@setOnImageAvailableListener
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val rowPadding = rowStride - pixelStride * mirrorW
-                    val paddedW = mirrorW + rowPadding / pixelStride
-                    var paddedBmp = reusablePaddedBmp
-                    if (paddedBmp == null || paddedBmp.isRecycled || paddedBmp.width != paddedW || paddedBmp.height != mirrorH) {
-                        runCatching { paddedBmp?.recycle() }
-                        paddedBmp = Bitmap.createBitmap(paddedW, mirrorH, Bitmap.Config.ARGB_8888)
-                        reusablePaddedBmp = paddedBmp
-                    }
-                    paddedBmp.copyPixelsFromBuffer(plane.buffer)
-                    val outBmp = if (paddedW != mirrorW) {
-                        var cropBmp = reusableCroppedBmp
-                        if (cropBmp == null || cropBmp.isRecycled) {
-                            cropBmp = Bitmap.createBitmap(mirrorW, mirrorH, Bitmap.Config.ARGB_8888)
-                            reusableCroppedBmp = cropBmp
-                            reusableCropCanvas = Canvas(cropBmp)
-                        }
-                        reusableCropCanvas?.drawBitmap(paddedBmp, srcRect, dstRect, null)
-                        cropBmp
-                    } else {
-                        paddedBmp
-                    }
-                    baos.reset()
-                    outBmp.compress(Bitmap.CompressFormat.JPEG, 70, baos)
-                    DualPhoneEngine.shared.pushMirroredFrameJpeg(baos.toByteArray(), mirrorW, mirrorH, minIntervalMs = 33L)
-                } catch (_: Exception) {
-                    // Best-effort mirror frame
-                } finally {
-                    runCatching { img.close() }
-                }
-            }, handler)
-
-            // Never call projection.createVirtualDisplay twice on Android 14+; reuse single VirtualDisplay via reader.surface
-            createOrUpdateVirtualDisplay(projection, mirrorW, mirrorH, reader.surface)
-        }.onFailure { e ->
-            Log.w(TAG, "Dual-phone mirror capture init skipped: ${e.message}")
-            stopDualPhoneMirrorCapture()
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (isStreaming.get() || virtualDisplay != null) {
+            syncCaptureDisplayOrientation()
         }
+    }
+
+    private fun resolveCurrentPhysicalDisplaySize(): Pair<Int, Int> {
+        return try {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+            if (wm != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    val b = wm.currentWindowMetrics.bounds
+                    if (b.width() > 0 && b.height() > 0) return b.width() to b.height()
+                }
+                val dm = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(dm)
+                if (dm.widthPixels > 0 && dm.heightPixels > 0) return dm.widthPixels to dm.heightPixels
+            }
+            resources.displayMetrics.widthPixels to resources.displayMetrics.heightPixels
+        } catch (_: Throwable) {
+            activeStreamWidth to activeStreamHeight
+        }
+    }
+
+    private fun registerCaptureDisplayListener() {
+        if (captureDisplayListener != null) return
+        val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId == android.view.Display.DEFAULT_DISPLAY) {
+                    syncCaptureDisplayOrientation()
+                }
+            }
+        }
+        captureDisplayManager = dm
+        captureDisplayListener = listener
+        runCatching { dm.registerDisplayListener(listener, mainLooperHandler) }
+    }
+
+    private fun unregisterCaptureDisplayListener() {
+        val listener = captureDisplayListener
+        captureDisplayListener = null
+        if (listener != null) {
+            runCatching { captureDisplayManager?.unregisterDisplayListener(listener) }
+        }
+        captureDisplayManager = null
+    }
+
+    private fun syncCaptureDisplayOrientation() {
+        if (projectionStopped.get()) return
+        val (physW, physH) = resolveCurrentPhysicalDisplaySize()
+        if (physW <= 0 || physH <= 0) return
+        applySynchronizedCaptureResize(physW, physH)
+    }
+
+    private fun applySynchronizedCaptureResize(rawWidth: Int, rawHeight: Int) {
+        if (rawWidth <= 0 || rawHeight <= 0) return
+        val outW = activeStreamWidth.takeIf { it > 0 } ?: rawWidth
+        val outH = activeStreamHeight.takeIf { it > 0 } ?: rawHeight
+        val (capW, capH) = computeCaptureVirtualDisplaySize(rawWidth, rawHeight, outW, outH)
+        if (capW == lastCaptureDisplayW && capH == lastCaptureDisplayH) return
+        lastCaptureDisplayW = capW
+        lastCaptureDisplayH = capH
+        val dpi = ZroStreamingEngine.resolveVirtualDisplayDpi(capW, capH)
+        Log.i(TAG, "Synchronized capture resize: raw=${rawWidth}x${rawHeight} -> vd+gl=${capW}x${capH}@${dpi}dpi")
+        runCatching { virtualDisplay?.resize(capW, capH, dpi) }
+            .onFailure { Log.w(TAG, "VirtualDisplay.resize(${capW}x${capH}) failed: ${it.message}") }
+        glCompositor?.updateSourceDimensions(capW, capH)
+        ZroStreamCoordinator.updateTelemetry {
+            it.copy(capturedWidth = capW, capturedHeight = capH)
+        }
+    }
+
+    private fun scheduleDelayedReaderClose() {
+        pendingReaderCloseRunnable?.let { mainLooperHandler.removeCallbacks(it) }
+        val r = Runnable {
+            pendingReaderCloseRunnable = null
+            streamingEngine.postOnEngineThread {
+                stopLocalScreenFrameCaptureReaderOnly()
+            }
+        }
+        pendingReaderCloseRunnable = r
+        mainLooperHandler.postDelayed(r, 250L)
     }
 
     private fun stopDualPhoneMirrorCapture() {
@@ -2475,8 +2523,11 @@ class StreamingForegroundService : Service() {
     }
 
     private fun releaseCaptureOnly() {
+        unregisterCaptureDisplayListener()
         stopLocalScreenFrameCapture()
         stopDualPhoneMirrorCapture()
+        lastCaptureDisplayW = 0
+        lastCaptureDisplayH = 0
         runCatching { virtualDisplay?.release() }; virtualDisplay = null
         runCatching { mediaProjection?.stop() }; mediaProjection = null
         projectionStopped.set(true)
@@ -2512,8 +2563,11 @@ class StreamingForegroundService : Service() {
         audioDrainJob?.cancel(); audioDrainJob = null
         silentAudioFallbackJob?.cancel(); silentAudioFallbackJob = null
         monitorJob?.cancel(); monitorJob = null
+        unregisterCaptureDisplayListener()
         stopStudioCompositorLoop()
         stopLocalScreenFrameCapture()
+        lastCaptureDisplayW = 0
+        lastCaptureDisplayH = 0
         releaseBroadcastWakeLock()
 
         stopDualPhoneMirrorCapture()

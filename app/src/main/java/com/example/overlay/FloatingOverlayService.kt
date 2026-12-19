@@ -9,6 +9,7 @@ import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Outline
 import android.graphics.PixelFormat
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -27,6 +28,8 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewOutlineProvider
 import android.view.WindowManager
@@ -44,6 +47,7 @@ import com.example.R
 import com.example.audio.BackgroundMusicEngine
 import com.example.chat.LiveStreamStats
 import com.example.chat.YouTubeLiveChatAutoResolver
+import com.example.data.model.LiveVideoSource
 import com.example.data.model.OverlayChatFontSize
 import com.example.data.model.OverlayCorner
 import com.example.data.model.OverlayIconShape
@@ -199,6 +203,8 @@ class FloatingOverlayService : Service() {
     private var tabControlsBtn: TextView? = null
 
     private var previewTabContainer: LinearLayout? = null
+    private var previewTextureView: TextureView? = null
+    private val floatingPreviewSurfaceHolder = arrayOfNulls<Surface>(1)
     private var previewImageView: ImageView? = null
     private var previewHintText: TextView? = null
     private var previewWatchdogJob: Job? = null
@@ -585,6 +591,57 @@ class FloatingOverlayService : Service() {
         }
         previewImageView = previewImg
         previewCard.addView(previewImg)
+
+        val previewTv = TextureView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            isOpaque = true
+            isClickable = false
+            isFocusable = false
+            visibility = View.GONE
+            contentDescription = "Live composited stream preview"
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    if (width > 0 && height > 0) {
+                        runCatching { st.setDefaultBufferSize(width, height) }
+                    }
+                    val prev = floatingPreviewSurfaceHolder[0]
+                    ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
+                    val surface = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
+                    floatingPreviewSurfaceHolder[0] = surface
+                    if (shouldUseFloatingGlTexture()) {
+                        ZroStreamCoordinator.setFloatingPreviewSurface(surface, width, height)
+                    } else {
+                        ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(surface, releaseAfterClear = false)
+                    }
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                    if (width > 0 && height > 0) {
+                        runCatching { st.setDefaultBufferSize(width, height) }
+                    }
+                    val surface = floatingPreviewSurfaceHolder[0]
+                    if (surface != null && surface.isValid && shouldUseFloatingGlTexture()) {
+                        ZroStreamCoordinator.setFloatingPreviewSurface(surface, width, height)
+                    }
+                }
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    val prev = floatingPreviewSurfaceHolder[0]
+                    floatingPreviewSurfaceHolder[0] = null
+                    ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {
+                    lastPreviewFrameArrivalMs = SystemClock.elapsedRealtime()
+                }
+            }
+        }
+        previewTextureView = previewTv
+        previewCard.addView(previewTv)
 
         val hintTv = TextView(this).apply {
             text = "Live Screen Preview appears here while capturing or streaming"
@@ -974,7 +1031,7 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             typeFlag,
-            OVERLAY_WINDOW_FLAGS,
+            OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = grav
@@ -1269,14 +1326,17 @@ class FloatingOverlayService : Service() {
         styleTabChip(tabChatBtn, tab == PanelTab.CHAT)
         styleTabChip(tabControlsBtn, tab == PanelTab.CONTROLS)
 
-        // Activate lightweight GL preview thumbnail ONLY while Preview tab is open and visible
+        // Activate shared GL floating preview ONLY while Preview tab is open and visible
         val previewShouldRun = isExpanded && tab == PanelTab.PREVIEW
         ZroStreamCoordinator.setFloatingPreviewActive(previewShouldRun)
+        syncPreviewSurfaceVisibility()
         if (previewShouldRun) {
             startPreviewStaleWatchdog()
-            val latest = ZroStreamCoordinator.localCapturedFrame.value
-                ?: DualPhoneEngine.shared.mirroredFrame.value
-            updateLivePreviewBitmap(latest)
+            if (!shouldUseFloatingGlTexture()) {
+                val latest = ZroStreamCoordinator.localCapturedFrame.value
+                    ?: DualPhoneEngine.shared.mirroredFrame.value
+                updateLivePreviewBitmap(latest)
+            }
             ZroStreamCoordinator.requestPreviewRefresh()
         } else {
             stopPreviewStaleWatchdog()
@@ -1311,8 +1371,50 @@ class FloatingOverlayService : Service() {
         }
     }
 
+    private fun shouldUseFloatingGlTexture(): Boolean {
+        if (!isExpanded || isEdgeHidden || activeTab != PanelTab.PREVIEW) return false
+        val tel = ZroStreamCoordinator.telemetry.value
+        return ZroStreamCoordinator.isSessionActive() && tel.activeVideoSource != LiveVideoSource.REMOTE_SECOND_PHONE
+    }
+
+    private fun syncPreviewSurfaceVisibility() {
+        val useGl = shouldUseFloatingGlTexture()
+        val tv = previewTextureView
+        val iv = previewImageView
+        if (useGl) {
+            if (tv != null) {
+                tv.visibility = View.VISIBLE
+                val surface = floatingPreviewSurfaceHolder[0]
+                if (surface != null && surface.isValid) {
+                    ZroStreamCoordinator.setFloatingPreviewSurface(surface, tv.width, tv.height)
+                } else if (tv.isAvailable && tv.surfaceTexture != null) {
+                    val st = tv.surfaceTexture!!
+                    if (tv.width > 0 && tv.height > 0) {
+                        runCatching { st.setDefaultBufferSize(tv.width, tv.height) }
+                    }
+                    val created = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
+                    floatingPreviewSurfaceHolder[0] = created
+                    ZroStreamCoordinator.setFloatingPreviewSurface(created, tv.width, tv.height)
+                }
+            }
+            iv?.visibility = View.GONE
+            previewHintText?.visibility = View.GONE
+        } else {
+            val prev = floatingPreviewSurfaceHolder[0]
+            ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(prev, releaseAfterClear = false)
+            tv?.visibility = View.GONE
+            iv?.visibility = View.VISIBLE
+            val hasBmp = (iv?.drawable != null)
+            previewHintText?.visibility = if (hasBmp) View.GONE else View.VISIBLE
+        }
+    }
+
     private fun updateLivePreviewBitmap(bmp: Bitmap?) {
         val iv = previewImageView ?: return
+        if (shouldUseFloatingGlTexture()) {
+            previewHintText?.visibility = View.GONE
+            return
+        }
         if (bmp != null && !bmp.isRecycled) {
             iv.setImageBitmap(bmp)
             iv.invalidate()
@@ -1352,9 +1454,10 @@ class FloatingOverlayService : Service() {
         val root = rootContainer ?: return
         val lp = layoutParams ?: return
         val desiredFlags = if (focusable) {
-            OVERLAY_WINDOW_FLAGS and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            (OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) and
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
         } else {
-            OVERLAY_WINDOW_FLAGS
+            OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
         }
         if (lp.flags != desiredFlags) {
             lp.flags = desiredFlags
@@ -1513,6 +1616,7 @@ class FloatingOverlayService : Service() {
         isExpanded = false
         isEdgeHidden = true
         ZroStreamCoordinator.setFloatingPreviewActive(false)
+        syncPreviewSurfaceVisibility()
         drawerPanel?.visibility = View.GONE
         activeBadgeHolder?.visibility = View.GONE
         edgeDockContainer?.visibility = View.VISIBLE
@@ -1562,6 +1666,7 @@ class FloatingOverlayService : Service() {
         }
         drawerPanel?.visibility = if (openControls) View.VISIBLE else View.GONE
         ZroStreamCoordinator.setFloatingPreviewActive(openControls && activeTab == PanelTab.PREVIEW)
+        syncPreviewSurfaceVisibility()
         runCatching { wm.updateViewLayout(root, lp) }
         ZroStreamCoordinator.setOverlayEdgeHidden(false)
         refreshControlsText()
@@ -1728,13 +1833,16 @@ class FloatingOverlayService : Service() {
         drawerPanel?.visibility = if (expand) View.VISIBLE else View.GONE
         val previewActive = expand && activeTab == PanelTab.PREVIEW
         ZroStreamCoordinator.setFloatingPreviewActive(previewActive)
+        syncPreviewSurfaceVisibility()
         if (expand) {
             if (activeTab == PanelTab.PREVIEW) {
                 startPreviewStaleWatchdog()
-                updateLivePreviewBitmap(
-                    ZroStreamCoordinator.localCapturedFrame.value
-                        ?: DualPhoneEngine.shared.mirroredFrame.value
-                )
+                if (!shouldUseFloatingGlTexture()) {
+                    updateLivePreviewBitmap(
+                        ZroStreamCoordinator.localCapturedFrame.value
+                            ?: DualPhoneEngine.shared.mirroredFrame.value
+                    )
+                }
             } else if (activeTab == PanelTab.CHAT) {
                 renderNativeLiveChat(
                     messages = ZroStreamCoordinator.liveChatMessages.value,
@@ -1851,6 +1959,7 @@ class FloatingOverlayService : Service() {
     }
 
     private fun refreshControlsText() {
+        syncPreviewSurfaceVisibility()
         val tel = ZroStreamCoordinator.telemetry.value
         val audio = ZroStreamCoordinator.currentAudioSettings
         val workspace = ZroStreamCoordinator.activeStudioWorkspace.value
@@ -2029,6 +2138,11 @@ class FloatingOverlayService : Service() {
         setOverlayInputFocusEnabled(false)
         hideCancelDropTarget()
         ZroStreamCoordinator.setFloatingPreviewActive(false)
+        val prevFloatingSurface = floatingPreviewSurfaceHolder[0]
+        floatingPreviewSurfaceHolder[0] = null
+        ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(prevFloatingSurface, releaseAfterClear = true)
+        previewTextureView?.surfaceTextureListener = null
+        previewTextureView = null
         chatFeedHostView = null
         chatScrollView = null
         chatMessagesColumn = null

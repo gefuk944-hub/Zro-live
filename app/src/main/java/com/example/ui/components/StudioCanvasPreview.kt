@@ -1972,6 +1972,9 @@ private fun LiveGlCapturePreviewSurface(
                     isFocusable = false
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            if (width > 0 && height > 0) {
+                                runCatching { st.setDefaultBufferSize(width, height) }
+                            }
                             val prev = activeSurfaceHolder[0]
                             ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
                             val surface = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
@@ -1985,6 +1988,9 @@ private fun LiveGlCapturePreviewSurface(
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                            if (width > 0 && height > 0) {
+                                runCatching { st.setDefaultBufferSize(width, height) }
+                            }
                             val surface = activeSurfaceHolder[0]
                             if (surface != null && surface.isValid) {
                                 ZroStreamCoordinator.setLiveStudioPreviewSurface(
