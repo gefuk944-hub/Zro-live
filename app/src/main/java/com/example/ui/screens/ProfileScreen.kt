@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Login
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Tv
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -43,6 +45,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -89,10 +92,12 @@ fun ProfileScreen(
     onRestoreBackup: () -> Unit,
     onNotifyCopied: (String) -> Unit,
     onOpenLiveSetup: () -> Unit,
+    onDisconnectYouTubeChannel: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     var revealSecretId by remember { mutableStateOf(false) }
+    var channelPendingRemoval by remember { mutableStateOf<YouTubeChannelProfile?>(null) }
 
     val formattedLastBackup = remember(profileState.lastCloudBackupEpochMs) {
         if (profileState.lastCloudBackupEpochMs > 0L) {
@@ -467,6 +472,17 @@ fun ProfileScreen(
                                                 )
                                             }
                                         }
+                                        IconButton(
+                                            onClick = { channelPendingRemoval = ch },
+                                            modifier = Modifier.testTag("profile_remove_channel_${ch.channelId}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.DeleteOutline,
+                                                contentDescription = "Remove ${ch.channelTitle}",
+                                                tint = ZroLiveRed,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -486,5 +502,51 @@ fun ProfileScreen(
                 }
             }
         }
+    }
+
+    val pending = channelPendingRemoval
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { channelPendingRemoval = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = {
+                Text(
+                    text = "Remove Channel?",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Color.White
+                )
+            },
+            text = {
+                Text(
+                    text = "Kya aap sach mein is YouTube channel ko Zro live se hatana chahte hain?",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { channelPendingRemoval = null },
+                    modifier = Modifier.testTag("profile_remove_channel_cancel")
+                ) {
+                    Text("Cancel (Nahi)")
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val id = pending.channelId
+                        channelPendingRemoval = null
+                        onDisconnectYouTubeChannel(id)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ZroLiveRed,
+                        contentColor = Color.White
+                    ),
+                    modifier = Modifier.testTag("profile_remove_channel_confirm")
+                ) {
+                    Text("Yes, Remove (Haan, Hatao)")
+                }
+            }
+        )
     }
 }

@@ -285,7 +285,7 @@ fun ChatControlScreen(
                                 is YouTubeChatState.Error -> chatState.message
                                 is YouTubeChatState.Connecting -> "Connecting to YouTube Live Chat…"
                                 is YouTubeChatState.Connected -> "Connected. Waiting for viewer messages…"
-                                YouTubeChatState.Disconnected -> "Connect your YouTube Live Video ID & API Key in Live Controls to stream real live chat messages."
+                                YouTubeChatState.Disconnected -> "Live chat auto-syncs from your connected YouTube broadcast as soon as you go live."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant

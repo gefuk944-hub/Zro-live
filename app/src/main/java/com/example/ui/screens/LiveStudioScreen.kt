@@ -1757,7 +1757,7 @@ private fun YouTubeChatTabContent(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("YouTube Live Chat API", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Text("YouTube Live Chat (Auto-Sync)", style = MaterialTheme.typography.titleMedium, color = Color.White)
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = onOpenExternalChat) {
                         Text("Open YouTube", color = ZroCobalt)
@@ -1775,23 +1775,11 @@ private fun YouTubeChatTabContent(
             }
 
             if (streamSettings.chatEnabled) {
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = streamSettings.youtubeVideoId,
-                    onValueChange = { onUpdateStreamSettings(streamSettings.copy(youtubeVideoId = it)) },
-                    label = { Text("YouTube Live Video ID or URL") },
-                    placeholder = { Text("e.g. dQw4w9WgXcQ or youtube.com/live/...") },
-                    singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = streamSettings.youtubeApiKeyOrToken,
-                    onValueChange = { onUpdateStreamSettings(streamSettings.copy(youtubeApiKeyOrToken = it)) },
-                    label = { Text("YouTube Data API Key (Live Chat Read)") },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth()
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Live chat connects automatically from your connected YouTube channel broadcast when you go live.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(
@@ -1807,7 +1795,7 @@ private fun YouTubeChatTabContent(
                             .weight(1f)
                             .testTag("connect_youtube_chat_button")
                     ) {
-                        Text(if (connected) "Disconnect Chat" else "Connect Live Chat")
+                        Text(if (connected) "Disconnect Chat" else "Sync Live Chat")
                     }
                     OutlinedButton(
                         onClick = { onUpdateStreamSettings(streamSettings.copy(chatVisible = !streamSettings.chatVisible)) },
@@ -1823,10 +1811,10 @@ private fun YouTubeChatTabContent(
             when (chatState) {
                 YouTubeChatState.Disconnected -> {
                     GlassCard(modifier = Modifier.fillMaxWidth()) {
-                        Text("Live Chat Disconnected", style = MaterialTheme.typography.titleMedium, color = Color.White)
+                        Text("Live Chat Waiting for Broadcast", style = MaterialTheme.typography.titleMedium, color = Color.White)
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
-                            "Enter your active YouTube Live Video ID and API Key above to stream real viewer messages here, or tap 'Open YouTube' to launch YouTube Live Chat directly. Zro live never displays fake messages.",
+                            "Start a YouTube Live broadcast to auto-sync viewer messages here, in the floating Live Chat panel, and on your transparent stream overlay.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

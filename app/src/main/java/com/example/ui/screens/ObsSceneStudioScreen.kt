@@ -310,7 +310,10 @@ fun ObsSceneStudioScreen(
                                     width = 0.6f,
                                     height = 0.14f,
                                     textContent = "LIVE STREAM",
-                                    fontSizeSp = 15f
+                                    fontSizeSp = 15f,
+                                    backgroundColorHex = 0x00000000L,
+                                    transparentBackground = true,
+                                    shadowEnabled = true
                                 )
                             )
                         },
@@ -343,21 +346,6 @@ fun ObsSceneStudioScreen(
                                 )
                             )
                             dockTab = StudioDockTab.TRANSFORM
-                        },
-                        "Subscriber Goal Widget" to {
-                            onAddLayerSource(
-                                SceneLayer(
-                                    name = "Subscriber Counter",
-                                    type = LayerSourceType.SUBSCRIBER_COUNTER,
-                                    x = 0.68f,
-                                    y = 0.05f,
-                                    width = 0.28f,
-                                    height = 0.15f,
-                                    subTitle = "SUBSCRIBERS",
-                                    subCount = 0,
-                                    subGoal = 1000
-                                )
-                            )
                         },
                         "Audio Level Meter" to {
                             onAddLayerSource(
@@ -2103,37 +2091,6 @@ fun ObsSceneStudioScreen(
                                         }
                                     }
 
-                                if (selectedLayer.type == LayerSourceType.SUBSCRIBER_COUNTER) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    OutlinedTextField(
-                                        value = selectedLayer.subTitle,
-                                        onValueChange = { t -> onUpdateLayerProps(selectedLayer.id) { it.copy(subTitle = t) } },
-                                        label = { Text("Counter Title") },
-                                        singleLine = true,
-                                        modifier = Modifier.fillMaxWidth()
-                                    )
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                        OutlinedTextField(
-                                            value = selectedLayer.subCount.toString(),
-                                            onValueChange = { txt ->
-                                                txt.toIntOrNull()?.let { c -> onUpdateLayerProps(selectedLayer.id) { it.copy(subCount = c.coerceAtLeast(0)) } }
-                                            },
-                                            label = { Text("Current") },
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                        OutlinedTextField(
-                                            value = selectedLayer.subGoal.toString(),
-                                            onValueChange = { txt ->
-                                                txt.toIntOrNull()?.let { g -> onUpdateLayerProps(selectedLayer.id) { it.copy(subGoal = g.coerceAtLeast(1)) } }
-                                            },
-                                            label = { Text("Goal") },
-                                            singleLine = true,
-                                            modifier = Modifier.weight(1f)
-                                        )
-                                    }
-                                }
                             }
                         }
                     }

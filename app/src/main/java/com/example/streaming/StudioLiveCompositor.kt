@@ -282,7 +282,7 @@ class StudioLiveCompositor(private val context: Context) {
                 LayerSourceType.VIDEO_OVERLAY -> drawMediaLayer(canvas, contentBounds, layer)
                 LayerSourceType.TEXT,
                 LayerSourceType.ANIMATED_OVERLAY -> drawTextBannerLayer(canvas, contentBounds, layer)
-                LayerSourceType.SUBSCRIBER_COUNTER -> drawSubscriberCounterLayer(canvas, contentBounds, layer)
+                LayerSourceType.SUBSCRIBER_COUNTER -> Unit // Removed per user request
                 LayerSourceType.CHAT_OVERLAY -> drawChatOverlayLayer(canvas, contentBounds, layer, workspace, chatMessages)
                 LayerSourceType.WEBCAM -> drawWebcamLayer(canvas, contentBounds, layer, workspace)
                 LayerSourceType.AUDIO_VISUALIZER -> drawAudioVisualizerLayer(canvas, contentBounds, layer, audioMeters)
@@ -483,7 +483,7 @@ class StudioLiveCompositor(private val context: Context) {
 
     private fun drawTextBannerLayer(canvas: Canvas, bounds: RectF, layer: SceneLayer) {
         val radius = (bounds.height() * 0.16f).coerceIn(4f, 14f)
-        if (!layer.transparentBackground) {
+        if (!layer.transparentBackground && Color.alpha(layer.backgroundColorHex.toInt()) > 0) {
             fillPaint.color = layer.backgroundColorHex.toInt()
             canvas.drawRoundRect(bounds, radius, radius, fillPaint)
         }
@@ -497,43 +497,10 @@ class StudioLiveCompositor(private val context: Context) {
         textPaint.textAlign = Paint.Align.CENTER
         val scaledSize = (bounds.height() * 0.44f).coerceIn(14f, 52f)
         textPaint.textSize = scaledSize
+        textPaint.setShadowLayer(4f, 1.5f, 2f, Color.argb(225, 0, 0, 0))
         val baseline = bounds.centerY() - ((textPaint.descent() + textPaint.ascent()) / 2f)
         canvas.drawText(text, bounds.centerX(), baseline, textPaint)
-    }
-
-    private fun drawSubscriberCounterLayer(canvas: Canvas, bounds: RectF, layer: SceneLayer) {
-        val radius = (bounds.height() * 0.14f).coerceIn(6f, 16f)
-        fillPaint.color = Color.argb(220, 13, 18, 30)
-        canvas.drawRoundRect(bounds, radius, radius, fillPaint)
-
-        val padX = bounds.width() * 0.08f
-        val topY = bounds.top + bounds.height() * 0.34f
-
-        textPaint.color = Color.rgb(148, 163, 184)
-        textPaint.typeface = Typeface.MONOSPACE
-        textPaint.textAlign = Paint.Align.LEFT
-        textPaint.textSize = (bounds.height() * 0.20f).coerceIn(10f, 20f)
-        canvas.drawText(layer.subTitle.ifBlank { "SUBSCRIBERS" }, bounds.left + padX, topY, textPaint)
-
-        textPaint.color = Color.WHITE
-        textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textPaint.textAlign = Paint.Align.RIGHT
-        textPaint.textSize = (bounds.height() * 0.25f).coerceIn(12f, 24f)
-        canvas.drawText("${layer.subCount}/${layer.subGoal}", bounds.right - padX, topY, textPaint)
-
-        // Progress bar
-        val barTop = bounds.top + bounds.height() * 0.58f
-        val barBottom = bounds.top + bounds.height() * 0.78f
-        val barRect = RectF(bounds.left + padX, barTop, bounds.right - padX, barBottom)
-        fillPaint.color = Color.rgb(30, 41, 59)
-        canvas.drawRoundRect(barRect, 6f, 6f, fillPaint)
-
-        val ratio = if (layer.subGoal > 0) (layer.subCount.toFloat() / layer.subGoal.toFloat()).coerceIn(0f, 1f) else 0f
-        if (ratio > 0f) {
-            fillPaint.color = Color.rgb(34, 197, 94)
-            val fillRect = RectF(barRect.left, barRect.top, barRect.left + barRect.width() * ratio, barRect.bottom)
-            canvas.drawRoundRect(fillRect, 6f, 6f, fillPaint)
-        }
+        textPaint.clearShadowLayer()
     }
 
     private fun drawChatOverlayLayer(
@@ -544,38 +511,24 @@ class StudioLiveCompositor(private val context: Context) {
         chatMessages: List<YouTubeChatMessage>
     ) {
         if (!workspace.chatOverlayEnabled) return
-        val radius = 10f
-        if (!layer.transparentBackground) {
-            fillPaint.color = layer.backgroundColorHex.toInt()
-            canvas.drawRoundRect(bounds, radius, radius, fillPaint)
-        }
-        val pad = (bounds.width() * 0.05f).coerceIn(8f, 18f)
-        var cursorY = bounds.top + pad + 16f
+        val lines = chatMessages.takeLast(6)
+        if (lines.isEmpty()) return
 
-        textPaint.color = Color.rgb(96, 165, 250)
-        textPaint.typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        textPaint.textAlign = Paint.Align.LEFT
-        textPaint.textSize = (bounds.height() * 0.068f).coerceIn(11f, 20f)
-        canvas.drawText("LIVE CHAT", bounds.left + pad, cursorY, textPaint)
-        cursorY += textPaint.textSize * 1.3f
-
-        val lines = chatMessages.takeLast(5)
-        subTextPaint.typeface = Typeface.SANS_SERIF
+        val pad = (bounds.width() * 0.04f).coerceIn(6f, 14f)
+        subTextPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         subTextPaint.textAlign = Paint.Align.LEFT
-        subTextPaint.textSize = (bounds.height() * 0.064f).coerceIn(11f, 20f)
+        subTextPaint.textSize = (bounds.height() * 0.072f).coerceIn(13f, 24f)
+        subTextPaint.setShadowLayer(4f, 1.5f, 2f, Color.argb(235, 0, 0, 0))
 
-        if (lines.isEmpty()) {
-            subTextPaint.color = Color.rgb(148, 163, 184)
-            canvas.drawText("Waiting for chat messages…", bounds.left + pad, cursorY, subTextPaint)
-        } else {
-            for (msg in lines) {
-                if (cursorY > bounds.bottom - pad) break
-                subTextPaint.color = Color.WHITE
-                val line = "${msg.authorName}: ${msg.messageText}".take(42)
-                canvas.drawText(line, bounds.left + pad, cursorY, subTextPaint)
-                cursorY += subTextPaint.textSize * 1.35f
-            }
+        var cursorY = bounds.top + pad + subTextPaint.textSize
+        for (msg in lines) {
+            if (cursorY > bounds.bottom - pad) break
+            subTextPaint.color = Color.WHITE
+            val line = "${msg.authorName}: ${msg.messageText}".take(48)
+            canvas.drawText(line, bounds.left + pad, cursorY, subTextPaint)
+            cursorY += subTextPaint.textSize * 1.38f
         }
+        subTextPaint.clearShadowLayer()
     }
 
     private fun drawWebcamLayer(

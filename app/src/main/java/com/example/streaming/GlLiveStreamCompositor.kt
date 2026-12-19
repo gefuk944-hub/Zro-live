@@ -86,7 +86,11 @@ class GlLiveStreamCompositor(
 
         internal const val OES_FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
             precision highp float;
+            #else
+            precision mediump float;
+            #endif
             uniform samplerExternalOES uTexture;
             uniform vec4 uCropRect;
             uniform float uAlpha;
@@ -102,6 +106,9 @@ class GlLiveStreamCompositor(
                     uCropRect.y + uv.y * visH
                 );
                 vec4 center = texture2D(uTexture, croppedUv);
+                // VirtualDisplay RGBX/RGBA buffers can report alpha=0.0 on some Qualcomm/MediaTek/ROM drivers;
+                // always treat captured gameplay as opaque and modulate strictly by layer uAlpha.
+                float outAlpha = clamp(uAlpha, 0.0, 1.0);
                 if (uSharpenStrength > 0.001) {
                     vec2 stepUv = uTexelSize * vec2(visW, visH);
                     vec3 blur = (
@@ -111,9 +118,9 @@ class GlLiveStreamCompositor(
                         texture2D(uTexture, clamp(croppedUv - vec2(0.0, stepUv.y), vec2(0.0), vec2(1.0))).rgb
                     ) * 0.25;
                     vec3 crispRgb = clamp(center.rgb + (center.rgb - blur) * uSharpenStrength, 0.0, 1.0);
-                    gl_FragColor = vec4(crispRgb, center.a * uAlpha);
+                    gl_FragColor = vec4(crispRgb, outAlpha);
                 } else {
-                    gl_FragColor = vec4(center.rgb, center.a * uAlpha);
+                    gl_FragColor = vec4(center.rgb, outAlpha);
                 }
             }
         """
@@ -313,6 +320,9 @@ class GlLiveStreamCompositor(
 
     private val frameAvailable = AtomicBoolean(false)
     private val initialized = AtomicBoolean(false)
+    private val hasReceivedOesFrame = AtomicBoolean(false)
+    private var lastOesPollElapsedMs = 0L
+    private var lastOesErrorLogMs = 0L
     private val sourceWidth = AtomicInteger(outputWidth)
     private val sourceHeight = AtomicInteger(outputHeight)
 
@@ -673,18 +683,40 @@ class GlLiveStreamCompositor(
         frameCounter++
         drainPendingEvictions()
 
-        if (frameAvailable.getAndSet(false)) {
-            runCatching {
-                surfaceTexture?.updateTexImage()
-                surfaceTexture?.getTransformMatrix(stMatrix)
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        if (EGL14.eglGetCurrentContext() != eglContext || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != eglSurface) {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                Log.w(TAG, "Failed to restore encoder EGL context (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+                return false
+            }
+        }
+
+        val shouldPullOes = frameAvailable.getAndSet(false) ||
+            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 120L)
+        if (shouldPullOes) {
+            lastOesPollElapsedMs = nowElapsedMs
+            val st = surfaceTexture
+            if (st != null) {
+                try {
+                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+                    st.updateTexImage()
+                    st.getTransformMatrix(stMatrix)
+                    if (st.timestamp > 0L) {
+                        hasReceivedOesFrame.set(true)
+                    }
+                } catch (t: Throwable) {
+                    if ((nowElapsedMs - lastOesErrorLogMs) >= 3_000L) {
+                        lastOesErrorLogMs = nowElapsedMs
+                        Log.w(TAG, "SurfaceTexture.updateTexImage failed: ${t.message}")
+                    }
+                }
             }
         }
 
         GLES20.glViewport(0, 0, outputWidth, outputHeight)
         GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-
-        val nowElapsedMs = SystemClock.elapsedRealtime()
 
         // 1. Privacy Shield override (zero-alloc cached texture)
         if (privacyShieldActive) {
@@ -869,8 +901,13 @@ class GlLiveStreamCompositor(
                     cropBottom = 0f,
                     alpha = 1f
                 )
-                EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-                previewLastSwapMs = nowElapsedMs
+                val swapped = EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                if (!swapped) {
+                    Log.w(TAG, "Preview eglSwapBuffers failed (err=0x${Integer.toHexString(EGL14.eglGetError())}); recreating surface")
+                    destroyPreviewEglSurface()
+                } else {
+                    previewLastSwapMs = nowElapsedMs
+                }
             }
         }.onFailure {
             destroyPreviewEglSurface()
@@ -1472,6 +1509,8 @@ class GlLiveStreamCompositor(
 
     fun release() {
         initialized.set(false)
+        hasReceivedOesFrame.set(false)
+        frameAvailable.set(false)
         runCatching { inputVirtualSurface?.release() }
         inputVirtualSurface = null
         runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }

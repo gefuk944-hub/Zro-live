@@ -71,7 +71,7 @@ class YouTubeLiveChatClient {
         }
         if (cred.isBlank()) {
             return@withContext Result.failure(
-                IllegalArgumentException("Connect your YouTube channel or enter a YouTube API Key / OAuth token to sync Live Chat.")
+                IllegalArgumentException("Connect your YouTube channel to auto-sync Live Chat.")
             )
         }
         try {

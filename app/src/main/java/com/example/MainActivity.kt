@@ -1470,6 +1470,7 @@ private fun ZroMainShell(
                             onRestoreBackup = { viewModel.restoreFromCloudBackup() },
                             onNotifyCopied = { viewModel.showMessage(it) },
                             onOpenLiveSetup = { pushSubpage(AppSubpage.LIVE_SETUP) },
+                            onDisconnectYouTubeChannel = { viewModel.disconnectYouTubeChannel(it) },
                             onBack = popBack
                         )
 

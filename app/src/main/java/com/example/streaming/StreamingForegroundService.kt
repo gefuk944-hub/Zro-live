@@ -680,6 +680,7 @@ class StreamingForegroundService : Service() {
         framesInLastSecond.set(0)
         isLiveConfirmed.set(false)
         isPaused.set(false)
+        isPrivacyShieldActive.set(false)
         streamStartEpochMs = 0L
         cachedSps = null
         cachedPps = null
@@ -848,9 +849,8 @@ class StreamingForegroundService : Service() {
                 thermalFpsThrottledFlag = false
                 streamClockOriginNs = System.nanoTime()
                 val encoderName = setupVideoEncoder(width, height, activeSessionFps, activeBitrateKbps)
-                releaseVirtualDisplayOnly()
-                // Stop any preview-only CPU ImageReader so live encoding uses pure GPU zero-copy VirtualDisplay -> OES
-                stopLocalScreenFrameCapture()
+                // Keep any existing VirtualDisplay alive until GlLiveStreamCompositor rebinds its SurfaceTexture
+                // so Android 14+ MediaProjection never loses its sole display or goes permanently black.
 
                 // Step 4B: If Dual Live (16:9 + 9:16), initialize separate secondary portrait H.264 encoder & RTMP publisher
                 isDualLiveActive.set(false)
@@ -1216,12 +1216,16 @@ class StreamingForegroundService : Service() {
                 compositor.thermalMitigationActive = thermalFpsThrottledFlag || ZroStreamCoordinator.currentPerfSettings.lowRamMode
                 glCompositor = compositor
                 val vdSurface = compositor.virtualDisplaySurface
-                if (projection != null && vdSurface != null) {
+                if (projection != null && vdSurface != null && vdSurface.isValid) {
                     streamingEngine.postOnEngineThread {
                         if (isStreaming.get()) {
                             createOrUpdateVirtualDisplay(projection, width, height, vdSurface)
+                            // Safe to stop preview-only ImageReader AFTER VirtualDisplay is bound to GL SurfaceTexture
+                            stopLocalScreenFrameCapture()
                         }
                     }
+                } else {
+                    Log.w(TAG, "GL compositor started without valid VirtualDisplay surface (proj=${projection != null}, valid=${vdSurface?.isValid})")
                 }
                 var nextFrameDeadlineNs = System.nanoTime()
                 val renderTick = object : Runnable {
@@ -1603,16 +1607,30 @@ class StreamingForegroundService : Service() {
 
     private fun createOrUpdateVirtualDisplay(projection: MediaProjection, width: Int, height: Int, surface: Surface?) {
         val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+        val dpi = ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH)
         glCompositor?.updateSourceDimensions(sharpW, sharpH)
-        virtualDisplay = streamingEngine.createOrUpdateVirtualDisplay(
-            projection = projection,
-            name = "ZroLiveCapture",
-            width = sharpW,
-            height = sharpH,
-            densityDpi = ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH),
-            surface = surface,
-            existing = virtualDisplay
-        )
+        virtualDisplay = runCatching {
+            streamingEngine.createOrUpdateVirtualDisplay(
+                projection = projection,
+                name = "ZroLiveCapture",
+                width = sharpW,
+                height = sharpH,
+                densityDpi = dpi,
+                surface = surface,
+                existing = virtualDisplay,
+                onStopped = {
+                    Log.w(TAG, "ZroLiveCapture VirtualDisplay stopped")
+                }
+            )
+        }.onFailure { e ->
+            Log.e(TAG, "createOrUpdateVirtualDisplay failed (${sharpW}x${sharpH}@${dpi}dpi): ${e.message}", e)
+        }.getOrNull()
+        if (virtualDisplay != null) {
+            Log.i(TAG, "VirtualDisplay active: ${sharpW}x${sharpH}@${dpi}dpi (surfaceValid=${surface?.isValid == true})")
+            ZroStreamCoordinator.updateTelemetry {
+                it.copy(capturedWidth = sharpW, capturedHeight = sharpH, captureActive = true)
+            }
+        }
     }
 
     private fun resolveDensityDpi(): Int =

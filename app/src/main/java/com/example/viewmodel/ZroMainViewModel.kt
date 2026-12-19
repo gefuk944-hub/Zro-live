@@ -1184,10 +1184,19 @@ class ZroMainViewModel(
     }
 
     fun switchActiveYouTubeChannel(channelId: String) {
-        if (channelId.isBlank() || channelId == activeYouTubeChannelId.value) return
         freshYouTubeSetupChannelId = null
         viewModelScope.launch(Dispatchers.IO) {
             val prevId = activeYouTubeChannelId.value
+            if (channelId.isBlank() || channelId == prevId) {
+                if (prevId.isNotBlank()) {
+                    saveCurrentStreamAsChannelConfig(prevId)
+                }
+                settingsStore.saveActiveYouTubeChannelId("")
+                val cur = ZroStreamCoordinator.currentStreamSettings
+                updateStreamSettings(cur.copy(streamKey = "", youtubeVideoId = ""))
+                showMessage("Channel deselected. Tap a channel to select before going live.")
+                return@launch
+            }
             if (prevId.isNotBlank()) {
                 saveCurrentStreamAsChannelConfig(prevId)
             }
@@ -1207,7 +1216,7 @@ class ZroMainViewModel(
                 updateStreamSettings(cur.copy(streamKey = "", youtubeVideoId = ""))
             }
             scheduleAutoCloudBackup()
-            showMessage("Switched active YouTube channel: ${targetChannel?.channelTitle ?: "Selected Channel"}")
+            showMessage("Selected YouTube channel: ${targetChannel?.channelTitle ?: "Selected Channel"}")
         }
     }
 
@@ -1242,8 +1251,11 @@ class ZroMainViewModel(
         pendingStartLiveOnReady = null
         val activeId = activeYouTubeChannelId.value
         val activeChan = youTubeChannels.value.firstOrNull { it.channelId == activeId }
-            ?: youTubeChannels.value.firstOrNull()
         if (activeChan == null) {
+            if (youTubeChannels.value.isNotEmpty()) {
+                showMessage("Select a YouTube channel first before running Auto-Setup.")
+                return
+            }
             pendingAutoSetupAfterConsent = true
             requestYouTubeChannelConnect(activity, forceAccountChooser = true, onLaunchSignIn = onLaunchSignIn)
             return
@@ -1303,10 +1315,13 @@ class ZroMainViewModel(
         }
         val activeId = activeYouTubeChannelId.value
         val activeChan = youTubeChannels.value.firstOrNull { it.channelId == activeId }
-            ?: youTubeChannels.value.firstOrNull()
 
         if (activeChan == null) {
             onMissingChannel()
+            if (youTubeChannels.value.isNotEmpty()) {
+                showMessage("Please select a YouTube channel before starting live.")
+                return
+            }
             pendingAutoSetupAfterConsent = true
             pendingStartLiveOnReady = onReadyToStart
             showMessage("Connect your YouTube channel to start streaming automatically.")

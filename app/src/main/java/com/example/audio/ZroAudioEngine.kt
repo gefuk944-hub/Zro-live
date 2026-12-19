@@ -77,6 +77,7 @@ object ZroAudioEngine {
     private var udpSocket: DatagramSocket? = null
     private var audioRecord: AudioRecord? = null
     private var gameAudioRecord: AudioRecord? = null
+    private var voiceCommAudioRecord: AudioRecord? = null
     private var playbackTrack: AudioTrack? = null
     private var aecEffect: AcousticEchoCanceler? = null
     private var nsEffect: NoiseSuppressor? = null
@@ -250,19 +251,41 @@ object ZroAudioEngine {
             return
         }
         releaseGameAudioRecord()
+        var gameActive = false
         try {
             val record = Api29GameAudioHelper.createGameAudioRecord(mediaProjection, SAMPLE_RATE, FRAME_SAMPLES)
             if (record.state == AudioRecord.STATE_INITIALIZED) {
                 record.startRecording()
                 gameAudioRecord = record
-                _gameCaptureStatus.value = "Active (capturing games allowing playback capture)"
+                gameActive = true
             } else {
                 record.release()
-                _gameCaptureStatus.value = "Unavailable on this device configuration"
             }
         } catch (e: Exception) {
             Log.w(TAG, "Game audio playback capture unavailable: ${e.message}")
-            _gameCaptureStatus.value = "Blocked by device or game manifest restriction"
+        }
+
+        // Separate USAGE_VOICE_COMMUNICATION capture so external voice/team apps (Discord, in-game chat)
+        // can be muted strictly by Team Mute without ever affecting Game Audio or Microphone.
+        var voiceCommActive = false
+        try {
+            val voiceRecord = Api29GameAudioHelper.createVoiceCommAudioRecord(mediaProjection, SAMPLE_RATE, FRAME_SAMPLES)
+            if (voiceRecord.state == AudioRecord.STATE_INITIALIZED) {
+                voiceRecord.startRecording()
+                voiceCommAudioRecord = voiceRecord
+                voiceCommActive = true
+            } else {
+                voiceRecord.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "External voice-comm playback capture unavailable on this ROM: ${e.message}")
+        }
+
+        _gameCaptureStatus.value = when {
+            gameActive && voiceCommActive -> "Active (Game + Voice Apps separated for Team Mute)"
+            gameActive -> "Active (Game Audio captured; external voice apps restricted by OS)"
+            voiceCommActive -> "Active (Voice Apps captured; game blocked by manifest)"
+            else -> "Blocked by device or game manifest restriction"
         }
     }
 
@@ -296,18 +319,45 @@ object ZroAudioEngine {
                 .setAudioPlaybackCaptureConfig(config)
                 .build()
         }
+
+        @SuppressLint("MissingPermission")
+        fun createVoiceCommAudioRecord(
+            mediaProjection: MediaProjection,
+            sampleRate: Int,
+            frameSamples: Int
+        ): AudioRecord {
+            val config = AudioPlaybackCaptureConfiguration.Builder(mediaProjection)
+                .addMatchingUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .build()
+            val format = AudioFormat.Builder()
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setSampleRate(sampleRate)
+                .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
+                .build()
+            val minBuf = AudioRecord.getMinBufferSize(
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(frameSamples * 4)
+
+            return AudioRecord.Builder()
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(minBuf * 2)
+                .setAudioPlaybackCaptureConfig(config)
+                .build()
+        }
     }
 
     /**
-     * Ordered microphone AudioSource cascade prioritizing `VOICE_COMMUNICATION` (48 kHz)
-     * so Android's hardware AcousticEchoCanceler (AEC), NoiseSuppressor (NS), and AutomaticGainControl (AGC)
-     * engage cleanly for broadcast-grade speech with echo & fan noise rejection.
+     * Ordered microphone AudioSource cascade prioritizing `VOICE_RECOGNITION` (fallback `MIC`,
+     * `CAMCORDER`, then `VOICE_COMMUNICATION`) so Android 10+ concurrent capture allows both the
+     * in-game team mic and Zro live's broadcast mic to run simultaneously without muting each other.
      */
     fun preferredMicAudioSources(): IntArray = intArrayOf(
-        MediaRecorder.AudioSource.VOICE_COMMUNICATION,
         MediaRecorder.AudioSource.VOICE_RECOGNITION,
+        MediaRecorder.AudioSource.MIC,
         MediaRecorder.AudioSource.CAMCORDER,
-        MediaRecorder.AudioSource.MIC
+        MediaRecorder.AudioSource.VOICE_COMMUNICATION
     )
 
     @SuppressLint("MissingPermission")
@@ -365,6 +415,7 @@ object ZroAudioEngine {
 
                 val micBuf = ShortArray(FRAME_SAMPLES)
                 val gameBuf = ShortArray(FRAME_SAMPLES)
+                val voiceCommBuf = ShortArray(FRAME_SAMPLES)
                 val teamPlaybackBuf = ShortArray(FRAME_SAMPLES)
                 val teamBroadcastBuf = ShortArray(FRAME_SAMPLES)
                 val musicStereoBuf = ShortArray(FRAME_SAMPLES * 2)
@@ -377,11 +428,19 @@ object ZroAudioEngine {
                 var lastMeterEmitMs = 0L
                 var prevSpeaking = false
 
-                // Drain any pre-buffered stale game audio queued between startRecording() and loop entry
+                // Drain any pre-buffered stale game/voice-comm audio queued between startRecording() and loop entry
                 gameAudioRecord?.let { gRec ->
                     repeat(8) {
                         val drained = runCatching {
                             gRec.read(gameBuf, 0, FRAME_SAMPLES, AudioRecord.READ_NON_BLOCKING)
+                        }.getOrDefault(0)
+                        if (drained <= 0) return@repeat
+                    }
+                }
+                voiceCommAudioRecord?.let { vRec ->
+                    repeat(8) {
+                        val drained = runCatching {
+                            vRec.read(voiceCommBuf, 0, FRAME_SAMPLES, AudioRecord.READ_NON_BLOCKING)
                         }.getOrDefault(0)
                         if (drained <= 0) return@repeat
                     }
@@ -403,7 +462,7 @@ object ZroAudioEngine {
                         sendUdpVoiceFrame(micBuf, read)
                     }
 
-                    // Read internal game audio (non-blocking)
+                    // Read internal game audio (USAGE_GAME / USAGE_MEDIA / USAGE_UNKNOWN — unaffected by Team Mute)
                     var gameRead = 0
                     val gRec = gameAudioRecord
                     if (gRec != null && currentSettings.gameAudioEnabled) {
@@ -413,6 +472,18 @@ object ZroAudioEngine {
                             0
                         }
                     }
+
+                    // Read separate external voice-comm app audio (USAGE_VOICE_COMMUNICATION — strictly gated by Team Mute)
+                    var voiceCommRead = 0
+                    val vRec = voiceCommAudioRecord
+                    if (vRec != null) {
+                        voiceCommRead = try {
+                            vRec.read(voiceCommBuf, 0, read, AudioRecord.READ_NON_BLOCKING)
+                        } catch (_: Exception) {
+                            0
+                        }
+                    }
+                    val teamGainForLive = computeTeamVoiceGain(currentSettings)
 
                     // Mix incoming teammate frames only when voice room is active
                     val nowMs = System.currentTimeMillis()
@@ -469,9 +540,13 @@ object ZroAudioEngine {
                             val gameVal = if (i < gameRead && currentSettings.gameAudioEnabled) {
                                 (gameBuf[i] / 32768f) * currentSettings.gameVolume
                             } else 0f
-                            val teamVal = if (activeTeamAudio && currentSettings.teamVoiceEnabled && currentSettings.teamVoiceToLive) {
+                            val udpTeamVal = if (activeTeamAudio && teamGainForLive > 0f) {
                                 teamBroadcastBuf[i] / 32768f
                             } else 0f
+                            val extVoiceAppVal = if (i < voiceCommRead && teamGainForLive > 0f) {
+                                (voiceCommBuf[i] / 32768f) * teamGainForLive
+                            } else 0f
+                            val teamVal = udpTeamVal + extVoiceAppVal
 
                             if (stereo) {
                                 val musicL = if (hasActiveMusic) musicStereoBuf[i * 2] / 32768f else 0f
@@ -555,7 +630,7 @@ object ZroAudioEngine {
                                     masterDb = masterDb,
                                     speakingDetected = micMetrics.speakingDetected,
                                     gateOpen = micMetrics.gateOpen,
-                                    teamVoiceSourceAvailable = isVoiceRoomActive.get() && peerConfigs.isNotEmpty()
+                                    teamVoiceSourceAvailable = (isVoiceRoomActive.get() && peerConfigs.isNotEmpty()) || voiceCommAudioRecord != null
                                 )
                             }
                         }
@@ -834,13 +909,31 @@ object ZroAudioEngine {
         runCatching { gameAudioRecord?.stop() }
         runCatching { gameAudioRecord?.release() }
         gameAudioRecord = null
+        runCatching { voiceCommAudioRecord?.stop() }
+        runCatching { voiceCommAudioRecord?.release() }
+        voiceCommAudioRecord = null
+    }
+
+    /**
+     * Strict Team Mute gain gate:
+     * - Returns `0.0f` when `Team Mute` is active (`!teamVoiceEnabled` or `!teamVoiceToLive`).
+     * - Returns `teamVolume` (`0.0f..1.5f`) when unmuted.
+     * - Never affects Game Audio (`USAGE_GAME`/`USAGE_MEDIA`) or Microphone.
+     */
+    fun computeTeamVoiceGain(settings: AudioSettings): Float {
+        return if (settings.teamVoiceEnabled && settings.teamVoiceToLive) {
+            settings.teamVolume.coerceIn(0f, 1.5f)
+        } else {
+            0f
+        }
     }
 
     /**
      * Pure live broadcast bus mixer helper:
      * - Applies masterVolume scaling and soft-clipping.
      * - Enforces TEAM VOICE TO LIVE strictly: when settings.teamVoiceToLive is false,
-     *   teammate voice is excluded from the live RTMP bus even if teamNormalized != 0.
+     *   teammate voice & external voice-comm apps are excluded from the live RTMP bus
+     *   even if teamNormalized != 0, while Game Audio and Mic remain completely unaffected.
      * - Mixes active screen's background music scaled by `settings.musicVolume` (`0.0f..1.0f`)
      *   only when `settings.musicEnabled` is true.
      */

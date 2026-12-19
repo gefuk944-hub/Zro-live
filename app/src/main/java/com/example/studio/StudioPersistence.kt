@@ -146,7 +146,9 @@ object StudioPersistence {
         if (layersArr != null) {
             for (i in 0 until layersArr.length()) {
                 val lObj = layersArr.optJSONObject(i) ?: continue
-                layers.add(deserializeLayer(lObj, i))
+                val parsedLayer = deserializeLayer(lObj, i)
+                if (parsedLayer.type == LayerSourceType.SUBSCRIBER_COUNTER) continue
+                layers.add(parsedLayer)
             }
         }
         return StudioWorkspaceReducer.ensureProtectedScreenCaptureLayer(
@@ -257,13 +259,23 @@ object StudioPersistence {
         fontStyle = o.optString("fontStyle", "SANS").ifBlank { "SANS" },
         fontSizeSp = o.optDouble("fontSizeSp", 16.0).toFloat().coerceIn(8f, 48f),
         textColorHex = o.optLong("textColorHex", 0xFFFFFFFFL),
-        backgroundColorHex = o.optLong("backgroundColorHex", 0xCC11141BL),
+        backgroundColorHex = run {
+            val type = LayerSourceType.fromName(o.optString("type"))
+            val rawBg = o.optLong("backgroundColorHex", if (type == LayerSourceType.CHAT_OVERLAY || type == LayerSourceType.TEXT) 0x00000000L else 0xCC11141BL)
+            if (type == LayerSourceType.CHAT_OVERLAY) 0x00000000L else rawBg
+        },
         transparentBackground = run {
-            val rawTransparent = o.optBoolean("transparentBackground", false)
+            val type = LayerSourceType.fromName(o.optString("type"))
+            val rawTransparent = o.optBoolean("transparentBackground", type == LayerSourceType.CHAT_OVERLAY || type == LayerSourceType.TEXT)
             val id = o.optString("id")
             val hasCustomMedia = o.optString("mediaUri", "").isNotBlank()
-            // Upgrade legacy default s3_banner / s4_thanks so AI gaming artwork displays by default
-            if (rawTransparent && !hasCustomMedia && (id == "s3_banner" || id == "s4_thanks")) false else rawTransparent
+            when {
+                type == LayerSourceType.CHAT_OVERLAY -> true
+                type == LayerSourceType.TEXT && id == "s1_branding" && o.optLong("backgroundColorHex", 0L) == 0xCC0D1321L -> true
+                // Upgrade legacy default s3_banner / s4_thanks so AI gaming artwork displays by default
+                rawTransparent && !hasCustomMedia && (id == "s3_banner" || id == "s4_thanks") -> false
+                else -> rawTransparent
+            }
         },
         mediaUri = o.optString("mediaUri", "").ifBlank { null },
         webUrl = o.optString("webUrl", ""),

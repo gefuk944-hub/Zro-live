@@ -1364,113 +1364,44 @@ private fun LayerContentVisual(
         }
 
         LayerSourceType.SUBSCRIBER_COUNTER -> {
-            if (layer.subUseExternalWidget && layer.subWidgetUrl.isNotBlank()) {
-                StudioWebSourceView(
-                    url = layer.subWidgetUrl,
-                    reloadNonce = layer.webReloadNonce,
-                    interactiveEditing = interactiveEditing,
-                    allowPageInteraction = allowWebPageInteraction,
-                    layerId = layer.id,
-                    viewportPreset = layer.webViewportPreset,
-                    cropLeft = layer.cropLeft,
-                    cropTop = layer.cropTop,
-                    cropRight = layer.cropRight,
-                    cropBottom = layer.cropBottom,
-                    webScrollX = layer.webScrollX,
-                    webScrollY = layer.webScrollY,
-                    onWebScrollChanged = onWebScrollChanged,
-                    chromaKey = if (bypassGraphicAdjustment || !layer.graphicAdjustment.enabled) {
-                        com.example.studio.LayerChromaKeySettings.DEFAULT
-                    } else {
-                        layer.graphicAdjustment.chromaKey
-                    },
-                    opacity = if (bypassGraphicAdjustment) 1.0f else layer.opacity,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                val pct = if (layer.subGoal > 0) (layer.subCount.toFloat() / layer.subGoal.toFloat()).coerceIn(0f, 1f) else 0f
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(bgColor)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalArrangement = Arrangement.Center
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = layer.subTitle.ifBlank { "SUBS" },
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFF9CA3AF),
-                            maxLines = 1
-                        )
-                        Text(
-                            text = "${layer.subCount}/${layer.subGoal}",
-                            fontSize = 9.sp,
-                            fontFamily = JetBrainsMonoFontFamily,
-                            fontWeight = FontWeight.Bold,
-                            color = ZroEmerald,
-                            maxLines = 1
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.14f))
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth(pct)
-                                .height(3.dp)
-                                .background(ZroEmerald)
-                        )
-                    }
-                }
-            }
+            // Subscriber Goal widget removed — keep empty for backward compatibility with legacy scenes
+            Box(modifier = Modifier.fillMaxSize())
         }
 
         LayerSourceType.CHAT_OVERLAY -> {
+            val chatShadow = androidx.compose.ui.graphics.Shadow(
+                color = Color.Black.copy(alpha = 0.88f),
+                offset = Offset(1f, 2f),
+                blurRadius = 4f
+            )
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(bgColor)
-                    .padding(5.dp),
+                    .background(Color.Transparent)
+                    .padding(4.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 if (!pinnedChatText.isNullOrBlank()) {
                     Text(
-                        text = "PIN ${pinnedChatAuthor.orEmpty()}: $pinnedChatText",
-                        fontSize = (chatTextSizeSp * 0.62f).coerceIn(7f, 11f).sp,
+                        text = "${pinnedChatAuthor.orEmpty()}: $pinnedChatText",
+                        fontSize = (chatTextSizeSp * 0.68f).coerceIn(8f, 13f).sp,
                         fontWeight = FontWeight.SemiBold,
                         color = ZroAmber,
+                        style = androidx.compose.ui.text.TextStyle(shadow = chatShadow),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                if (chatMessages.isEmpty()) {
+                chatMessages.takeLast(5).forEach { msg ->
                     Text(
-                        text = "Live Chat Overlay",
-                        fontSize = 8.sp,
-                        fontFamily = JetBrainsMonoFontFamily,
-                        color = Color(0xFF9CA3AF)
+                        text = "${msg.authorName}: ${msg.messageText}",
+                        fontSize = (chatTextSizeSp * 0.72f).coerceIn(8f, 14f).sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White,
+                        style = androidx.compose.ui.text.TextStyle(shadow = chatShadow),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
                     )
-                } else {
-                    chatMessages.takeLast(4).forEach { msg ->
-                        Text(
-                            text = "${msg.authorName}: ${msg.messageText}",
-                            fontSize = (chatTextSizeSp * 0.65f).coerceIn(7f, 12f).sp,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
                 }
             }
         }
@@ -1616,19 +1547,30 @@ private fun LayerContentVisual(
         }
 
         else -> {
+            val textShadow = androidx.compose.ui.graphics.Shadow(
+                color = Color.Black.copy(alpha = 0.90f),
+                offset = Offset(1f, 2f),
+                blurRadius = 4f
+            )
+            val resolvedTextBg = if (layer.type == LayerSourceType.TEXT && layer.transparentBackground) {
+                Color.Transparent
+            } else {
+                bgColor
+            }
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(bgColor)
+                    .background(resolvedTextBg)
                     .padding(horizontal = 6.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = layer.textContent.ifBlank { layer.name },
                     color = textColor,
-                    fontSize = (layer.fontSizeSp * 0.72f).coerceIn(8f, 20f).sp,
+                    fontSize = (layer.fontSizeSp * 0.72f).coerceIn(8f, 22f).sp,
                     fontFamily = resolvedFontFamily,
-                    fontWeight = FontWeight.SemiBold,
+                    fontWeight = FontWeight.Bold,
+                    style = androidx.compose.ui.text.TextStyle(shadow = textShadow),
                     textAlign = TextAlign.Center,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
@@ -2005,7 +1947,7 @@ private fun LiveGlCapturePreviewSurface(
         factory = { ctx ->
             NonTouchInterceptingPreviewContainer(ctx).apply {
                 val tv = TextureView(ctx).apply {
-                    isOpaque = false
+                    isOpaque = true
                     isClickable = false
                     isFocusable = false
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -2013,7 +1955,7 @@ private fun LiveGlCapturePreviewSurface(
                             val prev = activeSurfaceHolder[0]
                             ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
                             runCatching { prev?.release() }
-                            val surface = runCatching { Surface(st) }.getOrNull()
+                            val surface = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
                             activeSurfaceHolder[0] = surface
                             ZroStreamCoordinator.setLiveStudioPreviewSurface(surface, width, height)
                         }

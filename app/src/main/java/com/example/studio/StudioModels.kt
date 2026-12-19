@@ -435,15 +435,17 @@ data class StudioWorkspaceState(
                             y = 0.91f,
                             width = 0.92f,
                             height = 0.06f,
-                            textContent = "SPONSOR • ZEO LIVE • SUBSCRIBE",
-                            fontSizeSp = 11f,
-                            backgroundColorHex = 0xCC0D1321L,
-                            borderWidthDp = 1f,
-                            borderColorHex = 0xFF3B82F6L
+                            textContent = "LIVE STREAM",
+                            fontSizeSp = 12f,
+                            backgroundColorHex = 0x00000000L,
+                            transparentBackground = true,
+                            shadowEnabled = true,
+                            borderWidthDp = 0f,
+                            borderColorHex = 0x00000000L
                         ),
                         SceneLayer(
                             id = "s1_chat",
-                            name = "Live Widget",
+                            name = "Live Chat",
                             type = LayerSourceType.CHAT_OVERLAY,
                             visible = true,
                             locked = false,
@@ -452,8 +454,10 @@ data class StudioWorkspaceState(
                             y = 0.68f,
                             width = 0.56f,
                             height = 0.21f,
-                            opacity = 0.88f,
-                            backgroundColorHex = 0xAA0C0E12L
+                            opacity = 1.0f,
+                            backgroundColorHex = 0x00000000L,
+                            transparentBackground = true,
+                            shadowEnabled = true
                         ),
                         SceneLayer(
                             id = "s1_webcam",
@@ -505,25 +509,29 @@ data class StudioWorkspaceState(
                             y = 0.89f,
                             width = 0.73f,
                             height = 0.09f,
-                            textContent = "SPONSOR • ZEO LIVE • SUBSCRIBE",
-                            fontSizeSp = 12f,
-                            backgroundColorHex = 0xCC0D1321L,
-                            borderWidthDp = 1f,
-                            borderColorHex = 0xFF3B82F6L
+                            textContent = "LIVE STREAM",
+                            fontSizeSp = 13f,
+                            backgroundColorHex = 0x00000000L,
+                            transparentBackground = true,
+                            shadowEnabled = true,
+                            borderWidthDp = 0f,
+                            borderColorHex = 0x00000000L
                         ),
                         SceneLayer(
                             id = "s1_chat",
-                            name = "Live Widget",
+                            name = "Live Chat",
                             type = LayerSourceType.CHAT_OVERLAY,
                             visible = true,
                             locked = false,
                             zIndex = 2,
                             x = 0.02f,
                             y = 0.14f,
-                            width = 0.24f,
+                            width = 0.26f,
                             height = 0.46f,
-                            opacity = 0.88f,
-                            backgroundColorHex = 0xAA0C0E12L
+                            opacity = 1.0f,
+                            backgroundColorHex = 0x00000000L,
+                            transparentBackground = true,
+                            shadowEnabled = true
                         ),
                         SceneLayer(
                             id = "s1_webcam",
@@ -540,23 +548,6 @@ data class StudioWorkspaceState(
                             borderWidthDp = 1.5f,
                             borderColorHex = 0xFF3B82F6L,
                             shadowEnabled = true
-                        ),
-                        SceneLayer(
-                            id = "s1_sub",
-                            name = "Subscriber Goal",
-                            type = LayerSourceType.SUBSCRIBER_COUNTER,
-                            visible = true,
-                            locked = false,
-                            zIndex = 4,
-                            x = 0.74f,
-                            y = 0.03f,
-                            width = 0.24f,
-                            height = 0.13f,
-                            subTitle = "SUBSCRIBERS",
-                            subCount = 0,
-                            subGoal = 1000,
-                            borderWidthDp = 1f,
-                            borderColorHex = 0xFF22C55EL
                         )
                     )
                 )

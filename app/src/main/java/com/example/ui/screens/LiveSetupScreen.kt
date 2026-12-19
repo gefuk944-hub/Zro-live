@@ -180,7 +180,6 @@ fun LiveSetupScreen(
         streamTelemetry.state == StreamLifecycleState.RECONNECTING
     val isYouTubeMode = streamSettings.platform == StreamPlatform.YOUTUBE
     val activeYouTubeChannel = youTubeChannels.firstOrNull { it.channelId == activeYouTubeChannelId }
-        ?: youTubeChannels.firstOrNull()
 
     var showStreamKey by remember { mutableStateOf(false) }
     var showShortsStreamKey by remember { mutableStateOf(false) }
@@ -455,7 +454,7 @@ fun LiveSetupScreen(
                                             .testTag("yt_channel_chip_${ch.channelId}")
                                     ) {
                                         Row(
-                                            modifier = Modifier.padding(start = 10.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
@@ -487,7 +486,9 @@ fun LiveSetupScreen(
                                                 val subtitle = listOfNotNull(
                                                     ch.channelHandle.takeIf { it.isNotBlank() },
                                                     ch.subscriberCountText.takeIf { it.isNotBlank() }
-                                                ).joinToString(" • ").ifBlank { if (isActive) "Active Channel" else "Tap to switch" }
+                                                ).joinToString(" • ").ifBlank {
+                                                    if (isActive) "Selected • Tap to deselect" else "Tap to select"
+                                                }
                                                 Text(
                                                     text = subtitle,
                                                     style = MaterialTheme.typography.bodySmall,
@@ -495,20 +496,19 @@ fun LiveSetupScreen(
                                                     maxLines = 1
                                                 )
                                             }
-                                            IconButton(
-                                                onClick = { onDisconnectYouTubeChannel(ch.channelId) },
-                                                modifier = Modifier.testTag("yt_remove_channel_${ch.channelId}")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Close,
-                                                    contentDescription = "Remove channel",
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    modifier = Modifier.size(16.dp)
-                                                )
-                                            }
                                         }
                                     }
                                 }
+                            }
+
+                            if (activeYouTubeChannel == null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Select a YouTube channel above before starting live.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = ZroAmber,
+                                    modifier = Modifier.testTag("yt_select_channel_hint")
+                                )
                             }
 
                             Spacer(modifier = Modifier.height(10.dp))
@@ -518,7 +518,7 @@ fun LiveSetupScreen(
                             ) {
                                 Button(
                                     onClick = onAutoSetupYouTubeStream,
-                                    enabled = !isSettingUpYouTubeStream && !isYouTubeConnecting,
+                                    enabled = !isSettingUpYouTubeStream && !isYouTubeConnecting && activeYouTubeChannel != null,
                                     colors = ButtonDefaults.buttonColors(containerColor = ZroCobalt, contentColor = Color.White),
                                     shape = RoundedCornerShape(10.dp),
                                     modifier = Modifier
@@ -1477,14 +1477,17 @@ fun LiveSetupScreen(
             modifier = Modifier.fillMaxWidth()
         ) {
             Box(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                val canStartLive = isLive || !isYouTubeMode || activeYouTubeChannel != null
                 BrandGradientButton(
                     text = when {
                         streamTelemetry.state == StreamLifecycleState.LIVE -> "STOP LIVE • $liveTimer"
                         streamTelemetry.state == StreamLifecycleState.PAUSED -> "STOP LIVE (PAUSED • $liveTimer)"
                         isLive -> "CONNECTING… • STOP"
+                        isYouTubeMode && activeYouTubeChannel == null -> "SELECT CHANNEL TO START"
                         else -> "START LIVE"
                     },
                     icon = if (isLive) Icons.Rounded.Stop else Icons.Rounded.PlayArrow,
+                    enabled = canStartLive,
                     destructive = isLive,
                     onClick = if (isLive) onStopLive else onStartLive,
                     modifier = Modifier

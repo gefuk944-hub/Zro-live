@@ -913,7 +913,7 @@ class SettingsStore(private val context: Context) {
             tokens.remove(channelId)
             p[Keys.YT_CHANNEL_TOKENS_JSON] = serializeYouTubeChannelTokens(tokens)
             if (p[Keys.ACTIVE_YT_CHANNEL_ID] == channelId) {
-                p[Keys.ACTIVE_YT_CHANNEL_ID] = channels.firstOrNull()?.channelId ?: ""
+                p[Keys.ACTIVE_YT_CHANNEL_ID] = ""
             }
         }
     }

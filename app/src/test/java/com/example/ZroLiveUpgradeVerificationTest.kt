@@ -1216,6 +1216,100 @@ class ZroLiveUpgradeVerificationTest {
         assertTrue(manualOk)
         assertEquals("Manual RTMP-only mode must never call YouTube transition API", 0, rtmpModeCalls)
     }
+
+    @Test
+    fun oesFragmentShader_forcesOpaqueAlphaForVirtualDisplayRgbxBuffers() {
+        val shader = com.example.streaming.GlLiveStreamCompositor.OES_FRAGMENT_SHADER
+        assertTrue("OES shader must clamp uAlpha directly instead of multiplying by center.a", shader.contains("float outAlpha = clamp(uAlpha, 0.0, 1.0);"))
+        assertFalse("OES shader must never multiply gameplay alpha by center.a", shader.contains("center.a * uAlpha"))
+    }
+
+    @Test
+    fun teamMuteSeparation_gatesOnlyTeamAndExternalVoiceWithoutTouchingGameOrMic() {
+        val mutedTeam = AudioSettings(
+            micEnabled = true,
+            gameAudioEnabled = true,
+            teamVoiceEnabled = false,
+            teamVoiceToLive = true,
+            teamVolume = 1.0f,
+            masterVolume = 1.0f
+        )
+        assertEquals(0f, ZroAudioEngine.computeTeamVoiceGain(mutedTeam), 0.0001f)
+
+        val mutedTeamToLive = mutedTeam.copy(teamVoiceEnabled = true, teamVoiceToLive = false)
+        assertEquals(0f, ZroAudioEngine.computeTeamVoiceGain(mutedTeamToLive), 0.0001f)
+
+        val unmutedTeam = mutedTeam.copy(teamVoiceEnabled = true, teamVoiceToLive = true, teamVolume = 0.85f)
+        assertEquals(0.85f, ZroAudioEngine.computeTeamVoiceGain(unmutedTeam), 0.0001f)
+
+        val gameAndMicOnly = ZroAudioEngine.mixLiveBroadcastSample(
+            micNormalized = 0.25f,
+            gameNormalized = 0.30f,
+            teamNormalized = 0.40f,
+            settings = mutedTeam
+        )
+        val gameAndMicBaseline = ZroAudioEngine.mixLiveBroadcastSample(
+            micNormalized = 0.25f,
+            gameNormalized = 0.30f,
+            teamNormalized = 0.0f,
+            settings = mutedTeam
+        )
+        assertEquals("Team Mute must exclude team/voice-comm audio while preserving Game + Mic", gameAndMicBaseline, gameAndMicOnly)
+
+        val withTeam = ZroAudioEngine.mixLiveBroadcastSample(
+            micNormalized = 0.0f,
+            gameNormalized = 0.0f,
+            teamNormalized = 0.40f,
+            settings = unmutedTeam
+        )
+        assertTrue("Unmuted team audio must be present on the live mix", withTeam > 0)
+    }
+
+    @Test
+    fun subscriberGoalRemoved_andChatTextLayersDefaultToTransparent() {
+        val landscape = StudioWorkspaceState.defaultSceneFor(SceneSlot.GAMEPLAY_LIVE, verticalDefault = false)
+        assertFalse(landscape.layers.any { it.type == LayerSourceType.SUBSCRIBER_COUNTER })
+
+        val chat = landscape.layers.first { it.type == LayerSourceType.CHAT_OVERLAY }
+        assertTrue(chat.transparentBackground)
+        assertEquals(0x00000000L, chat.backgroundColorHex)
+
+        val branding = landscape.layers.first { it.id == "s1_branding" }
+        assertTrue(branding.transparentBackground)
+        assertEquals(0x00000000L, branding.backgroundColorHex)
+
+        val vertical = StudioWorkspaceState.defaultSceneFor(SceneSlot.GAMEPLAY_LIVE, verticalDefault = true)
+        assertFalse(vertical.layers.any { it.type == LayerSourceType.SUBSCRIBER_COUNTER })
+        assertTrue(vertical.layers.first { it.type == LayerSourceType.CHAT_OVERLAY }.transparentBackground)
+
+        // Legacy persisted JSON containing SUBSCRIBER_COUNTER and dark CHAT_OVERLAY is cleaned on load
+        val legacyJson = JSONObject().apply {
+            put("slot", SceneSlot.GAMEPLAY_LIVE.name)
+            put("name", "Gameplay")
+            put("isVertical", false)
+            put("layers", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("id", "s1_sub")
+                    put("name", "Subscriber Goal")
+                    put("type", LayerSourceType.SUBSCRIBER_COUNTER.name)
+                    put("zIndex", 4)
+                })
+                put(JSONObject().apply {
+                    put("id", "s1_chat")
+                    put("name", "Live Widget")
+                    put("type", LayerSourceType.CHAT_OVERLAY.name)
+                    put("backgroundColorHex", 0xAA0C0E12L)
+                    put("transparentBackground", false)
+                    put("zIndex", 2)
+                })
+            })
+        }
+        val loaded = StudioPersistence.deserializeScene(legacyJson)
+        assertFalse(loaded.layers.any { it.type == LayerSourceType.SUBSCRIBER_COUNTER })
+        val loadedChat = loaded.layers.first { it.type == LayerSourceType.CHAT_OVERLAY }
+        assertTrue(loadedChat.transparentBackground)
+        assertEquals(0x00000000L, loadedChat.backgroundColorHex)
+    }
 }
 
 
