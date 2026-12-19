@@ -187,11 +187,10 @@ class StreamingForegroundService : Service() {
     @Volatile private var glLoopRunning = false
 
     private var mediaProjection: MediaProjection? = null
+    private val projectionStopped = AtomicBoolean(false)
     private var virtualDisplay: VirtualDisplay? = null
-    private var localCaptureVirtualDisplay: VirtualDisplay? = null
     private var localCaptureImageReader: ImageReader? = null
     private var localCaptureHandlerThread: HandlerThread? = null
-    private var mirrorVirtualDisplay: VirtualDisplay? = null
     private var mirrorImageReader: ImageReader? = null
     private var mirrorHandlerThread: HandlerThread? = null
     private var videoEncoder: MediaCodec? = null
@@ -274,14 +273,17 @@ class StreamingForegroundService : Service() {
         dualMirrorObserverJob = serviceScope.launch {
             DualPhoneEngine.shared.telemetry.collect { dt ->
                 val proj = mediaProjection
-                // Only spin up a separate mirror VirtualDisplay if localCaptureVirtualDisplay is NOT already running
+                // Never create a duplicate VirtualDisplay on Android 14+; reuse the single active VirtualDisplay via ImageReader only when offline/no GL compositor
                 if (proj != null &&
-                    localCaptureVirtualDisplay == null &&
+                    !projectionStopped.get() &&
+                    !isStreaming.get() &&
+                    localCaptureImageReader == null &&
                     dt.role == DualPhoneRole.PHONE1_GAMEPLAY &&
-                    dt.linkState == DualLinkState.CONNECTED &&
-                    mirrorVirtualDisplay == null
+                    dt.linkState == DualLinkState.CONNECTED
                 ) {
-                    startDualPhoneMirrorCaptureIfNeeded(proj)
+                    val cfg = ZroStreamCoordinator.currentStreamSettings
+                    val (w, h) = resolveDimensions(cfg.resolution.width, cfg.resolution.height, cfg.effectiveOrientation())
+                    startLocalScreenFrameCapture(proj, w, h)
                 }
             }
         }
@@ -296,16 +298,18 @@ class StreamingForegroundService : Service() {
         serviceScope.launch {
             ZroStreamCoordinator.previewRefreshEvents.collect {
                 glCompositor?.requestThumbnailNow()
-                if (!isStreaming.get() && mediaProjection != null && localCaptureVirtualDisplay == null) {
+                val proj = mediaProjection
+                if (!isStreaming.get() && proj != null && !projectionStopped.get() && localCaptureImageReader == null) {
                     val cfg = ZroStreamCoordinator.currentStreamSettings
                     val (w, h) = resolveDimensions(cfg.resolution.width, cfg.resolution.height, cfg.effectiveOrientation())
-                    startLocalScreenFrameCapture(mediaProjection!!, w, h)
+                    startLocalScreenFrameCapture(proj, w, h)
                 } else {
-                    localCaptureVirtualDisplay?.let { vd ->
+                    virtualDisplay?.let { vd ->
                         runCatching {
                             val w = activeStreamWidth.takeIf { it > 0 } ?: 1280
                             val h = activeStreamHeight.takeIf { it > 0 } ?: 720
-                            vd.resize(w, h, resolveDensityDpi())
+                            val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(w, h)
+                            vd.resize(sharpW, sharpH, ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH))
                         }
                     }
                 }
@@ -497,17 +501,19 @@ class StreamingForegroundService : Service() {
                 ?: throw IllegalStateException("MediaProjection could not be initialized.")
             // Clear pending permission intent immediately so it is never retained
             ZroStreamCoordinator.clearPendingMediaProjection()
+            projectionStopped.set(false)
             mediaProjection = projection
             registerProjectionCallback(projection)
 
             val settings = ZroStreamCoordinator.currentStreamSettings
             val (width, height) = resolveDimensions(settings.resolution.width, settings.resolution.height, settings.effectiveOrientation())
-            val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()
+            // Single VirtualDisplay rule (Android 10-15+): bind preview Surface OR ImageReader reader.surface, NEVER both as separate VirtualDisplays!
+            val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()?.takeIf { it.isValid }
             if (previewSurface != null) {
                 createOrUpdateVirtualDisplay(projection, width, height, previewSurface)
+            } else {
+                startLocalScreenFrameCapture(projection, width, height)
             }
-            // Start single unified local screen ImageReader capture (feeds OBS Preview + Live Compositor + Dual-Phone mirror)
-            startLocalScreenFrameCapture(projection, width, height)
 
             val sourceLabel = if (activeCaptureMode == CaptureMode.GAME_APP_ONLY) {
                 "Selected Game / App Window (Private)"
@@ -551,14 +557,23 @@ class StreamingForegroundService : Service() {
     private fun attachOrDetachPreviewSurface() {
         if (isStreaming.get()) return
         val vd = virtualDisplay ?: return
-        val surface = ZroStreamCoordinator.previewSurfaceRef.get()
-        runCatching { vd.surface = surface }
+        val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()?.takeIf { it.isValid }
+        val fallbackReaderSurface = localCaptureImageReader?.surface?.takeIf { it.isValid }
+        // Never null out the sole VirtualDisplay surface when switching tabs if an ImageReader fallback is active
+        val targetSurface = previewSurface ?: fallbackReaderSurface
+        runCatching {
+            if (targetSurface != null) {
+                vd.surface = targetSurface
+            }
+        }
     }
 
     private fun registerProjectionCallback(projection: MediaProjection) {
         streamingEngine.registerProjectionCallback(
             projection = projection,
             onStopped = {
+                projectionStopped.set(true)
+                mediaProjection = null
                 Log.i(TAG, "MediaProjection stopped by system or captured app ended")
                 stopAllCaptureAndBroadcast(error = null)
             },
@@ -605,7 +620,7 @@ class StreamingForegroundService : Service() {
             dualState.linkState == DualLinkState.CONNECTED &&
                 dualState.role == DualPhoneRole.PHONE2_STUDIO
 
-        val existingProjection = mediaProjection
+        val existingProjection = if (!projectionStopped.get()) mediaProjection else null
         val resultCode = ZroStreamCoordinator.pendingMediaProjectionResultCode
         val resultData = ZroStreamCoordinator.pendingMediaProjectionData
         val hasLocalProjectionGrant = existingProjection != null || (resultCode == Activity.RESULT_OK && resultData != null)
@@ -742,13 +757,15 @@ class StreamingForegroundService : Service() {
                     )
                 }
 
-                // Obtain or reuse MediaProjection strictly on ZroLiveEngineThread (guaranteed active Looper!)
+                // Obtain or reuse valid MediaProjection strictly on ZroLiveEngineThread (guaranteed active Looper!)
                 val projection: MediaProjection? = existingProjection ?: if (resultCode == Activity.RESULT_OK && resultData != null) {
                     val p = streamingEngine.acquireMediaProjection(
                         context = this@StreamingForegroundService,
                         resultCode = resultCode,
                         resultData = resultData,
                         onStopped = {
+                            projectionStopped.set(true)
+                            mediaProjection = null
                             Log.i(TAG, "MediaProjection stopped by system or captured app ended")
                             stopAllCaptureAndBroadcast(error = null)
                         },
@@ -778,6 +795,7 @@ class StreamingForegroundService : Service() {
                     )
                     ZroStreamCoordinator.clearPendingMediaProjection()
                     ZroStreamCoordinator.tryAcquireCaptureLock()
+                    projectionStopped.set(false)
                     mediaProjection = p
                     p
                 } else {
@@ -1005,8 +1023,8 @@ class StreamingForegroundService : Service() {
                 )
             }
         } else {
-            val proj = mediaProjection
-            if (proj != null && localCaptureVirtualDisplay == null) {
+            val proj = if (!projectionStopped.get()) mediaProjection else null
+            if (proj != null && glCompositor == null && localCaptureImageReader == null) {
                 startLocalScreenFrameCapture(proj, activeStreamWidth, activeStreamHeight)
             }
             requestVideoKeyFrame()
@@ -1124,26 +1142,22 @@ class StreamingForegroundService : Service() {
                 }
             }, handler)
 
-            localCaptureVirtualDisplay = projection.createVirtualDisplay(
-                "ZroLocalScreenReader",
-                capW,
-                capH,
-                resolveDensityDpi(),
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                handler
-            )
+            // Reuse the SINGLE VirtualDisplay on Android 10-15+ (never call projection.createVirtualDisplay twice!)
+            createOrUpdateVirtualDisplay(projection, capW, capH, reader.surface)
         }.onFailure { e ->
             Log.w(TAG, "Local screen frame capture init warning: ${e.message}")
             stopLocalScreenFrameCapture()
         }
     }
 
-    private fun stopLocalScreenFrameCapture() {
-        runCatching { localCaptureVirtualDisplay?.release() }; localCaptureVirtualDisplay = null
+    /** Closes only the preview ImageReader/thread while keeping the sole VirtualDisplay alive for GL handoff. */
+    private fun stopLocalScreenFrameCaptureReaderOnly() {
         runCatching { localCaptureImageReader?.close() }; localCaptureImageReader = null
         runCatching { localCaptureHandlerThread?.quitSafely() }; localCaptureHandlerThread = null
+    }
+
+    private fun stopLocalScreenFrameCapture() {
+        stopLocalScreenFrameCaptureReaderOnly()
     }
 
     /**
@@ -1204,10 +1218,11 @@ class StreamingForegroundService : Service() {
 
         glHandler.post {
             runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+            val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
             val compositor = GlLiveStreamCompositor(
                 context = applicationContext,
-                outputWidth = width,
-                outputHeight = height,
+                outputWidth = sharpW,
+                outputHeight = sharpH,
                 targetFps = activeSessionFps.coerceIn(15, 90),
                 lockLandscape16x9 = lockLandscape16x9
             )
@@ -1216,16 +1231,31 @@ class StreamingForegroundService : Service() {
                 compositor.thermalMitigationActive = thermalFpsThrottledFlag || ZroStreamCoordinator.currentPerfSettings.lowRamMode
                 glCompositor = compositor
                 val vdSurface = compositor.virtualDisplaySurface
-                if (projection != null && vdSurface != null && vdSurface.isValid) {
+                if (projection != null && !projectionStopped.get() && vdSurface != null && vdSurface.isValid) {
                     streamingEngine.postOnEngineThread {
-                        if (isStreaming.get()) {
-                            createOrUpdateVirtualDisplay(projection, width, height, vdSurface)
-                            // Safe to stop preview-only ImageReader AFTER VirtualDisplay is bound to GL SurfaceTexture
-                            stopLocalScreenFrameCapture()
+                        if (isStreaming.get() && !projectionStopped.get()) {
+                            // Bind the SINGLE VirtualDisplay straight to the GL SurfaceTexture surface FIRST
+                            // (resize + vd.surface = vdSurface if already created), then close preview ImageReader!
+                            val boundOk = createOrUpdateVirtualDisplay(projection, sharpW, sharpH, vdSurface)
+                            stopLocalScreenFrameCaptureReaderOnly()
+                            if (!boundOk) {
+                                Log.e(TAG, "VirtualDisplay failed to bind to GL SurfaceTexture — projection invalid or revoked")
+                                projectionStopped.set(true)
+                                mediaProjection = null
+                                stopAllCaptureAndBroadcast(
+                                    error = "Screen capture permission expired or was revoked. Tap Start Live to grant permission again."
+                                )
+                            } else {
+                                requestVideoKeyFrame()
+                            }
                         }
                     }
-                } else {
-                    Log.w(TAG, "GL compositor started without valid VirtualDisplay surface (proj=${projection != null}, valid=${vdSurface?.isValid})")
+                } else if (activeVideoSource != LiveVideoSource.REMOTE_SECOND_PHONE) {
+                    Log.e(TAG, "GL compositor started without valid MediaProjection (proj=${projection != null}, stopped=${projectionStopped.get()}, vdValid=${vdSurface?.isValid})")
+                    stopAllCaptureAndBroadcast(
+                        error = "Screen capture session unavailable. Tap Start Live to grant screen capture permission again."
+                    )
+                    return@post
                 }
                 var nextFrameDeadlineNs = System.nanoTime()
                 val renderTick = object : Runnable {
@@ -1242,27 +1272,27 @@ class StreamingForegroundService : Service() {
                         val targetFps = if (isStaticScene) {
                             minOf(activeSessionFps, 15).coerceAtLeast(10)
                         } else {
-                            activeSessionFps.coerceIn(15, 90)
+                            activeSessionFps.coerceAtLeast(15).coerceAtMost(90)
                         }
                         val frameIntervalNs = 1_000_000_000L / targetFps
 
                         if (!isPaused.get()) {
-                            // Near-zero latency congestion guard: drop stale pre-encode frame when RTMP queue backs up
+                            // Keep SurfaceTexture draining + in-app/floating previews alive even under RTMP congestion
                             val congested = rtmpPublisher?.isQueueCongested == true
-                            if (!congested) {
-                                val remoteFrame = if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
-                                    DualPhoneEngine.shared.mirroredFrame.value
-                                } else {
-                                    null
-                                }
-                                val nowNs = System.nanoTime()
-                                compositor.onDrawFrame(
-                                    presentationTimeNs = nowNs,
-                                    workspace = workspace,
-                                    privacyShieldActive = isPrivacyShieldActive.get(),
-                                    remoteGameplayBitmap = remoteFrame
-                                )
+                            val remoteFrame = if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
+                                DualPhoneEngine.shared.mirroredFrame.value
                             } else {
+                                null
+                            }
+                            val nowNs = System.nanoTime()
+                            compositor.onDrawFrame(
+                                presentationTimeNs = nowNs,
+                                workspace = workspace,
+                                privacyShieldActive = isPrivacyShieldActive.get(),
+                                remoteGameplayBitmap = remoteFrame,
+                                submitToEncoder = !congested
+                            )
+                            if (congested) {
                                 droppedVideoFrames.incrementAndGet()
                             }
                         }
@@ -1286,8 +1316,8 @@ class StreamingForegroundService : Service() {
             } else {
                 compositor.release()
                 // Headless / non-EGL fallback (e.g., Robolectric tests or unsupported GPU driver)
-                if (projection != null && localCaptureVirtualDisplay == null) {
-                    startLocalScreenFrameCapture(projection, width, height)
+                if (projection != null && !projectionStopped.get() && localCaptureImageReader == null) {
+                    startLocalScreenFrameCapture(projection, sharpW, sharpH)
                 }
                 startHardwareCanvasFallbackLoop(primarySurface)
             }
@@ -1605,11 +1635,16 @@ class StreamingForegroundService : Service() {
         }
     }
 
-    private fun createOrUpdateVirtualDisplay(projection: MediaProjection, width: Int, height: Int, surface: Surface?) {
+    private fun createOrUpdateVirtualDisplay(
+        projection: MediaProjection,
+        width: Int,
+        height: Int,
+        surface: Surface?
+    ): Boolean {
         val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
         val dpi = ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH)
         glCompositor?.updateSourceDimensions(sharpW, sharpH)
-        virtualDisplay = runCatching {
+        val updated = runCatching {
             streamingEngine.createOrUpdateVirtualDisplay(
                 projection = projection,
                 name = "ZroLiveCapture",
@@ -1625,12 +1660,15 @@ class StreamingForegroundService : Service() {
         }.onFailure { e ->
             Log.e(TAG, "createOrUpdateVirtualDisplay failed (${sharpW}x${sharpH}@${dpi}dpi): ${e.message}", e)
         }.getOrNull()
-        if (virtualDisplay != null) {
+        virtualDisplay = updated
+        if (updated != null) {
             Log.i(TAG, "VirtualDisplay active: ${sharpW}x${sharpH}@${dpi}dpi (surfaceValid=${surface?.isValid == true})")
             ZroStreamCoordinator.updateTelemetry {
                 it.copy(capturedWidth = sharpW, capturedHeight = sharpH, captureActive = true)
             }
+            return true
         }
+        return false
     }
 
     private fun resolveDensityDpi(): Int =
@@ -2021,6 +2059,26 @@ class StreamingForegroundService : Service() {
                         requestVideoKeyFrame()
                     }
                 }
+                // Zero-frame capture watchdog: nudge the single VirtualDisplay surface once if 0 OES frames arrived after 4s
+                if (tick == 4 &&
+                    !isPaused.get() &&
+                    !isPrivacyShieldActive.get() &&
+                    activeVideoSource != LiveVideoSource.REMOTE_SECOND_PHONE
+                ) {
+                    val comp = glCompositor
+                    val vd = virtualDisplay
+                    val vdSurf = comp?.virtualDisplaySurface
+                    if (comp != null && comp.oesFramesReceived == 0L) {
+                        Log.w(
+                            TAG,
+                            "Zero OES gameplay frames after 4s (vd=${vd != null}, surfaceValid=${vdSurf?.isValid == true}, projStopped=${projectionStopped.get()}). Re-binding surface."
+                        )
+                        if (vd != null && vdSurf != null && vdSurf.isValid) {
+                            runCatching { vd.surface = vdSurf }
+                        }
+                        requestVideoKeyFrame()
+                    }
+                }
 
                 // Auto-reconnect on transient RTMP socket drop
                 if (pub != null && !pub.isConnected && !isPaused.get()) {
@@ -2403,16 +2461,8 @@ class StreamingForegroundService : Service() {
                 }
             }, handler)
 
-            mirrorVirtualDisplay = projection.createVirtualDisplay(
-                "ZroDualMirrorDisplay",
-                mirrorW,
-                mirrorH,
-                resolveDensityDpi(),
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                reader.surface,
-                null,
-                handler
-            )
+            // Never call projection.createVirtualDisplay twice on Android 14+; reuse single VirtualDisplay via reader.surface
+            createOrUpdateVirtualDisplay(projection, mirrorW, mirrorH, reader.surface)
         }.onFailure { e ->
             Log.w(TAG, "Dual-phone mirror capture init skipped: ${e.message}")
             stopDualPhoneMirrorCapture()
@@ -2420,7 +2470,6 @@ class StreamingForegroundService : Service() {
     }
 
     private fun stopDualPhoneMirrorCapture() {
-        runCatching { mirrorVirtualDisplay?.release() }; mirrorVirtualDisplay = null
         runCatching { mirrorImageReader?.close() }; mirrorImageReader = null
         runCatching { mirrorHandlerThread?.quitSafely() }; mirrorHandlerThread = null
     }
@@ -2430,6 +2479,7 @@ class StreamingForegroundService : Service() {
         stopDualPhoneMirrorCapture()
         runCatching { virtualDisplay?.release() }; virtualDisplay = null
         runCatching { mediaProjection?.stop() }; mediaProjection = null
+        projectionStopped.set(true)
         ZroStreamCoordinator.updateLocalCapturedFrame(null)
         ZroStreamCoordinator.releaseCaptureLock()
     }
@@ -2478,6 +2528,7 @@ class StreamingForegroundService : Service() {
         runCatching { secondaryVideoEncoder?.stop() }; runCatching { secondaryVideoEncoder?.release() }; secondaryVideoEncoder = null
         runCatching { audioEncoder?.stop() }; runCatching { audioEncoder?.release() }; audioEncoder = null
         runCatching { mediaProjection?.stop() }; mediaProjection = null
+        projectionStopped.set(true)
 
         val wasCleanStop = error == null
         if (wasCleanStop) {

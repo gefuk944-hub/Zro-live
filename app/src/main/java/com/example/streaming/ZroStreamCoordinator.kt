@@ -188,8 +188,10 @@ object ZroStreamCoordinator {
     data class LivePreviewSurfaceTarget(
         val surface: Surface,
         val width: Int,
-        val height: Int
+        val height: Int,
+        val includeOverlays: Boolean = true
     )
+    val previewSurfaceLock = Any()
     val liveStudioPreviewTarget = AtomicReference<LivePreviewSurfaceTarget?>(null)
 
     /**
@@ -366,19 +368,38 @@ object ZroStreamCoordinator {
         }
     }
 
-    fun setLiveStudioPreviewSurface(surface: Surface?, width: Int, height: Int) {
-        if (surface == null || !surface.isValid || width <= 0 || height <= 0) {
-            liveStudioPreviewTarget.set(null)
-        } else {
-            liveStudioPreviewTarget.set(LivePreviewSurfaceTarget(surface, width, height))
+    fun setLiveStudioPreviewSurface(
+        surface: Surface?,
+        width: Int,
+        height: Int,
+        includeOverlays: Boolean = true
+    ) {
+        synchronized(previewSurfaceLock) {
+            if (surface == null || !surface.isValid || width <= 0 || height <= 0) {
+                liveStudioPreviewTarget.set(null)
+            } else {
+                liveStudioPreviewTarget.set(
+                    LivePreviewSurfaceTarget(
+                        surface = surface,
+                        width = width,
+                        height = height,
+                        includeOverlays = includeOverlays
+                    )
+                )
+            }
         }
     }
 
-    fun clearLiveStudioPreviewSurfaceIfMatches(surface: Surface?) {
+    fun clearLiveStudioPreviewSurfaceIfMatches(surface: Surface?, releaseAfterClear: Boolean = false) {
         if (surface == null) return
-        val current = liveStudioPreviewTarget.get()
-        if (current?.surface === surface) {
-            liveStudioPreviewTarget.compareAndSet(current, null)
+        synchronized(previewSurfaceLock) {
+            val current = liveStudioPreviewTarget.get()
+            if (current?.surface === surface) {
+                liveStudioPreviewTarget.compareAndSet(current, null)
+            }
+            if (releaseAfterClear) {
+                runCatching { surface.release() }
+            }
         }
     }
 

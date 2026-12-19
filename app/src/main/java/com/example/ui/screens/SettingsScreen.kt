@@ -418,61 +418,6 @@ fun SettingsScreen(
                                 )
                             }
                         }
-
-                        item(key = "settings_streaming_oauth_client") {
-                            val validationError = remember(settings.general.customWebClientId) {
-                                val raw = settings.general.customWebClientId.trim()
-                                if (raw.isBlank()) {
-                                    null
-                                } else {
-                                    com.example.auth.ZroGoogleAuthManager
-                                        .resolveWebClientId(context, raw)
-                                        .exceptionOrNull()
-                                        ?.localizedMessage
-                                }
-                            }
-                            GlassCard(modifier = Modifier.fillMaxWidth()) {
-                                SectionHeader(
-                                    title = "YouTube OAuth Web Client ID",
-                                    subtitle = "Uses default Web Application Client ID unless overridden below. Never enter an Android Client ID."
-                                )
-                                Spacer(modifier = Modifier.height(10.dp))
-                                OutlinedTextField(
-                                    value = settings.general.customWebClientId,
-                                    onValueChange = { value ->
-                                        onUpdateGeneral(settings.general.copy(customWebClientId = value))
-                                    },
-                                    label = { Text("Web Client ID (Optional Override)") },
-                                    placeholder = { Text("xxxxxx.apps.googleusercontent.com") },
-                                    isError = validationError != null,
-                                    singleLine = true,
-                                    supportingText = {
-                                        if (validationError != null) {
-                                            Text(validationError, color = ZroLiveRed)
-                                        } else if (settings.general.customWebClientId.isBlank()) {
-                                            Text("Blank = uses built-in Web Application Client ID from google-services.json")
-                                        } else {
-                                            Text("Custom Web Application Client ID active", color = ZroEmerald)
-                                        }
-                                    },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("settings_web_client_id_input")
-                                )
-                                if (settings.general.customWebClientId.isNotBlank()) {
-                                    Spacer(modifier = Modifier.height(6.dp))
-                                    OutlinedButton(
-                                        onClick = {
-                                            onUpdateGeneral(settings.general.copy(customWebClientId = ""))
-                                        },
-                                        shape = RoundedCornerShape(10.dp),
-                                        modifier = Modifier.testTag("settings_reset_web_client_id_btn")
-                                    ) {
-                                        Text("Reset to Default Web Client ID")
-                                    }
-                                }
-                            }
-                        }
                     }
 
                     SettingsCategory.AUDIO -> {

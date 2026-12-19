@@ -1310,6 +1310,56 @@ class ZroLiveUpgradeVerificationTest {
         assertTrue(loadedChat.transparentBackground)
         assertEquals(0x00000000L, loadedChat.backgroundColorHex)
     }
+
+    @Test
+    fun rebuiltCapturePipeline_singleVirtualDisplay_andQueueHeadroom_andPreviewLock() {
+        assertTrue(
+            "RTMP send queue headroom should be at least 60 frames",
+            com.example.streaming.RtmpPublisher.MAX_SEND_QUEUE_FRAMES >= 60
+        )
+
+        val st = android.graphics.SurfaceTexture(1)
+        val surf = android.view.Surface(st)
+        try {
+            com.example.streaming.ZroStreamCoordinator.setLiveStudioPreviewSurface(
+                surface = surf,
+                width = 1280,
+                height = 720,
+                includeOverlays = true
+            )
+            val target = com.example.streaming.ZroStreamCoordinator.liveStudioPreviewTarget.get()
+            assertNotNull(target)
+            assertEquals(true, target?.includeOverlays)
+            assertEquals(1280, target?.width)
+            assertEquals(720, target?.height)
+
+            com.example.streaming.ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(surf, releaseAfterClear = false)
+            assertNull(com.example.streaming.ZroStreamCoordinator.liveStudioPreviewTarget.get())
+        } finally {
+            surf.release()
+            st.release()
+        }
+
+        // Source-level contract checks (runs from app module dir in Gradle unit tests)
+        val candidates = listOf(File("src/main/java/com/example"), File("app/src/main/java/com/example"))
+        val srcRoot = candidates.firstOrNull { it.exists() } ?: return
+
+        val svcSrc = File(srcRoot, "streaming/StreamingForegroundService.kt").readText()
+        assertFalse("Duplicate localCaptureVirtualDisplay must not exist", svcSrc.contains("localCaptureVirtualDisplay"))
+        assertFalse("Duplicate mirrorVirtualDisplay must not exist", svcSrc.contains("mirrorVirtualDisplay"))
+        assertTrue("Service must track projectionStopped state", svcSrc.contains("projectionStopped"))
+        assertTrue("Service must keep GL preview/drain running when congested", svcSrc.contains("submitToEncoder = !congested"))
+
+        val glSrc = File(srcRoot, "streaming/GlLiveStreamCompositor.kt").readText()
+        assertTrue("Compositor must unify rendering via renderSceneContent", glSrc.contains("private fun renderSceneContent("))
+        assertTrue("Compositor must expose oesFramesReceived counter", glSrc.contains("val oesFramesReceived: Long"))
+
+        val settingsSrc = File(srcRoot, "ui/screens/SettingsScreen.kt").readText()
+        assertFalse("Web Client ID UI card must be removed from Settings -> Streaming", settingsSrc.contains("settings_streaming_oauth_client"))
+        assertFalse("Web Client ID text field must be removed from Settings -> Streaming", settingsSrc.contains("settings_web_client_id_input"))
+
+        val liveStudioSrc = File(srcRoot, "ui/screens/LiveStudioScreen.kt").readText()
+        assertTrue("Broadcast tab must be declared", liveStudioSrc.contains("BROADCAST(\"Broadcast\")"))
+        assertTrue("Broadcast tab must use accessible 48dp min height", liveStudioSrc.contains(".heightIn(min = 48.dp)"))
+    }
 }
-
-

@@ -35,6 +35,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure GPU Zero-Copy OpenGL ES 2.0 Live Broadcast Compositor.
@@ -321,10 +322,20 @@ class GlLiveStreamCompositor(
     private val frameAvailable = AtomicBoolean(false)
     private val initialized = AtomicBoolean(false)
     private val hasReceivedOesFrame = AtomicBoolean(false)
+    private val receivedOesFrameCount = AtomicLong(0L)
+    @Volatile private var lastOesTimestampNsValue = 0L
+    private val pendingBufferResize = AtomicBoolean(false)
     private var lastOesPollElapsedMs = 0L
     private var lastOesErrorLogMs = 0L
+    private var lastGlErrorLogMs = 0L
     private val sourceWidth = AtomicInteger(outputWidth)
     private val sourceHeight = AtomicInteger(outputHeight)
+
+    val oesFramesReceived: Long
+        get() = receivedOesFrameCount.get()
+
+    val lastOesTimestampNs: Long
+        get() = lastOesTimestampNsValue
 
     // Pre-allocated zero-GC buffers & matrices used inside onDrawFrame()
     private val vertexBuffer: FloatBuffer = ByteBuffer.allocateDirect(QUAD_VERTICES.size * 4)
@@ -367,7 +378,7 @@ class GlLiveStreamCompositor(
             if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
             eglDisplay = display
 
-            val attribList = intArrayOf(
+            val attribRgba = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
@@ -376,11 +387,24 @@ class GlLiveStreamCompositor(
                 EGL_RECORDABLE_ANDROID, 1,
                 EGL14.EGL_NONE
             )
+            val attribRgb = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
             val configs = arrayOfNulls<EGLConfig>(1)
             val numConfigs = IntArray(1)
-            if (!EGL14.eglChooseConfig(display, attribList, 0, configs, 0, 1, numConfigs, 0) ||
-                numConfigs[0] <= 0 || configs[0] == null
-            ) {
+            val choseRgba = EGL14.eglChooseConfig(display, attribRgba, 0, configs, 0, 1, numConfigs, 0) &&
+                numConfigs[0] > 0 && configs[0] != null
+            val choseConfig = choseRgba || (
+                EGL14.eglChooseConfig(display, attribRgb, 0, configs, 0, 1, numConfigs, 0) &&
+                    numConfigs[0] > 0 && configs[0] != null
+                )
+            if (!choseConfig) {
+                Log.e(TAG, "eglChooseConfig failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
                 release()
                 return false
             }
@@ -393,6 +417,7 @@ class GlLiveStreamCompositor(
             )
             val ctx = EGL14.eglCreateContext(display, config, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
             if (ctx == null || ctx == EGL14.EGL_NO_CONTEXT) {
+                Log.e(TAG, "eglCreateContext failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
                 release()
                 return false
             }
@@ -401,12 +426,14 @@ class GlLiveStreamCompositor(
             val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
             val surf = EGL14.eglCreateWindowSurface(display, config, encoderInputSurface, surfaceAttribs, 0)
             if (surf == null || surf == EGL14.EGL_NO_SURFACE) {
+                Log.e(TAG, "eglCreateWindowSurface(encoder) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
                 release()
                 return false
             }
             eglSurface = surf
 
             if (!EGL14.eglMakeCurrent(display, surf, surf, ctx)) {
+                Log.e(TAG, "eglMakeCurrent(encoder) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
                 release()
                 return false
             }
@@ -449,9 +476,9 @@ class GlLiveStreamCompositor(
                 overlaySlots.add(OverlayTextureSlot(id))
             }
 
-            // Create SurfaceTexture + Surface for VirtualDisplay
+            // Create SurfaceTexture + Surface for VirtualDisplay on this exact GL/EGL thread
             val st = SurfaceTexture(oesTextureId).apply {
-                setDefaultBufferSize(outputWidth, outputHeight)
+                setDefaultBufferSize(outputWidth.coerceAtLeast(16), outputHeight.coerceAtLeast(16))
                 setOnFrameAvailableListener({
                     frameAvailable.set(true)
                 }, callbackHandler)
@@ -459,11 +486,18 @@ class GlLiveStreamCompositor(
             surfaceTexture = st
             inputVirtualSurface = Surface(st)
             setIdentity(stMatrix)
+            pendingBufferResize.set(false)
 
             GLES20.glViewport(0, 0, outputWidth, outputHeight)
             GLES20.glDisable(GLES20.GL_DEPTH_TEST)
             GLES20.glEnable(GLES20.GL_BLEND)
             GLES20.glBlendFunc(GLES20.GL_SRC_ALPHA, GLES20.GL_ONE_MINUS_SRC_ALPHA)
+
+            val initGlErr = GLES20.glGetError()
+            if (initGlErr != GLES20.GL_NO_ERROR) {
+                Log.w(TAG, "GL init warning (err=0x${Integer.toHexString(initGlErr)})")
+            }
+            Log.i(TAG, "GL compositor ready: ${outputWidth}x${outputHeight} oesTex=$oesTextureId vdSurfaceValid=${inputVirtualSurface?.isValid == true}")
 
             initialized.set(true)
             true
@@ -478,11 +512,17 @@ class GlLiveStreamCompositor(
         floatingPreviewLastCaptureMs = 0L
     }
 
+    /**
+     * Thread-safe source dimension update. Applies `SurfaceTexture.setDefaultBufferSize` strictly
+     * on the owning GL/EGL thread during the next [onDrawFrame] tick.
+     */
     fun updateSourceDimensions(width: Int, height: Int) {
         if (width > 0 && height > 0) {
-            sourceWidth.set(width)
-            sourceHeight.set(height)
-            runCatching { surfaceTexture?.setDefaultBufferSize(width, height) }
+            val prevW = sourceWidth.getAndSet(width)
+            val prevH = sourceHeight.getAndSet(height)
+            if (prevW != width || prevH != height) {
+                pendingBufferResize.set(true)
+            }
         }
     }
 
@@ -670,51 +710,23 @@ class GlLiveStreamCompositor(
     }
 
     /**
-     * Zero-allocation per-frame GPU composite + monotonic presentation timestamp submit.
-     * Must be invoked on the same GL thread that called [initialize].
+     * Single unified scene renderer used identically by all 3 outputs:
+     *   1. Hardware `MediaCodec` encoder `Surface` (`eglSurface`)
+     *   2. In-app `Live Studio Preview` `TextureView` (`previewEglSurface`)
+     *   3. Floating `Preview` window FBO (`floatingThumbFboId`)
+     *
+     * Always draws Gameplay Capture FIRST (full opacity base layer, aspect-locked crop) behind overlays.
      */
-    fun onDrawFrame(
-        presentationTimeNs: Long,
+    private fun renderSceneContent(
+        targetWidth: Int,
+        targetHeight: Int,
         workspace: StudioWorkspaceState,
         privacyShieldActive: Boolean,
-        remoteGameplayBitmap: Bitmap? = null
-    ): Boolean {
-        if (!initialized.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return false
-        frameCounter++
-        drainPendingEvictions()
-
-        val nowElapsedMs = SystemClock.elapsedRealtime()
-        if (EGL14.eglGetCurrentContext() != eglContext || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != eglSurface) {
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
-                Log.w(TAG, "Failed to restore encoder EGL context (err=0x${Integer.toHexString(EGL14.eglGetError())})")
-                return false
-            }
-        }
-
-        val shouldPullOes = frameAvailable.getAndSet(false) ||
-            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 120L)
-        if (shouldPullOes) {
-            lastOesPollElapsedMs = nowElapsedMs
-            val st = surfaceTexture
-            if (st != null) {
-                try {
-                    GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-                    GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
-                    st.updateTexImage()
-                    st.getTransformMatrix(stMatrix)
-                    if (st.timestamp > 0L) {
-                        hasReceivedOesFrame.set(true)
-                    }
-                } catch (t: Throwable) {
-                    if ((nowElapsedMs - lastOesErrorLogMs) >= 3_000L) {
-                        lastOesErrorLogMs = nowElapsedMs
-                        Log.w(TAG, "SurfaceTexture.updateTexImage failed: ${t.message}")
-                    }
-                }
-            }
-        }
-
-        GLES20.glViewport(0, 0, outputWidth, outputHeight)
+        remoteGameplayBitmap: Bitmap?,
+        nowElapsedMs: Long,
+        bypassSharpen: Boolean = false
+    ) {
+        GLES20.glViewport(0, 0, targetWidth.coerceAtLeast(1), targetHeight.coerceAtLeast(1))
         GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
@@ -740,182 +752,268 @@ class GlLiveStreamCompositor(
                     spill = 0.2f
                 )
             }
-            if (ZroStreamCoordinator.floatingPreviewActive.value &&
-                (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
-            ) {
-                floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail(privacyShieldActive = true)
-            }
-            val submitted = submitFrame(presentationTimeNs)
-            renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
-            return submitted
+            return
         }
 
         // 2. Non-Gameplay Scenes (Screen 2 • Start, Screen 3 • BRB, Screen 4 • End) or BRB mode:
-        //    Render live OES Screen Capture if visible & not BRB, then composite saved scene layers & WebView overlays!
         if (workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE || workspace.brbActive) {
             val sceneLayers = workspace.activeScene.layers
             if (!workspace.brbActive) {
                 for (i in 0 until sceneLayers.size) {
                     val layer = sceneLayers[i]
                     if (layer.visible && layer.type == LayerSourceType.GAMEPLAY_SCREEN) {
-                        drawGameplayLayer(layer, remoteGameplayBitmap)
+                        drawGameplayLayer(layer, remoteGameplayBitmap, targetWidth, targetHeight, bypassSharpen)
                     }
                 }
             }
             drawFullSceneViaCanvas(workspace, remoteGameplayBitmap, nowElapsedMs)
-            // Also draw any live WebView overlays placed on Screen 2/3/4
             for (i in 0 until sceneLayers.size) {
                 val layer = sceneLayers[i]
                 if (layer.visible && layer.type == LayerSourceType.BROWSER_WEB) {
                     drawOverlayLayer(layer, nowElapsedMs)
                 }
             }
-            if (ZroStreamCoordinator.floatingPreviewActive.value &&
-                (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
-            ) {
-                floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail(privacyShieldActive = false, workspace = workspace)
-            }
-            val submitted = submitFrame(presentationTimeNs)
-            renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
-            return submitted
+            return
         }
 
         val activeScene = workspace.activeScene
         val layers = activeScene.layers
         var drewGameplay = false
 
-        // 3. Screen 1 Gameplay base layer (pure zero-copy OES or 2nd-phone mirrored frame)
+        // 3. ALWAYS draw Gameplay Capture base layer FIRST behind overlays (full opacity, aspect-locked)
         for (i in 0 until layers.size) {
             val layer = layers[i]
             if (!layer.visible || layer.type != LayerSourceType.GAMEPLAY_SCREEN) continue
             drewGameplay = true
-            drawGameplayLayer(layer, remoteGameplayBitmap)
+            drawGameplayLayer(layer, remoteGameplayBitmap, targetWidth, targetHeight, bypassSharpen)
         }
-        if (!drewGameplay) {
-            val hasFullBg = hasVisibleFullBackground(layers)
-            if (!hasFullBg) {
-                computeAspectLockMatrix(
-                    srcWidth = sourceWidth.get(),
-                    srcHeight = sourceHeight.get(),
-                    dstWidth = outputWidth,
-                    dstHeight = outputHeight,
-                    fillMode = lockLandscape16x9,
-                    outMatrix = mvpMatrix
-                )
-                drawOesQuad(
-                    mvp = mvpMatrix,
-                    texMat = stMatrix,
-                    cropLeft = 0f,
-                    cropTop = 0f,
-                    cropRight = 0f,
-                    cropBottom = 0f,
-                    alpha = 1f
-                )
-            }
+        if (!drewGameplay && !hasVisibleFullBackground(layers)) {
+            computeAspectLockMatrix(
+                srcWidth = sourceWidth.get(),
+                srcHeight = sourceHeight.get(),
+                dstWidth = targetWidth,
+                dstHeight = targetHeight,
+                fillMode = lockLandscape16x9,
+                outMatrix = mvpMatrix
+            )
+            drawOesQuad(
+                mvp = mvpMatrix,
+                texMat = stMatrix,
+                cropLeft = 0f,
+                cropTop = 0f,
+                cropRight = 0f,
+                cropBottom = 0f,
+                alpha = 1f,
+                forceBypassSharpen = bypassSharpen
+            )
         }
 
-        // 4. Render Screen 1 GPU Overlays (static PNG/image uploaded on change; WebView throttled to 10–15 FPS)
+        // 4. GPU Overlays (static PNG/image uploaded on change; WebView throttled to 10–15 FPS)
         for (i in 0 until layers.size) {
             val layer = layers[i]
-            if (!layer.visible) continue
-            if (layer.type == LayerSourceType.GAMEPLAY_SCREEN) continue
+            if (!layer.visible || layer.type == LayerSourceType.GAMEPLAY_SCREEN) continue
             drawOverlayLayer(layer, nowElapsedMs)
         }
 
-        // 5. Composite any Screen 1 vector/text/chat/counter/banner widget overlays on top
+        // 5. Screen 1 vector/text/chat/banner widget overlays on top
         drawScreen1CanvasWidgetsIfNeeded(workspace, nowElapsedMs)
+    }
 
-        // 6. Optional lightweight 4 FPS thumbnail ONLY when Floating Icon Live Preview panel is open
-            if (ZroStreamCoordinator.floatingPreviewActive.value &&
-                (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
-            ) {
-                floatingPreviewLastCaptureMs = nowElapsedMs
-                captureFloatingPreviewThumbnail(privacyShieldActive = false, workspace = workspace)
+    /**
+     * Zero-allocation per-frame GPU composite + monotonic presentation timestamp submit.
+     * Must be invoked on the same GL thread that called [initialize].
+     * When [submitToEncoder] is `false` (e.g. RTMP queue congestion), SurfaceTexture drain,
+     * in-app preview, and floating preview continue smoothly without stalling SurfaceFlinger.
+     */
+    fun onDrawFrame(
+        presentationTimeNs: Long,
+        workspace: StudioWorkspaceState,
+        privacyShieldActive: Boolean,
+        remoteGameplayBitmap: Bitmap? = null,
+        submitToEncoder: Boolean = true
+    ): Boolean {
+        if (!initialized.get() || eglDisplay == EGL14.EGL_NO_DISPLAY) return false
+        frameCounter++
+        drainPendingEvictions()
+
+        val nowElapsedMs = SystemClock.elapsedRealtime()
+        if (EGL14.eglGetCurrentContext() != eglContext || EGL14.eglGetCurrentSurface(EGL14.EGL_DRAW) != eglSurface) {
+            if (!EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)) {
+                Log.w(TAG, "Failed to restore encoder EGL context (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+                return false
             }
+        }
 
-        val submitted = submitFrame(presentationTimeNs)
-        renderToInAppPreviewSurfaceIfAttached(nowElapsedMs)
+        // Apply any queued source buffer resize strictly on this owning GL/EGL thread
+        val st = surfaceTexture
+        if (st != null && pendingBufferResize.getAndSet(false)) {
+            val sw = sourceWidth.get().coerceAtLeast(16)
+            val sh = sourceHeight.get().coerceAtLeast(16)
+            runCatching { st.setDefaultBufferSize(sw, sh) }
+                .onFailure { Log.w(TAG, "setDefaultBufferSize(${sw}x${sh}) failed: ${it.message}") }
+        }
+
+        // Always drain SurfaceTexture on the exact GL/EGL thread where oesTextureId was created
+        val shouldPullOes = frameAvailable.getAndSet(false) ||
+            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 80L)
+        if (shouldPullOes && st != null) {
+            lastOesPollElapsedMs = nowElapsedMs
+            try {
+                GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+                st.updateTexImage()
+                st.getTransformMatrix(stMatrix)
+                val ts = st.timestamp
+                if (ts > 0L) {
+                    lastOesTimestampNsValue = ts
+                    if (hasReceivedOesFrame.compareAndSet(false, true)) {
+                        Log.i(TAG, "First live OES gameplay frame received (ts=$ts, src=${sourceWidth.get()}x${sourceHeight.get()})")
+                    }
+                    receivedOesFrameCount.incrementAndGet()
+                }
+            } catch (t: Throwable) {
+                if ((nowElapsedMs - lastOesErrorLogMs) >= 3_000L) {
+                    lastOesErrorLogMs = nowElapsedMs
+                    Log.w(TAG, "SurfaceTexture.updateTexImage failed: ${t.message}")
+                }
+            }
+        }
+
+        var submitted = false
+        if (submitToEncoder) {
+            renderSceneContent(
+                targetWidth = outputWidth,
+                targetHeight = outputHeight,
+                workspace = workspace,
+                privacyShieldActive = privacyShieldActive,
+                remoteGameplayBitmap = remoteGameplayBitmap,
+                nowElapsedMs = nowElapsedMs,
+                bypassSharpen = false
+            )
+            val glErr = GLES20.glGetError()
+            if (glErr != GLES20.GL_NO_ERROR && (nowElapsedMs - lastGlErrorLogMs) >= 3_000L) {
+                lastGlErrorLogMs = nowElapsedMs
+                Log.w(TAG, "GL render error (err=0x${Integer.toHexString(glErr)})")
+            }
+            submitted = submitFrame(presentationTimeNs)
+        }
+
+        // Floating Preview FBO (~4 FPS when open) — exact same composited scene!
+        if (ZroStreamCoordinator.floatingPreviewActive.value &&
+            (nowElapsedMs - floatingPreviewLastCaptureMs) >= 250L
+        ) {
+            floatingPreviewLastCaptureMs = nowElapsedMs
+            captureFloatingPreviewThumbnail(
+                privacyShieldActive = privacyShieldActive,
+                workspace = workspace,
+                remoteGameplayBitmap = remoteGameplayBitmap,
+                nowElapsedMs = nowElapsedMs
+            )
+        }
+
+        // In-App Live Studio Preview TextureView (up to 30 FPS) — exact same composited scene!
+        renderToInAppPreviewSurfaceIfAttached(
+            workspace = workspace,
+            privacyShieldActive = privacyShieldActive,
+            remoteGameplayBitmap = remoteGameplayBitmap,
+            nowElapsedMs = nowElapsedMs
+        )
         return submitted
     }
 
     /**
      * Zero-copy shared OpenGL ES rendering directly to the in-app `Live Studio Preview` TextureView
      * Surface (throttled cleanly to 30 FPS or 15 FPS when thermal-throttled, with zero Bitmap allocs).
-     * Automatically releases the secondary EGLSurface when detached (0ms GPU cost while gaming).
+     * Renders the exact same composited frame (Gameplay + overlays) when `target.includeOverlays` is true.
      */
-    private fun renderToInAppPreviewSurfaceIfAttached(nowElapsedMs: Long) {
-        val target = ZroStreamCoordinator.liveStudioPreviewTarget.get()
-        if (target == null || !target.surface.isValid) {
-            destroyPreviewEglSurface()
-            return
-        }
-        // Keep touch scrolling locked smooth by skipping in-app preview redraws while scrolling;
-        // RTMP MediaCodec encoding is completely unaffected and keeps running at full FPS.
-        if (ZroStreamCoordinator.uiScrollInProgress.get()) {
-            return
-        }
+    private fun renderToInAppPreviewSurfaceIfAttached(
+        workspace: StudioWorkspaceState,
+        privacyShieldActive: Boolean,
+        remoteGameplayBitmap: Bitmap?,
+        nowElapsedMs: Long
+    ) {
+        if (ZroStreamCoordinator.uiScrollInProgress.get()) return
         val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 66L else IN_APP_PREVIEW_MIN_INTERVAL_MS
-        if ((nowElapsedMs - previewLastSwapMs) < minIntervalMs) {
-            return
-        }
+        if ((nowElapsedMs - previewLastSwapMs) < minIntervalMs) return
         val cfg = eglConfig ?: return
-        runCatching {
-            if (boundPreviewSurface !== target.surface || previewEglSurface == EGL14.EGL_NO_SURFACE) {
-                destroyPreviewEglSurface()
-                val created = EGL14.eglCreateWindowSurface(
-                    eglDisplay,
-                    cfg,
-                    target.surface,
-                    intArrayOf(EGL14.EGL_NONE),
-                    0
-                )
-                if (created == null || created == EGL14.EGL_NO_SURFACE) {
-                    return
-                }
-                previewEglSurface = created
-                boundPreviewSurface = target.surface
-            }
 
-            if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
-                val pw = target.width.coerceAtLeast(1)
-                val ph = target.height.coerceAtLeast(1)
-                GLES20.glViewport(0, 0, pw, ph)
-                GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
-                GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-                computeAspectLockMatrix(
-                    srcWidth = sourceWidth.get(),
-                    srcHeight = sourceHeight.get(),
-                    dstWidth = pw,
-                    dstHeight = ph,
-                    fillMode = false,
-                    outMatrix = mvpMatrix
-                )
-                drawOesQuad(
-                    mvp = mvpMatrix,
-                    texMat = stMatrix,
-                    cropLeft = 0f,
-                    cropTop = 0f,
-                    cropRight = 0f,
-                    cropBottom = 0f,
-                    alpha = 1f
-                )
-                val swapped = EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
-                if (!swapped) {
-                    Log.w(TAG, "Preview eglSwapBuffers failed (err=0x${Integer.toHexString(EGL14.eglGetError())}); recreating surface")
+        synchronized(ZroStreamCoordinator.previewSurfaceLock) {
+            val target = ZroStreamCoordinator.liveStudioPreviewTarget.get()
+            if (target == null || !target.surface.isValid) {
+                destroyPreviewEglSurface()
+                return
+            }
+            try {
+                if (boundPreviewSurface !== target.surface || previewEglSurface == EGL14.EGL_NO_SURFACE) {
                     destroyPreviewEglSurface()
-                } else {
-                    previewLastSwapMs = nowElapsedMs
+                    val created = EGL14.eglCreateWindowSurface(
+                        eglDisplay,
+                        cfg,
+                        target.surface,
+                        intArrayOf(EGL14.EGL_NONE),
+                        0
+                    )
+                    if (created == null || created == EGL14.EGL_NO_SURFACE) {
+                        return
+                    }
+                    previewEglSurface = created
+                    boundPreviewSurface = target.surface
+                }
+
+                if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
+                    val pw = target.width.coerceAtLeast(1)
+                    val ph = target.height.coerceAtLeast(1)
+                    if (target.includeOverlays) {
+                        renderSceneContent(
+                            targetWidth = pw,
+                            targetHeight = ph,
+                            workspace = workspace,
+                            privacyShieldActive = privacyShieldActive,
+                            remoteGameplayBitmap = remoteGameplayBitmap,
+                            nowElapsedMs = nowElapsedMs,
+                            bypassSharpen = true
+                        )
+                    } else {
+                        GLES20.glViewport(0, 0, pw, ph)
+                        GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
+                        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+                        computeAspectLockMatrix(
+                            srcWidth = sourceWidth.get(),
+                            srcHeight = sourceHeight.get(),
+                            dstWidth = pw,
+                            dstHeight = ph,
+                            fillMode = false,
+                            outMatrix = mvpMatrix
+                        )
+                        drawOesQuad(
+                            mvp = mvpMatrix,
+                            texMat = stMatrix,
+                            cropLeft = 0f,
+                            cropTop = 0f,
+                            cropRight = 0f,
+                            cropBottom = 0f,
+                            alpha = 1f,
+                            forceBypassSharpen = true
+                        )
+                    }
+                    val swapped = EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+                    if (!swapped) {
+                        Log.w(TAG, "Preview eglSwapBuffers failed (err=0x${Integer.toHexString(EGL14.eglGetError())}); recreating surface")
+                        destroyPreviewEglSurface()
+                    } else {
+                        previewLastSwapMs = nowElapsedMs
+                    }
+                }
+            } catch (t: Throwable) {
+                Log.w(TAG, "Preview render error: ${t.message}")
+                destroyPreviewEglSurface()
+            } finally {
+                // Always restore primary MediaCodec encoder EGLSurface before returning
+                runCatching {
+                    EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+                    GLES20.glViewport(0, 0, outputWidth, outputHeight)
                 }
             }
-        }.onFailure {
-            destroyPreviewEglSurface()
-        }
-        // Always restore primary MediaCodec encoder EGLSurface before returning
-        runCatching {
-            EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-            GLES20.glViewport(0, 0, outputWidth, outputHeight)
         }
     }
 
@@ -986,64 +1084,32 @@ class GlLiveStreamCompositor(
 
     /**
      * Captures a tiny 320x180 (230 KB) GPU-downscaled preview thumbnail via a dedicated FBO,
-     * completely eliminating 4K/1080p full-framebuffer glReadPixels stalls & 33 MB allocations.
+     * rendering the exact same composited scene (Gameplay + GPU overlays + canvas widgets)
+     * as the live H.264 encoder and in-app preview.
      */
     private fun captureFloatingPreviewThumbnail(
         privacyShieldActive: Boolean,
-        workspace: StudioWorkspaceState? = null
+        workspace: StudioWorkspaceState,
+        remoteGameplayBitmap: Bitmap?,
+        nowElapsedMs: Long
     ) {
         val w = outputWidth
         val h = outputHeight
         if (w <= 0 || h <= 0) return
         val thumbW = if (w >= h) 320 else 180
         val thumbH = if (w >= h) 180 else 320
-        runCatching {
+        try {
             if (!ensureFloatingThumbFbo(thumbW, thumbH)) return
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, floatingThumbFboId)
-            GLES20.glViewport(0, 0, thumbW, thumbH)
-            GLES20.glClearColor(0.039f, 0.055f, 0.086f, 1.0f)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-
-            if (privacyShieldActive && statusCardUploaded) {
-                draw2DQuad(
-                    textureId = statusCardTextureId,
-                    mvp = identityMatrix,
-                    cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
-                    alpha = 1f, chromaEnabled = false, isLumaKey = false,
-                    keyR = 0f, keyG = 1f, keyB = 0f,
-                    similarity = 0.35f, smoothness = 0.1f, spill = 0.2f
-                )
-            } else {
-                val showStaticSceneOnly = workspace != null &&
-                    (workspace.brbActive || workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE)
-                if (!showStaticSceneOnly) {
-                    computeAspectLockMatrix(
-                        srcWidth = sourceWidth.get(),
-                        srcHeight = sourceHeight.get(),
-                        dstWidth = thumbW,
-                        dstHeight = thumbH,
-                        fillMode = lockLandscape16x9,
-                        outMatrix = mvpMatrix
-                    )
-                    drawOesQuad(
-                        mvp = mvpMatrix,
-                        texMat = stMatrix,
-                        cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
-                        alpha = 1f,
-                        forceBypassSharpen = true
-                    )
-                }
-                if (sceneCanvasUploaded && (showStaticSceneOnly || workspace != null)) {
-                    draw2DQuad(
-                        textureId = sceneCanvasTextureId,
-                        mvp = identityMatrix,
-                        cropLeft = 0f, cropTop = 0f, cropRight = 0f, cropBottom = 0f,
-                        alpha = 1f, chromaEnabled = false, isLumaKey = false,
-                        keyR = 0f, keyG = 1f, keyB = 0f,
-                        similarity = 0.35f, smoothness = 0.1f, spill = 0.2f
-                    )
-                }
-            }
+            renderSceneContent(
+                targetWidth = thumbW,
+                targetHeight = thumbH,
+                workspace = workspace,
+                privacyShieldActive = privacyShieldActive,
+                remoteGameplayBitmap = remoteGameplayBitmap,
+                nowElapsedMs = nowElapsedMs,
+                bypassSharpen = true
+            )
 
             val byteCount = thumbW * thumbH * 4
             var buf = floatingPreviewReadBuf
@@ -1078,7 +1144,9 @@ class GlLiveStreamCompositor(
             canvas.drawBitmap(rawBmp, floatingThumbMatrix, null)
             floatingThumbIdx = nextIdx
             ZroStreamCoordinator.updateLocalCapturedFrame(thumb)
-        }.also {
+        } catch (t: Throwable) {
+            Log.w(TAG, "Floating preview capture warning: ${t.message}")
+        } finally {
             runCatching {
                 GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
                 GLES20.glViewport(0, 0, outputWidth, outputHeight)
@@ -1098,7 +1166,13 @@ class GlLiveStreamCompositor(
         return false
     }
 
-    private fun drawGameplayLayer(layer: SceneLayer, remoteGameplayBitmap: Bitmap?) {
+    private fun drawGameplayLayer(
+        layer: SceneLayer,
+        remoteGameplayBitmap: Bitmap?,
+        dstWidth: Int = outputWidth,
+        dstHeight: Int = outputHeight,
+        forceBypassSharpen: Boolean = false
+    ) {
         val fillMode = layer.scaleMode != LayerScaleMode.FIT
         val cropL = layer.cropLeft.coerceIn(0f, 0.9f)
         val cropT = layer.cropTop.coerceIn(0f, 0.9f)
@@ -1114,8 +1188,8 @@ class GlLiveStreamCompositor(
             computeAspectLockMatrix(
                 srcWidth = remoteGameplayBitmap.width,
                 srcHeight = remoteGameplayBitmap.height,
-                dstWidth = outputWidth,
-                dstHeight = outputHeight,
+                dstWidth = dstWidth,
+                dstHeight = dstHeight,
                 fillMode = fillMode,
                 outMatrix = mvpMatrix
             )
@@ -1143,8 +1217,8 @@ class GlLiveStreamCompositor(
         computeAspectLockMatrix(
             srcWidth = sourceWidth.get(),
             srcHeight = sourceHeight.get(),
-            dstWidth = outputWidth,
-            dstHeight = outputHeight,
+            dstWidth = dstWidth,
+            dstHeight = dstHeight,
             fillMode = fillMode,
             outMatrix = mvpMatrix
         )
@@ -1156,7 +1230,8 @@ class GlLiveStreamCompositor(
             cropTop = cropT,
             cropRight = cropR,
             cropBottom = cropB,
-            alpha = layer.opacity.coerceIn(0f, 1f)
+            alpha = layer.opacity.coerceIn(0f, 1f),
+            forceBypassSharpen = forceBypassSharpen
         )
     }
 
@@ -1510,6 +1585,9 @@ class GlLiveStreamCompositor(
     fun release() {
         initialized.set(false)
         hasReceivedOesFrame.set(false)
+        receivedOesFrameCount.set(0L)
+        lastOesTimestampNsValue = 0L
+        pendingBufferResize.set(false)
         frameAvailable.set(false)
         runCatching { inputVirtualSurface?.release() }
         inputVirtualSurface = null

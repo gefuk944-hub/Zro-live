@@ -240,8 +240,26 @@ fun StudioCanvasPreview(
                 val canvasWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
                 val canvasHeightPx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
 
+                val isPhone2Preview = dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
+                val isDualConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
+                val isAutoSoloLocal = liveStreamTelemetry.activeVideoSource == LiveVideoSource.LOCAL_FULL_SCREEN && liveStreamTelemetry.state.isActive
+                val showUnifiedGlCompositedPreview = !interactive &&
+                    liveStreamTelemetry.state.isActive &&
+                    (!isPhone2Preview || (!isDualConnected && isAutoSoloLocal)) &&
+                    mirroredFrame == null &&
+                    !workspace.brbActive &&
+                    !scene.layers.any { it.visible && it.type == LayerSourceType.GAMEPLAY_SCREEN && it.graphicAdjustment.chromaKey.enabled }
+
                 val sortedLayers = scene.layers.sortedBy { it.zIndex }
-                sortedLayers.forEach { layer ->
+                if (showUnifiedGlCompositedPreview) {
+                    // Exact same composited frame (Gameplay Capture first + all GPU/widget overlays) as YouTube Live & Floating Preview
+                    LiveGlCapturePreviewSurface(
+                        includeOverlays = true,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .testTag("live_gl_capture_preview_surface")
+                    )
+                } else sortedLayers.forEach { layer ->
                     val isGameplayOrBg = layer.type == LayerSourceType.GAMEPLAY_SCREEN ||
                         layer.type == LayerSourceType.BACKGROUND ||
                         layer.type == LayerSourceType.BRB_BANNER ||
@@ -996,6 +1014,7 @@ private fun LayerContentVisual(
 
                 if (useZeroCopyGlPreview) {
                     LiveGlCapturePreviewSurface(
+                        includeOverlays = false,
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("live_gl_capture_preview_surface")
@@ -1929,16 +1948,17 @@ fun FullScreen16x9PreviewDialog(
  */
 @Composable
 private fun LiveGlCapturePreviewSurface(
+    includeOverlays: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val activeSurfaceHolder = remember { arrayOfNulls<Surface>(1) }
+    val latestIncludeOverlays by rememberUpdatedState(includeOverlays)
 
     DisposableEffect(Unit) {
         onDispose {
             val prev = activeSurfaceHolder[0]
             activeSurfaceHolder[0] = null
-            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
-            runCatching { prev?.release() }
+            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
         }
     }
 
@@ -1953,25 +1973,33 @@ private fun LiveGlCapturePreviewSurface(
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                             val prev = activeSurfaceHolder[0]
-                            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
-                            runCatching { prev?.release() }
+                            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
                             val surface = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
                             activeSurfaceHolder[0] = surface
-                            ZroStreamCoordinator.setLiveStudioPreviewSurface(surface, width, height)
+                            ZroStreamCoordinator.setLiveStudioPreviewSurface(
+                                surface = surface,
+                                width = width,
+                                height = height,
+                                includeOverlays = latestIncludeOverlays
+                            )
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
                             val surface = activeSurfaceHolder[0]
                             if (surface != null && surface.isValid) {
-                                ZroStreamCoordinator.setLiveStudioPreviewSurface(surface, width, height)
+                                ZroStreamCoordinator.setLiveStudioPreviewSurface(
+                                    surface = surface,
+                                    width = width,
+                                    height = height,
+                                    includeOverlays = latestIncludeOverlays
+                                )
                             }
                         }
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                             val prev = activeSurfaceHolder[0]
                             activeSurfaceHolder[0] = null
-                            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev)
-                            runCatching { prev?.release() }
+                            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
                             return true
                         }
 

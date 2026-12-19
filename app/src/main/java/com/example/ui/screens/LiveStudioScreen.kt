@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -240,10 +241,10 @@ fun LiveStudioScreen(
                 LiveStudioTab.entries.forEach { tab ->
                     val active = tab == selectedTab
                     Surface(
+                        onClick = { onSelectTab(tab) },
                         modifier = Modifier
                             .weight(1f)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onSelectTab(tab) }
+                            .heightIn(min = 48.dp)
                             .testTag("studio_tab_${tab.name.lowercase()}"),
                         shape = RoundedCornerShape(10.dp),
                         color = if (active) ZroCobalt.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
@@ -273,6 +274,8 @@ fun LiveStudioScreen(
                                 text = tab.label,
                                 style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1,
+                                softWrap = false,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                                 color = if (active) Color.White else MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -392,7 +395,10 @@ private fun BroadcastTabContent(
 
     DisposableEffect(Unit) {
         onDispose {
-            ZroStreamCoordinator.attachPreviewSurface(context, null)
+            // Only clear the offline SurfaceView reference; never disrupt an active streaming capture surface
+            if (!isRunning) {
+                ZroStreamCoordinator.attachPreviewSurface(context, null)
+            }
         }
     }
 

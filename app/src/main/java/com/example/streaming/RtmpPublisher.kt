@@ -46,8 +46,8 @@ class RtmpPublisher {
         /** Ultra-low latency & BGMI Ping Guard: 64 KB TCP send buffer prevents upload bufferbloat. */
         const val RTMP_SEND_BUFFER_BYTES = 64 * 1024
 
-        /** Default bounded RTMP send queue capacity (~35 frames at 30 FPS). */
-        const val MAX_SEND_QUEUE_FRAMES = 35
+        /** Default bounded RTMP send queue capacity (~60 frames at 30–60 FPS). */
+        const val MAX_SEND_QUEUE_FRAMES = 60
 
         /** Maximum age before stale droppable P-frames are evicted under congestion. */
         const val MAX_FRAME_QUEUE_AGE_MS = 1_500L
@@ -578,9 +578,9 @@ class RtmpPublisher {
     val hasSentFirstKeyframe: Boolean
         get() = firstKeyframeSent
 
-    /** True when the RTMP send queue is >= 65% full so compositor can drop non-essential pre-encode frames. */
+    /** True when the RTMP send queue is >= 80% full so encoder submission yields cleanly under severe congestion. */
     val isQueueCongested: Boolean
-        get() = sendQueue.size >= (sendQueue.maxFrames * 2 / 3)
+        get() = sendQueue.size >= (sendQueue.maxFrames * 4 / 5)
 
     /**
      * Returns the peak RTMP socket write latency (ms) observed since the previous call
