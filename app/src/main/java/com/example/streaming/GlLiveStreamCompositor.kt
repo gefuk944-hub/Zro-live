@@ -924,8 +924,15 @@ class GlLiveStreamCompositor(
         if (st != null && pendingBufferResize.getAndSet(false)) {
             val sw = sourceWidth.get().coerceAtLeast(16)
             val sh = sourceHeight.get().coerceAtLeast(16)
-            runCatching { st.setDefaultBufferSize(sw, sh) }
-                .onFailure { Log.w(TAG, "setDefaultBufferSize(${sw}x${sh}) failed: ${it.message}") }
+            runCatching {
+                st.setDefaultBufferSize(sw, sh)
+                GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTextureId)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+                GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+                Log.i(TAG, "SurfaceTexture buffer synced: ${sw}x${sh} (encoder=${outputWidth}x${outputHeight})")
+            }.onFailure { Log.w(TAG, "setDefaultBufferSize(${sw}x${sh}) failed: ${it.message}") }
         }
 
         // Always drain SurfaceTexture on the exact GL/EGL thread where oesTextureId was created
@@ -1604,11 +1611,11 @@ class GlLiveStreamCompositor(
             )
         }
         if (oesSharpenStrengthLoc >= 0) {
-            // Apply subtle detail crispness matching overlay layers; relax slightly >60fps, bypass under thermal/low-RAM
+            // Subtle crisp unsharp pass keeps small in-game HUD text sharp; relax >60fps, bypass under thermal/low-RAM
             val sharpen = when {
                 forceBypassSharpen || thermalMitigationActive || isLowEndDevice -> 0.0f
-                targetFps > 60 -> 0.10f
-                else -> 0.22f
+                targetFps > 60 -> 0.15f
+                else -> 0.28f
             }
             GLES20.glUniform1f(oesSharpenStrengthLoc, sharpen)
         }

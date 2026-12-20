@@ -1410,26 +1410,47 @@ class ZroLiveUpgradeVerificationTest {
         val rot90 = FloatArray(16).apply { this[1] = 1f; this[4] = -1f; this[10] = 1f; this[15] = 1f }
         assertTrue(GlLiveStreamCompositor.isValidTransformMatrix(rot90))
 
-        // 4. Synchronized VirtualDisplay sizing preserves portrait ratio in portrait and landscape in landscape
-        val (pCapW, pCapH) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
+        // 4. Exact full-resolution VirtualDisplay sizing (no 864p/576p downscaling) + real device DPI
+        val (pCap720W, pCap720H) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
             displayW = 1080,
             displayH = 2400,
             outputW = 1280,
             outputH = 720
         )
-        assertTrue("Portrait capture must stay portrait ($pCapW x $pCapH)", pCapH > pCapW)
-        assertEquals(0, pCapW % 2)
-        assertEquals(0, pCapH % 2)
+        assertEquals(720, pCap720W)
+        assertEquals(1600, pCap720H)
 
-        val (lCapW, lCapH) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
+        val (pCap1080W, pCap1080H) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
+            displayW = 1080,
+            displayH = 2400,
+            outputW = 1920,
+            outputH = 1080
+        )
+        assertEquals(1080, pCap1080W)
+        assertEquals(2400, pCap1080H)
+
+        val (lCap720W, lCap720H) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
             displayW = 2400,
             displayH = 1080,
             outputW = 1280,
             outputH = 720
         )
-        assertTrue("Landscape capture must stay landscape ($lCapW x $lCapH)", lCapW > lCapH)
-        assertEquals(0, lCapW % 2)
-        assertEquals(0, lCapH % 2)
+        assertEquals(1280, lCap720W)
+        assertEquals(720, lCap720H)
+
+        val (lCap1080W, lCap1080H) = com.example.streaming.StreamingForegroundService.computeCaptureVirtualDisplaySize(
+            displayW = 2400,
+            displayH = 1080,
+            outputW = 1920,
+            outputH = 1080
+        )
+        assertEquals(1920, lCap1080W)
+        assertEquals(1080, lCap1080H)
+
+        assertEquals(420, ZroStreamingEngine.resolveVirtualDisplayDpi(1280, 720, deviceDensityDpi = 420))
+        assertEquals(480, ZroStreamingEngine.resolveVirtualDisplayDpi(1920, 1080, deviceDensityDpi = 480))
+        assertEquals(240, ZroStreamingEngine.resolveVirtualDisplayDpi(1280, 720, deviceDensityDpi = 0))
+
 
         // 5. Floating preview surface lifecycle attaches/detaches cleanly
         val st = android.graphics.SurfaceTexture(2)

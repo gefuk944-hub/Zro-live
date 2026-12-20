@@ -75,10 +75,14 @@ class ZroStreamingEngine(
         }
 
         /**
-         * Returns optimal crisp DPI for MediaProjection VirtualDisplay (`240` for 720p,
-         * `320` for 1080p, `420` for 1440p/4K) so HUDs and text stay razor-sharp.
+         * Returns crisp DPI for MediaProjection VirtualDisplay, preferring the real device
+         * `resources.displayMetrics.densityDpi` (clamped 160..640) so UI/game text renders sharply.
+         * Falls back to `240` (720p), `320` (1080p), or `420` (1440p/4K) when unavailable.
          */
-        fun resolveVirtualDisplayDpi(width: Int, height: Int): Int {
+        fun resolveVirtualDisplayDpi(width: Int, height: Int, deviceDensityDpi: Int = 0): Int {
+            if (deviceDensityDpi > 0) {
+                return deviceDensityDpi.coerceIn(160, 640)
+            }
             val longEdge = maxOf(width, height)
             return when {
                 longEdge >= 2560 -> 420
@@ -645,7 +649,7 @@ class ZroStreamingEngine(
             longEdge >= 2560 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
             longEdge >= 1920 && safeFps >= 80 -> MediaCodecInfo.CodecProfileLevel.AVCLevel5
             longEdge >= 1920 && safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
-            longEdge >= 1920 || safeFps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
+            longEdge >= 1920 || safeFps >= 50 || bitrateKbps > 12_000 -> MediaCodecInfo.CodecProfileLevel.AVCLevel41
             else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
         }
 
@@ -658,12 +662,15 @@ class ZroStreamingEngine(
             MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
         }
 
-        // Preference cascade: CBR + High -> CBR + Main -> CBR + Baseline -> VBR + High -> VBR + Main -> VBR + Baseline -> default
+        // Preference cascade: CBR + High (explicit then driver level) -> CBR + Main -> CBR + Baseline
+        // -> VBR + High (explicit then driver level) -> VBR + Main -> VBR + Baseline -> default
         val attempts: List<Triple<Int?, Int?, Int?>> = listOf(
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, targetLevel),
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, null),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileMain, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, targetLevel),
+            Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileHigh, null),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileMain, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline, targetLevel),
             Triple(MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR, null, null),
@@ -671,6 +678,11 @@ class ZroStreamingEngine(
         )
 
         var configured = false
+        var chosenW = alignedW
+        var chosenH = alignedH
+        var chosenMode: Int? = null
+        var chosenProfile: Int? = null
+        var chosenLevel: Int? = null
         val dimCandidates = if (nativeW == alignedW && nativeH == alignedH) {
             listOf(nativeW to nativeH)
         } else {
@@ -684,12 +696,35 @@ class ZroStreamingEngine(
                         val fmt = buildBaseFormat(candW, candH, mode, profile, level, includeLowLatencyKeys = lowLat)
                         codec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
                         configured = true
+                        chosenW = candW
+                        chosenH = candH
+                        chosenMode = mode
+                        chosenProfile = profile
+                        chosenLevel = level
                         break@outer
                     } catch (_: Exception) {
                         runCatching { codec.reset() }
                     }
                 }
             }
+        }
+        if (configured) {
+            val modeLabel = when (chosenMode) {
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR -> "CBR"
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR -> "VBR"
+                else -> "DEFAULT"
+            }
+            val profileLabel = when (chosenProfile) {
+                MediaCodecInfo.CodecProfileLevel.AVCProfileHigh -> "High"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileMain -> "Main"
+                MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline -> "Baseline"
+                else -> "Default"
+            }
+            Log.i(
+                TAG,
+                "Video encoder configured: ${codec.name} ${chosenW}x${chosenH}@${safeFps}fps " +
+                    "${safeBitrateBps / 1000}kbps mode=$modeLabel profile=$profileLabel level=$chosenLevel gop=${DEFAULT_KEYFRAME_INTERVAL_SEC}s"
+            )
         }
 
         if (!configured) {

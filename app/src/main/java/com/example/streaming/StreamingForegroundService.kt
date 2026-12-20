@@ -135,10 +135,15 @@ class StreamingForegroundService : Service() {
         }
 
         /**
-         * Computes even-aligned VirtualDisplay capture dimensions that preserve the real physical
-         * display aspect ratio (portrait OR landscape) while capping the short edge to the stream
-         * output short edge. Keeps portrait phone screens crisp 9:16 centered inside a 16:9 canvas
-         * and automatically expands to full 16:9 when a landscape game launches.
+         * Computes even-aligned VirtualDisplay capture dimensions without downscaling blur:
+         * - When display and broadcast share orientation (e.g. landscape game -> 16:9 stream,
+         *   or portrait -> 9:16 stream), returns the **exact full broadcast resolution**
+         *   (`1920x1080` for 1080p, `1280x720` for 720p, `2560x1440`, `3840x2160`) for 1:1
+         *   pixel mapping with the encoder and zero vertical softening.
+         * - When display and broadcast orientations differ (e.g. portrait phone screen inside
+         *   a 16:9 landscape canvas), preserves the true portrait aspect ratio scaled by the
+         *   broadcast short edge (e.g. `1080x2400` for 1080p, `720x1600` for 720p) so text
+         *   stays crisp and centers cleanly at full canvas height.
          */
         fun computeCaptureVirtualDisplaySize(
             displayW: Int,
@@ -150,11 +155,15 @@ class StreamingForegroundService : Service() {
             val safeOutH = ((outputH.coerceAtLeast(192) + 1) / 2) * 2
             if (displayW <= 0 || displayH <= 0) return safeOutW to safeOutH
 
+            val displayPortrait = displayH > displayW
+            val outputPortrait = safeOutH > safeOutW
+            if (displayPortrait == outputPortrait) {
+                return safeOutW to safeOutH
+            }
+
             val outShort = minOf(safeOutW, safeOutH).coerceAtLeast(320)
-            val outLong = maxOf(safeOutW, safeOutH).coerceAtLeast(outShort)
             val dispShort = minOf(displayW, displayH).toFloat()
-            val dispLong = maxOf(displayW, displayH).toFloat()
-            val scale = minOf(outShort / dispShort, outLong / dispLong).coerceAtMost(1f)
+            val scale = (outShort / dispShort).coerceAtMost(1f)
             val rawW = (displayW * scale).toInt().coerceAtLeast(16)
             val rawH = (displayH * scale).toInt().coerceAtLeast(16)
             val alignedW = ((rawW + 1) / 2) * 2
@@ -337,15 +346,8 @@ class StreamingForegroundService : Service() {
                     val cfg = ZroStreamCoordinator.currentStreamSettings
                     val (w, h) = resolveDimensions(cfg.resolution.width, cfg.resolution.height, cfg.effectiveOrientation())
                     startLocalScreenFrameCapture(proj, w, h)
-                } else {
-                    virtualDisplay?.let { vd ->
-                        runCatching {
-                            val w = activeStreamWidth.takeIf { it > 0 } ?: 1280
-                            val h = activeStreamHeight.takeIf { it > 0 } ?: 720
-                            val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(w, h)
-                            vd.resize(sharpW, sharpH, ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH))
-                        }
-                    }
+                } else if (virtualDisplay != null) {
+                    syncCaptureDisplayOrientation()
                 }
             }
         }
@@ -1679,7 +1681,7 @@ class StreamingForegroundService : Service() {
         surface: Surface?
     ): Boolean {
         val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
-        val dpi = ZroStreamingEngine.resolveVirtualDisplayDpi(sharpW, sharpH)
+        val dpi = resolveDensityDpi(sharpW, sharpH)
         glCompositor?.updateSourceDimensions(sharpW, sharpH)
         val updated = runCatching {
             streamingEngine.createOrUpdateVirtualDisplay(
@@ -1699,7 +1701,11 @@ class StreamingForegroundService : Service() {
         }.getOrNull()
         virtualDisplay = updated
         if (updated != null) {
-            Log.i(TAG, "VirtualDisplay active: ${sharpW}x${sharpH}@${dpi}dpi (surfaceValid=${surface?.isValid == true})")
+            Log.i(
+                TAG,
+                "VirtualDisplay active (AUTO_MIRROR): ${sharpW}x${sharpH}@${dpi}dpi " +
+                    "(deviceDpi=${resources.displayMetrics.densityDpi}, surfaceValid=${surface?.isValid == true})"
+            )
             ZroStreamCoordinator.updateTelemetry {
                 it.copy(capturedWidth = sharpW, capturedHeight = sharpH, captureActive = true)
             }
@@ -1708,8 +1714,14 @@ class StreamingForegroundService : Service() {
         return false
     }
 
-    private fun resolveDensityDpi(): Int =
-        ZroStreamingEngine.resolveVirtualDisplayDpi(activeStreamWidth, activeStreamHeight)
+    private fun resolveDensityDpi(
+        width: Int = activeStreamWidth,
+        height: Int = activeStreamHeight
+    ): Int = ZroStreamingEngine.resolveVirtualDisplayDpi(
+        width = width,
+        height = height,
+        deviceDensityDpi = resources.displayMetrics.densityDpi
+    )
 
     private fun setupAudioEncoder(stereo: Boolean, audioBitrateKbps: Int) {
         audioEncoder = streamingEngine.createAudioEncoder(
@@ -2495,8 +2507,12 @@ class StreamingForegroundService : Service() {
         if (capW == lastCaptureDisplayW && capH == lastCaptureDisplayH) return
         lastCaptureDisplayW = capW
         lastCaptureDisplayH = capH
-        val dpi = ZroStreamingEngine.resolveVirtualDisplayDpi(capW, capH)
-        Log.i(TAG, "Synchronized capture resize: raw=${rawWidth}x${rawHeight} -> vd+gl=${capW}x${capH}@${dpi}dpi")
+        val dpi = resolveDensityDpi(capW, capH)
+        Log.i(
+            TAG,
+            "Synchronized capture resize: raw=${rawWidth}x${rawHeight} -> vd+gl=${capW}x${capH}@${dpi}dpi " +
+                "(out=${outW}x${outH}, deviceDpi=${resources.displayMetrics.densityDpi})"
+        )
         runCatching { virtualDisplay?.resize(capW, capH, dpi) }
             .onFailure { Log.w(TAG, "VirtualDisplay.resize(${capW}x${capH}) failed: ${it.message}") }
         glCompositor?.updateSourceDimensions(capW, capH)
