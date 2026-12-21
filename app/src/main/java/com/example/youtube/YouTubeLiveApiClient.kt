@@ -22,7 +22,9 @@ data class YouTubeAutoStreamSetupResult(
     val broadcastId: String,
     val streamId: String,
     val videoId: String,
-    val broadcastTitle: String
+    val broadcastTitle: String,
+    val cdnResolution: String = "",
+    val cdnFrameRate: String = ""
 )
 
 class YouTubeApiHttpException(
@@ -123,6 +125,14 @@ class YouTubeLiveApiClient(
                 parseBroadcastId(body)
             }
 
+            val cdnJson = streamPayloadJson.optJSONObject("cdn")
+            val requestedRes = cdnJson?.optString("resolution").orEmpty()
+            val requestedFps = cdnJson?.optString("frameRate").orEmpty()
+            android.util.Log.i(
+                "YouTubeLiveApiClient",
+                "Creating YouTube liveStream with cdn.resolution=$requestedRes, cdn.frameRate=$requestedFps (from app ${resolution.name} @ ${fps}fps)"
+            )
+
             // 2. Create reusable liveStream RTMP ingestion resource
             val streamReq = Request.Builder()
                 .url("https://www.googleapis.com/youtube/v3/liveStreams?part=id,snippet,cdn,status")
@@ -158,8 +168,64 @@ class YouTubeLiveApiClient(
                 broadcastId = broadcastId,
                 streamId = streamId,
                 videoId = broadcastId,
-                broadcastTitle = safeTitle
+                broadcastTitle = safeTitle,
+                cdnResolution = requestedRes,
+                cdnFrameRate = requestedFps
             )
+        }
+    }
+
+    /**
+     * Updates an existing/reused YouTube `liveStreams` resource so its `cdn.resolution` and
+     * `cdn.frameRate` strictly match the app's current broadcast settings (e.g. `1080p` / `60fps`).
+     */
+    suspend fun updateLiveStreamCdn(
+        accessToken: String,
+        streamId: String,
+        title: String,
+        resolution: VideoResolution,
+        fps: Int
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanToken = accessToken.trim()
+            val cleanStreamId = streamId.trim()
+            require(cleanToken.isNotBlank()) { "Missing YouTube OAuth access token." }
+            require(cleanStreamId.isNotBlank()) { "Missing YouTube liveStream ID." }
+
+            val payload = buildUpdateStreamPayloadJson(
+                streamId = cleanStreamId,
+                title = title,
+                resolution = resolution,
+                fps = fps
+            )
+            val ytRes = payload.getJSONObject("cdn").getString("resolution")
+            val ytFps = payload.getJSONObject("cdn").getString("frameRate")
+            android.util.Log.i(
+                "YouTubeLiveApiClient",
+                "Updating YouTube liveStream $cleanStreamId -> cdn.resolution=$ytRes, cdn.frameRate=$ytFps (from app ${resolution.name} @ ${fps}fps)"
+            )
+
+            val req = Request.Builder()
+                .url("https://www.googleapis.com/youtube/v3/liveStreams?part=id,snippet,cdn")
+                .header("Authorization", "Bearer $cleanToken")
+                .put(payload.toString().toRequestBody(jsonMediaType))
+                .build()
+
+            httpClient.newCall(req).execute().use { resp ->
+                val body = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val (errMsg, errReason) = extractApiErrorDetails(
+                        body,
+                        "Failed to update YouTube stream resolution/FPS (HTTP ${resp.code})."
+                    )
+                    throw YouTubeApiHttpException(
+                        statusCode = resp.code,
+                        errorReason = errReason,
+                        message = errMsg
+                    )
+                }
+                ytRes to ytFps
+            }
         }
     }
 
@@ -277,16 +343,8 @@ class YouTubeLiveApiClient(
                     })
                 })
             }
-            val ytRes = when (resolution) {
-                VideoResolution.P2160 -> "2160p"
-                VideoResolution.P1440 -> "1440p"
-                VideoResolution.P1080 -> "1080p"
-                VideoResolution.P720 -> "720p"
-                VideoResolution.P480 -> "480p"
-                VideoResolution.P360 -> "360p"
-                else -> "240p"
-            }
-            val ytFps = if (fps >= 60) "60fps" else "30fps"
+            val ytRes = resolveYouTubeCdnResolution(resolution)
+            val ytFps = resolveYouTubeCdnFrameRate(fps)
             val streamPayload = JSONObject().apply {
                 put("snippet", JSONObject().apply {
                     put("title", "$safeTitle (Zro RTMP)")
@@ -298,6 +356,41 @@ class YouTubeLiveApiClient(
                 })
             }
             return broadcastPayload to streamPayload
+        }
+
+        fun resolveYouTubeCdnResolution(resolution: VideoResolution): String = when (resolution) {
+            VideoResolution.P2160 -> "2160p"
+            VideoResolution.P1440 -> "1440p"
+            VideoResolution.P1080 -> "1080p"
+            VideoResolution.P720 -> "720p"
+            VideoResolution.P480 -> "480p"
+            VideoResolution.P360 -> "360p"
+            else -> "240p"
+        }
+
+        fun resolveYouTubeCdnFrameRate(fps: Int): String =
+            if (fps >= 50) "60fps" else "30fps"
+
+        fun buildUpdateStreamPayloadJson(
+            streamId: String,
+            title: String,
+            resolution: VideoResolution,
+            fps: Int
+        ): JSONObject {
+            val safeTitle = title.trim().ifBlank { "Zro live Gaming Stream" }.take(100)
+            val ytRes = resolveYouTubeCdnResolution(resolution)
+            val ytFps = resolveYouTubeCdnFrameRate(fps)
+            return JSONObject().apply {
+                put("id", streamId.trim())
+                put("snippet", JSONObject().apply {
+                    put("title", "$safeTitle (Zro RTMP)")
+                })
+                put("cdn", JSONObject().apply {
+                    put("frameRate", ytFps)
+                    put("ingestionType", "rtmp")
+                    put("resolution", ytRes)
+                })
+            }
         }
 
         fun parseChannelsJson(rawJson: String): List<YouTubeChannelProfile> {

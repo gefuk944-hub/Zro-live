@@ -380,6 +380,7 @@ class ZroMainViewModel(
     @Volatile private var pendingAutoSetupAfterConsent = false
     @Volatile private var ytConsentRetryCount = 0
     @Volatile private var freshYouTubeSetupChannelId: String? = null
+    @Volatile private var freshYouTubeSetupResAndFps: Pair<VideoResolution, Int>? = null
     @Volatile private var pendingStartLiveOnReady: (() -> Unit)? = null
     private var autoCloudBackupJob: Job? = null
     @Volatile private var hasSeenActiveRoomDoc = false
@@ -1160,6 +1161,7 @@ class ZroMainViewModel(
                         saveCurrentStreamAsChannelConfig(primaryProfile.channelId)
                     }
                     freshYouTubeSetupChannelId = null
+                    freshYouTubeSetupResAndFps = null
 
                     scheduleAutoCloudBackup()
                     val connectedMsg = if (fetchedChannels.size == 1) {
@@ -1185,6 +1187,7 @@ class ZroMainViewModel(
 
     fun switchActiveYouTubeChannel(channelId: String) {
         freshYouTubeSetupChannelId = null
+        freshYouTubeSetupResAndFps = null
         viewModelScope.launch(Dispatchers.IO) {
             val prevId = activeYouTubeChannelId.value
             if (channelId.isBlank() || channelId == prevId) {
@@ -1223,6 +1226,7 @@ class ZroMainViewModel(
     fun disconnectYouTubeChannel(channelId: String) {
         if (freshYouTubeSetupChannelId == channelId) {
             freshYouTubeSetupChannelId = null
+            freshYouTubeSetupResAndFps = null
         }
         viewModelScope.launch(Dispatchers.IO) {
             val wasActive = activeYouTubeChannelId.value == channelId
@@ -1330,11 +1334,12 @@ class ZroMainViewModel(
         }
 
         val cur = ZroStreamCoordinator.currentStreamSettings
+        val currentResAndFps = cur.resolution to cur.fps
         val alreadyPreparedForChannel = freshYouTubeSetupChannelId == activeChan.channelId &&
             cur.effectivePrimaryServerUrl().isNotBlank() &&
             cur.streamKey.isNotBlank()
 
-        if (alreadyPreparedForChannel) {
+        if (alreadyPreparedForChannel && freshYouTubeSetupResAndFps == currentResAndFps) {
             onReadyToStart()
             return
         }
@@ -1349,14 +1354,22 @@ class ZroMainViewModel(
                     ytAccountManager.cacheChannelToken(activeChan.channelId, it)
                 }
             if (!cached.isNullOrBlank()) {
-                executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, cached)
+                if (alreadyPreparedForChannel) {
+                    syncReusedStreamCdnAndStart(activeChan.channelId, activeChan.channelTitle, cached)
+                } else {
+                    executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, cached)
+                }
                 return@launch
             }
             when (val refreshed = ytAccountManager.tryRefreshChannelToken(activeChan.channelId)) {
                 is YouTubeAccountManager.TokenOutcome.Authorized -> {
                     ytAccountManager.cacheChannelToken(activeChan.channelId, refreshed.accessToken)
                     settingsStore.saveYouTubeChannelToken(activeChan.channelId, refreshed.accessToken)
-                    executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, refreshed.accessToken)
+                    if (alreadyPreparedForChannel) {
+                        syncReusedStreamCdnAndStart(activeChan.channelId, activeChan.channelTitle, refreshed.accessToken)
+                    } else {
+                        executeAutoSetupWithToken(activeChan.channelId, activeChan.channelTitle, refreshed.accessToken)
+                    }
                 }
                 is YouTubeAccountManager.TokenOutcome.NeedsConsent -> {
                     pendingAutoSetupAfterConsent = true
@@ -1371,6 +1384,57 @@ class ZroMainViewModel(
                 }
             }
         }
+    }
+
+    private suspend fun syncReusedStreamCdnAndStart(
+        channelId: String,
+        channelTitle: String,
+        accessToken: String
+    ) {
+        val cur = ZroStreamCoordinator.currentStreamSettings
+        val savedCfg = settingsStore.channelConfigsFlow.first()[channelId]
+        val existingStreamId = savedCfg?.liveStreamId?.trim().orEmpty()
+        if (savedCfg == null || existingStreamId.isBlank()) {
+            executeAutoSetupWithToken(channelId, channelTitle, accessToken)
+            return
+        }
+        _isSettingUpYouTubeStream.value = true
+        try {
+            val updateRes = ytApiClient.updateLiveStreamCdn(
+                accessToken = accessToken,
+                streamId = existingStreamId,
+                title = cur.streamTitle,
+                resolution = cur.resolution,
+                fps = cur.fps
+            )
+            if (updateRes.isSuccess) {
+                freshYouTubeSetupChannelId = channelId
+                freshYouTubeSetupResAndFps = cur.resolution to cur.fps
+                settingsStore.saveChannelConfig(
+                    savedCfg.copy(
+                        resolution = cur.resolution,
+                        fps = cur.fps,
+                        bitrateKbps = cur.bitrateKbps,
+                        updatedEpochMs = System.currentTimeMillis()
+                    )
+                )
+                val startLiveCallback = pendingStartLiveOnReady
+                pendingStartLiveOnReady = null
+                if (startLiveCallback != null) {
+                    val (ytRes, ytFps) = updateRes.getOrThrow()
+                    showMessage("Starting YouTube Live ($ytRes / $ytFps) on $channelTitle…")
+                    withContext(Dispatchers.Main.immediate) {
+                        startLiveCallback()
+                    }
+                }
+                return
+            }
+            // If update fails (e.g. old/deleted streamId), fall back cleanly to creating a fresh matching stream
+            android.util.Log.w("ZroMainViewModel", "liveStreams.update failed (${updateRes.exceptionOrNull()?.message}); creating fresh stream.")
+        } finally {
+            _isSettingUpYouTubeStream.value = false
+        }
+        executeAutoSetupWithToken(channelId, channelTitle, accessToken)
     }
 
     private suspend fun executeAutoSetupWithToken(
@@ -1425,6 +1489,7 @@ class ZroMainViewModel(
                 ZroStreamCoordinator.updateDetectedLiveVideoId(setup.videoId)
                 updateStreamSettings(updated)
                 freshYouTubeSetupChannelId = channelId
+                freshYouTubeSetupResAndFps = cur.resolution to cur.fps
                 settingsStore.saveChannelConfig(
                     ChannelSavedConfig(
                         channelId = channelId,
@@ -1510,7 +1575,11 @@ class ZroMainViewModel(
     // --- SETTINGS UPDATES ---
 
     fun updateStreamSettings(updated: StreamSettings) {
+        val prev = ZroStreamCoordinator.currentStreamSettings
         val synced = updated.withSyncedActiveModePreset()
+        if (prev.resolution != synced.resolution || prev.fps != synced.fps) {
+            freshYouTubeSetupResAndFps = null
+        }
         ZroStreamCoordinator.currentStreamSettings = synced
         viewModelScope.launch(Dispatchers.IO) {
             settingsStore.saveStreamSettings(synced)
@@ -1527,6 +1596,7 @@ class ZroMainViewModel(
         if (current.platform == platform) return
         if (platform != StreamPlatform.YOUTUBE) {
             freshYouTubeSetupChannelId = null
+            freshYouTubeSetupResAndFps = null
         }
         updateStreamSettings(current.copy(platform = platform))
     }
@@ -2264,6 +2334,7 @@ class ZroMainViewModel(
 
     fun stopLiveStream() {
         freshYouTubeSetupChannelId = null
+        freshYouTubeSetupResAndFps = null
         pendingStartLiveOnReady = null
         ZroStreamCoordinator.stopLiveStream(appContext)
     }

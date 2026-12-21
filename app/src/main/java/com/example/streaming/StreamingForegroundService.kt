@@ -124,6 +124,29 @@ class StreamingForegroundService : Service() {
         }
 
         /**
+         * Computes sanitized `(bitrateKbps, fps)` strictly over a monotonic window (`elapsedMs >= 1000`).
+         * Returns `null` when `elapsedMs < 1000L` so callers skip emitting until a full second has elapsed,
+         * preventing division spikes like `10577/60` FPS or `975.8M` bitrate during stalled loops or wakeups.
+         */
+        fun computeSanitizedStreamStats(
+            bytesSent: Long,
+            framesSent: Int,
+            elapsedMs: Long,
+            targetFps: Int,
+            targetBitrateKbps: Int
+        ): Pair<Int, Int>? {
+            if (elapsedMs < 1000L) return null
+            val safeBytes = bytesSent.coerceAtLeast(0L)
+            val safeFrames = framesSent.coerceAtLeast(0)
+            val rawKbps = (safeBytes * 8L) / elapsedMs
+            val rawFps = (safeFrames * 1000L) / elapsedMs
+            val maxKbps = maxOf(targetBitrateKbps * 3, 60_000).toLong()
+            val safeTargetFps = targetFps.coerceIn(15, 120)
+            val maxFps = maxOf((safeTargetFps * 1.25f).toInt(), safeTargetFps + 5).toLong()
+            return rawKbps.coerceIn(0L, maxKbps).toInt() to rawFps.coerceIn(0L, maxFps).toInt()
+        }
+
+        /**
          * Preserves exact native broadcast resolutions (4K 3840x2160, 2K 2560x1440,
          * 1080p 1920x1080, 720p 1280x720, and portrait 9:16) with zero downscaling blur.
          */
@@ -897,6 +920,18 @@ class StreamingForegroundService : Service() {
                 thermalFpsThrottledFlag = false
                 streamClockOriginNs = System.nanoTime()
                 val encoderName = setupVideoEncoder(width, height, activeSessionFps, activeBitrateKbps)
+                Log.i(
+                    TAG,
+                    "Broadcast encoder initialized: ${width}x${height}@${activeSessionFps}fps target=${activeBitrateKbps}kbps encoder=$encoderName"
+                )
+                // Re-assert target bitrate in telemetry immediately on start so HUD shows the exact configured target.
+                ZroStreamCoordinator.updateTelemetry {
+                    it.copy(
+                        targetBitrateKbps = activeBitrateKbps,
+                        selectedBitrateKbps = selectedTargetBitrateKbps,
+                        targetFps = activeSessionFps
+                    )
+                }
                 // Keep any existing VirtualDisplay alive until GlLiveStreamCompositor rebinds its SurfaceTexture
                 // so Android 14+ MediaProjection never loses its sole display or goes permanently black.
 
@@ -1286,6 +1321,11 @@ class StreamingForegroundService : Service() {
                                 )
                             } else {
                                 requestVideoKeyFrame()
+                                Log.i(
+                                    TAG,
+                                    "1:1 capture lock active: encoder=${sharpW}x${sharpH}@${activeSessionFps}fps " +
+                                        "target=${activeBitrateKbps}kbps virtualDisplay=${initCapW}x${initCapH}@${resolveDensityDpi()}dpi"
+                                )
                             }
                         }
                     }
@@ -2048,13 +2088,24 @@ class StreamingForegroundService : Service() {
     }
 
     private fun startTelemetryAndStabilityLoop() {
+        monitorJob?.cancel()
         monitorJob = serviceScope.launch {
             var tick = 0
             var lastDropped = 0L
             var ticksWithoutVideoSignal = 0
             var consecutiveHealthyLatencyTicks = 0
+            var consecutiveHighLatencyTicks = 0
+            // Anchor monotonic stats window and clear any startup pre-loop bytes/frames.
+            var lastStatsWindowMs = SystemClock.elapsedRealtime()
+            rtmpPublisher?.consumeBytesSentSinceLast()
+            rtmpPublisher?.consumeMaxWriteLatencyMs()
+            framesInLastSecond.set(0)
+
             while (isActive && isStreaming.get()) {
                 delay(1000L)
+                val nowMs = SystemClock.elapsedRealtime()
+                val elapsedMs = nowMs - lastStatsWindowMs
+                if (elapsedMs < 1000L) continue
                 tick++
 
                 val pub = rtmpPublisher
@@ -2064,33 +2115,54 @@ class StreamingForegroundService : Service() {
                 val elapsedSec = StreamStateManager.state.value.elapsedSeconds
                 val bytes = pub?.consumeBytesSentSinceLast() ?: 0L
                 val totalBytes = pub?.totalBytesSent ?: 0L
-                val kbps = ((bytes * 8L) / 1000L).toInt()
+                val frames = framesInLastSecond.getAndSet(0)
+                lastStatsWindowMs = nowMs
+                val (kbps, fpsNow) = computeSanitizedStreamStats(
+                    bytesSent = bytes,
+                    framesSent = frames,
+                    elapsedMs = elapsedMs,
+                    targetFps = activeSessionFps,
+                    targetBitrateKbps = selectedTargetBitrateKbps
+                ) ?: continue
                 if (kbps > peakBitrateKbps.get()) peakBitrateKbps.set(kbps)
-                val fpsNow = framesInLastSecond.getAndSet(0)
                 val dropped = droppedVideoFrames.get() + (pub?.queueDroppedPFrames ?: 0L)
                 val total = encodedVideoFrames.get()
 
-                // 1-Second BGMI Ping Guard ABR: monitor RTMP socket write latency every 1s
+                // 1-Second BGMI Ping Guard ABR with hysteresis: require 3 consecutive high-latency ticks
+                // before stepping down so a single transient jitter spike never crushes video quality.
                 val writeLatencyMs = pub?.consumeMaxWriteLatencyMs() ?: 0L
                 val streamCfgNow = ZroStreamCoordinator.currentStreamSettings
-                if (writeLatencyMs <= ZroStreamingEngine.ABR_RECOVERY_LATENCY_MS) {
-                    consecutiveHealthyLatencyTicks++
-                } else {
+                if (writeLatencyMs > ZroStreamingEngine.BGMI_PING_GUARD_LATENCY_MS) {
+                    consecutiveHighLatencyTicks++
                     consecutiveHealthyLatencyTicks = 0
+                } else {
+                    consecutiveHighLatencyTicks = 0
+                    if (writeLatencyMs <= ZroStreamingEngine.ABR_RECOVERY_LATENCY_MS) {
+                        consecutiveHealthyLatencyTicks++
+                    } else {
+                        consecutiveHealthyLatencyTicks = 0
+                    }
                 }
                 if (streamCfgNow.adaptiveBitrate && !isPaused.get()) {
+                    val effectiveLatencyForAbr = if (writeLatencyMs > ZroStreamingEngine.BGMI_PING_GUARD_LATENCY_MS && consecutiveHighLatencyTicks < 3) {
+                        ZroStreamingEngine.BGMI_PING_GUARD_LATENCY_MS
+                    } else {
+                        writeLatencyMs
+                    }
                     val (nextBitrate, abrActive) = ZroStreamingEngine.computePingGuardBitrateKbps(
                         currentBitrateKbps = activeBitrateKbps,
                         targetBitrateKbps = selectedTargetBitrateKbps,
-                        writeLatencyMs = writeLatencyMs,
+                        writeLatencyMs = effectiveLatencyForAbr,
                         width = activeStreamWidth,
                         height = activeStreamHeight,
                         consecutiveHealthyTicks = consecutiveHealthyLatencyTicks
                     )
                     if (nextBitrate != activeBitrateKbps) {
+                        val droppedStep = nextBitrate < activeBitrateKbps
                         applyDynamicVideoBitrate(nextBitrate)
-                        if (nextBitrate < activeBitrateKbps) {
+                        if (droppedStep) {
                             consecutiveHealthyLatencyTicks = 0
+                            consecutiveHighLatencyTicks = 0
                         }
                     }
                     StreamStateManager.updateNetworkMetrics(
@@ -2132,6 +2204,11 @@ class StreamingForegroundService : Service() {
                 // Auto-reconnect on transient RTMP socket drop
                 if (pub != null && !pub.isConnected && !isPaused.get()) {
                     attemptReconnect(pub)
+                    // Re-anchor monotonic window after reconnect stalls so next tick never spikes
+                    lastStatsWindowMs = SystemClock.elapsedRealtime()
+                    pub.consumeBytesSentSinceLast()
+                    pub.consumeMaxWriteLatencyMs()
+                    framesInLastSecond.set(0)
                 }
 
                 // Adaptive Bitrate, Weak-Network Suggestions & Honest Thermal Auto-Protection every 5s
@@ -2155,8 +2232,13 @@ class StreamingForegroundService : Service() {
                     lastDropped = dropped
 
                     if (isThermalHot) {
-                        if (perf.autoThermalQualityStepDown && activeBitrateKbps > 1500) {
-                            val stepped = (activeBitrateKbps * 0.78f).toInt().coerceAtLeast(1500)
+                        val thermalFloor = if (maxOf(activeStreamWidth, activeStreamHeight) >= 1920) {
+                            ZroStreamingEngine.MIN_ABR_FLOOR_1080P_KBPS
+                        } else {
+                            1500
+                        }
+                        if (perf.autoThermalQualityStepDown && activeBitrateKbps > thermalFloor) {
+                            val stepped = (activeBitrateKbps * 0.78f).toInt().coerceAtLeast(thermalFloor)
                             applyDynamicVideoBitrate(stepped)
                             thermalStepApplied = true
                         }
@@ -2407,6 +2489,9 @@ class StreamingForegroundService : Service() {
                     putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, secKbps * 1000)
                 }
                 runCatching { secondaryVideoEncoder?.setParameters(secParams) }
+            }
+            if (activeBitrateKbps != newBitrateKbps) {
+                Log.i(TAG, "Dynamic video bitrate changed: $activeBitrateKbps -> $newBitrateKbps kbps")
             }
             activeBitrateKbps = newBitrateKbps
             true

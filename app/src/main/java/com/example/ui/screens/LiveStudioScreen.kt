@@ -574,6 +574,9 @@ private fun BroadcastTabContent(
 
                     // Bottom Telemetry Strip
                     Column {
+                        val safeTargetFps = streamTelemetry.targetFps.coerceIn(15, 120)
+                        val safeDisplayFps = streamTelemetry.actualFps.coerceIn(0, maxOf((safeTargetFps * 1.25f).toInt(), safeTargetFps + 5))
+                        val safeDisplayKbps = streamTelemetry.actualBitrateKbps.coerceIn(0, 60_000)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -581,18 +584,18 @@ private fun BroadcastTabContent(
                             HudMetricPill("RES", streamSettings.resolution.shortLabel, Modifier.weight(1f))
                             HudMetricPill(
                                 "FPS",
-                                if (isLive) "${streamTelemetry.actualFps}/${streamTelemetry.targetFps}" else "${streamSettings.fps}",
+                                if (isLive) "$safeDisplayFps/$safeTargetFps" else "${streamSettings.fps}",
                                 Modifier.weight(1f)
                             )
                             HudMetricPill(
                                 "BITRATE",
-                                if (isLive) "${String.format(Locale.US, "%.1f", streamTelemetry.actualBitrateKbps / 1000f)}M"
+                                if (isLive) "${String.format(Locale.US, "%.1f", safeDisplayKbps / 1000f)}M"
                                 else "${String.format(Locale.US, "%.1f", streamSettings.bitrateKbps / 1000f)}M",
                                 Modifier.weight(1f)
                             )
                             HudMetricPill(
                                 "DROPS",
-                                "${streamTelemetry.droppedFrames}",
+                                "${streamTelemetry.droppedFrames.coerceAtLeast(0L)}",
                                 Modifier.weight(1f)
                             )
                         }
@@ -665,7 +668,7 @@ private fun BroadcastTabContent(
             } else {
                 streamSettings.bitrateKbps
             }).coerceIn(1000, DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS)
-            val actualKbps = if (isRunning) streamTelemetry.actualBitrateKbps else 0
+            val actualKbps = if (isRunning) streamTelemetry.actualBitrateKbps.coerceIn(0, 60_000) else 0
             val suggestedWeak = if (isRunning) streamTelemetry.weakNetworkSuggestedBitrateKbps else null
 
             GlassCard(

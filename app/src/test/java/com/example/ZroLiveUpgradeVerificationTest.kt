@@ -1496,5 +1496,108 @@ class ZroLiveUpgradeVerificationTest {
         val remoteSrc = File(srcRoot, "ui/screens/DualPhoneStudioScreen.kt").readText()
         assertTrue(remoteSrc.contains("var editLayersInRemote by remember { mutableStateOf(false) }"))
     }
+
+    @Test
+    fun youtubeLiveStreamCdnPayloads_matchAllResolutionsAndFps() {
+        val cases = listOf(
+            Triple(VideoResolution.P1080, 60, "1080p" to "60fps"),
+            Triple(VideoResolution.P720, 30, "720p" to "30fps"),
+            Triple(VideoResolution.P1440, 60, "1440p" to "60fps"),
+            Triple(VideoResolution.P2160, 60, "2160p" to "60fps"),
+            Triple(VideoResolution.P1080, 30, "1080p" to "30fps")
+        )
+        for ((res, fps, expected) in cases) {
+            val (_, insertStream) = com.example.youtube.YouTubeLiveApiClient.buildAutoSetupPayloadsJson(
+                title = "Zro Test Stream",
+                description = "Resolution sync check",
+                visibility = com.example.data.model.StreamVisibility.UNLISTED,
+                resolution = res,
+                fps = fps
+            )
+            val insertCdn = insertStream.getJSONObject("cdn")
+            assertEquals("rtmp", insertCdn.getString("ingestionType"))
+            assertEquals(expected.first, insertCdn.getString("resolution"))
+            assertEquals(expected.second, insertCdn.getString("frameRate"))
+
+            val updateStream = com.example.youtube.YouTubeLiveApiClient.buildUpdateStreamPayloadJson(
+                streamId = "stream_123",
+                title = "Zro Test Stream",
+                resolution = res,
+                fps = fps
+            )
+            assertEquals("stream_123", updateStream.getString("id"))
+            val updateCdn = updateStream.getJSONObject("cdn")
+            assertEquals("rtmp", updateCdn.getString("ingestionType"))
+            assertEquals(expected.first, updateCdn.getString("resolution"))
+            assertEquals(expected.second, updateCdn.getString("frameRate"))
+        }
+    }
+
+    @Test
+    fun computeSanitizedStreamStats_preventsSpikesAndClampsCorruptedDeltas() {
+        // 1. Normal 1000ms window: 937_500 bytes * 8 / 1000 = 7500 kbps, 60 fps
+        val normal = StreamingForegroundService.computeSanitizedStreamStats(
+            bytesSent = 937_500L,
+            framesSent = 60,
+            elapsedMs = 1_000L,
+            targetFps = 60,
+            targetBitrateKbps = 7_500
+        )
+        assertEquals(7_500 to 60, normal)
+
+        // 2. Near-zero / < 1000ms window must return null (never divide by tiny elapsedMs!)
+        assertNull(
+            StreamingForegroundService.computeSanitizedStreamStats(
+                bytesSent = 937_500L,
+                framesSent = 60,
+                elapsedMs = 0L,
+                targetFps = 60,
+                targetBitrateKbps = 7_500
+            )
+        )
+        assertNull(
+            StreamingForegroundService.computeSanitizedStreamStats(
+                bytesSent = 937_500L,
+                framesSent = 60,
+                elapsedMs = 1L,
+                targetFps = 60,
+                targetBitrateKbps = 7_500
+            )
+        )
+        assertNull(
+            StreamingForegroundService.computeSanitizedStreamStats(
+                bytesSent = 500_000L,
+                framesSent = 30,
+                elapsedMs = 500L,
+                targetFps = 60,
+                targetBitrateKbps = 7_500
+            )
+        )
+
+        // 3. Stalled 176s window (like the reported 10577 frames / 121 MB bug) yields normal ~5.5 Mbps & 60 fps
+        val stalled = StreamingForegroundService.computeSanitizedStreamStats(
+            bytesSent = 121_000_000L,
+            framesSent = 10_577,
+            elapsedMs = 176_000L,
+            targetFps = 60,
+            targetBitrateKbps = 7_500
+        )
+        assertNotNull(stalled)
+        assertEquals(5_500, stalled!!.first)
+        assertEquals(60, stalled.second)
+
+        // 4. Extreme corrupted burst within 1000ms is clamped cleanly (never 975.8M or 10577/60)
+        val corrupted = StreamingForegroundService.computeSanitizedStreamStats(
+            bytesSent = 250_000_000L,
+            framesSent = 10_577,
+            elapsedMs = 1_000L,
+            targetFps = 60,
+            targetBitrateKbps = 7_500
+        )
+        assertNotNull(corrupted)
+        assertEquals(60_000, corrupted!!.first)
+        assertEquals(75, corrupted.second)
+    }
 }
+
 

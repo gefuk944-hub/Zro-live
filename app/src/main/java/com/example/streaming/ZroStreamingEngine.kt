@@ -728,11 +728,13 @@ class ZroStreamingEngine(
         }
 
         if (!configured) {
-            Log.w(TAG, "Hardware AVC configure failed all profile attempts, falling back to default AVC encoder")
+            Log.w(TAG, "Hardware AVC configure failed all profile attempts, falling back to default AVC encoder at ${alignedW}x${alignedH}")
             runCatching { codec.release() }
             codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
             val fallbackFmt = buildBaseFormat(alignedW, alignedH, bitrateMode = null, avcProfile = null, avcLevel = null, includeLowLatencyKeys = false)
             codec.configure(fallbackFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            chosenW = alignedW
+            chosenH = alignedH
             configured = true
         }
 
@@ -744,6 +746,22 @@ class ZroStreamingEngine(
         val inputSurface = codec.createInputSurface()
         DisplayRefreshRateSync.applySurfaceFrameRate(inputSurface, safeFps.toFloat())
         codec.start()
+        // Explicitly re-assert target bitrate immediately after start so surface encoders latch CBR/VBR target from frame 1.
+        runCatching {
+            val initParams = android.os.Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, safeBitrateBps)
+            }
+            codec.setParameters(initParams)
+        }
+        runCatching {
+            val outFmt = codec.outputFormat
+            Log.i(
+                TAG,
+                "Encoder active outputFormat: w=${if (outFmt.containsKey(MediaFormat.KEY_WIDTH)) outFmt.getInteger(MediaFormat.KEY_WIDTH) else chosenW} " +
+                    "h=${if (outFmt.containsKey(MediaFormat.KEY_HEIGHT)) outFmt.getInteger(MediaFormat.KEY_HEIGHT) else chosenH} " +
+                    "fps=$safeFps targetBitrateBps=$safeBitrateBps codec=${codec.name}"
+            )
+        }
         return VideoEncoderHandle(
             codec = codec,
             inputSurface = inputSurface,
