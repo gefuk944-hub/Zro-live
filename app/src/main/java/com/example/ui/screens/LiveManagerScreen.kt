@@ -277,7 +277,7 @@ fun LiveManagerContent(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = "${recoverableSession.platformLabel} • ${recoverableSession.fps} FPS • ${ZroStreamCoordinator.formatDuration(recoverableSession.durationSec)} elapsed",
+                                text = "${recoverableSession.platformLabel} • ${recoverableSession.resolutionLabel} ${recoverableSession.fps} FPS • ${ZroStreamCoordinator.formatDuration(recoverableSession.durationSec)} elapsed",
                                 fontSize = 11.sp,
                                 fontFamily = JetBrainsMonoFontFamily,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

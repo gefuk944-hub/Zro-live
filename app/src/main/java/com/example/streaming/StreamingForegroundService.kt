@@ -99,6 +99,15 @@ class StreamingForegroundService : Service() {
         const val EXTRA_SCENE_SLOT = "extra_scene_slot"
         const val EXTRA_IS_RECONNECT = "extra_is_reconnect"
         const val EXTRA_BITRATE_KBPS = "extra_bitrate_kbps"
+        const val DISCONNECT_WATCHDOG_TIMEOUT_MS = 105_000L
+
+        /**
+         * Returns true when a continuous disconnect has reached or exceeded the watchdog limit (default 105s).
+         */
+        fun shouldStopAfterDisconnectTimeout(
+            elapsedDisconnectedMs: Long,
+            timeoutMs: Long = DISCONNECT_WATCHDOG_TIMEOUT_MS
+        ): Boolean = elapsedDisconnectedMs >= timeoutMs
 
         /**
          * Suggests a safer lower bitrate when network uplink degrades (POOR health, rising dropped frames,
@@ -303,6 +312,7 @@ class StreamingForegroundService : Service() {
     private var activeSessionId: String? = null
     private var activeSessionTitle = "Mobile Gaming Live"
     private var activeSessionVisibility = "PUBLIC"
+    private var activeSessionResolutionName = "P720"
     private var activeSessionResolutionLabel = "720p"
     @Volatile private var activeSessionFps = 30
     @Volatile private var baseSessionFps = 30
@@ -723,6 +733,7 @@ class StreamingForegroundService : Service() {
         activePlatformLabel = if (primaryUrl.contains("youtube.com", ignoreCase = true)) "YouTube Live" else "Custom RTMP"
         activeSessionTitle = settings.streamTitle
         activeSessionVisibility = settings.visibility.name
+        activeSessionResolutionName = settings.resolution.name
         activeSessionResolutionLabel = settings.resolution.shortLabel
         val clampedFps = ZroStreamingEngine.clampTargetFpsForResolution(
             width = settings.resolution.width,
@@ -1575,7 +1586,8 @@ class StreamingForegroundService : Service() {
                     title = activeSessionTitle,
                     rtmpUrl = activeRtmpUrlUsed.ifBlank { cfg.effectivePrimaryServerUrl() },
                     platformLabel = activePlatformLabel,
-                    resolutionName = cfg.resolution.name,
+                    resolutionName = activeSessionResolutionName.ifBlank { cfg.resolution.name },
+                    resolutionLabel = activeSessionResolutionLabel.ifBlank { cfg.resolution.shortLabel },
                     fps = activeSessionFps,
                     bitrateKbps = activeBitrateKbps,
                     activeSceneSlotName = ZroStreamCoordinator.activeSceneSlotName,
@@ -2143,6 +2155,7 @@ class StreamingForegroundService : Service() {
                         consecutiveHealthyLatencyTicks = 0
                     }
                 }
+                var abrActiveNow = false
                 if (streamCfgNow.adaptiveBitrate && !isPaused.get()) {
                     val effectiveLatencyForAbr = if (writeLatencyMs > ZroStreamingEngine.BGMI_PING_GUARD_LATENCY_MS && consecutiveHighLatencyTicks < 3) {
                         ZroStreamingEngine.BGMI_PING_GUARD_LATENCY_MS
@@ -2157,6 +2170,7 @@ class StreamingForegroundService : Service() {
                         height = activeStreamHeight,
                         consecutiveHealthyTicks = consecutiveHealthyLatencyTicks
                     )
+                    abrActiveNow = abrActive
                     if (nextBitrate != activeBitrateKbps) {
                         val droppedStep = nextBitrate < activeBitrateKbps
                         applyDynamicVideoBitrate(nextBitrate)
@@ -2165,13 +2179,13 @@ class StreamingForegroundService : Service() {
                             consecutiveHighLatencyTicks = 0
                         }
                     }
-                    StreamStateManager.updateNetworkMetrics(
-                        socketWriteLatencyMs = writeLatencyMs,
-                        activeBitrateKbps = activeBitrateKbps,
-                        targetBitrateKbps = selectedTargetBitrateKbps,
-                        abrActive = abrActive
-                    )
                 }
+                StreamStateManager.updateNetworkMetrics(
+                    socketWriteLatencyMs = writeLatencyMs,
+                    activeBitrateKbps = activeBitrateKbps,
+                    targetBitrateKbps = selectedTargetBitrateKbps,
+                    abrActive = abrActiveNow
+                )
 
                 // If encoder is connected but produces no video frames within 4s, request a sync frame
                 if (!isLiveConfirmed.get() && !isPaused.get() && !isPrivacyShieldActive.get()) {
@@ -2282,9 +2296,11 @@ class StreamingForegroundService : Service() {
                         }
                     }
 
-                    // Persist active live session heartbeat every 5s for instant crash recovery
+                    // Persist active live session heartbeat every 5s off the 1s stats loop
                     if (isLiveConfirmed.get()) {
-                        persistRecoverySnapshot(cleanlyEnded = false, lastError = null)
+                        serviceScope.launch(Dispatchers.IO) {
+                            persistRecoverySnapshot(cleanlyEnded = false, lastError = null)
+                        }
                     }
                 }
 
@@ -2352,19 +2368,35 @@ class StreamingForegroundService : Service() {
         val settings = ZroStreamCoordinator.currentStreamSettings
         val primaryUrl = settings.effectivePrimaryServerUrl()
         val backupUrl = settings.effectiveBackupServerUrl()
-        for (attempt in 1..4) {
-            if (!isStreaming.get()) return
+        val disconnectStartMs = SystemClock.elapsedRealtime()
+        val timeoutSec = DISCONNECT_WATCHDOG_TIMEOUT_MS / 1000L
+        var attempt = 0
+        while (isStreaming.get()) {
+            val elapsedDisconnectedMs = SystemClock.elapsedRealtime() - disconnectStartMs
+            if (shouldStopAfterDisconnectTimeout(elapsedDisconnectedMs)) {
+                break
+            }
+            attempt++
+            val elapsedSec = (elapsedDisconnectedMs / 1000L).coerceAtMost(timeoutSec)
+            val liveTimerSec = StreamStateManager.state.value.elapsedSeconds
             ZroStreamCoordinator.updateTelemetry {
                 it.copy(
                     state = StreamLifecycleState.RECONNECTING,
-                    statusDetail = "Connection dropped. Reconnecting (attempt $attempt/4)…",
+                    statusDetail = "Connection dropped. Reconnecting (${elapsedSec}s / ${timeoutSec}s)…",
+                    durationSec = liveTimerSec,
+                    actualBitrateKbps = 0,
                     reconnectAttempt = attempt,
                     streamHealth = StreamHealth.POOR
                 )
             }
             refreshNotification()
-            // Jittered exponential backoff prevents thundering-herd reconnect spikes across concurrent users
-            delay(ZroStreamingEngine.computeReconnectBackoffMs(attempt))
+            // Jittered exponential backoff capped for responsive reconnect within the 105s watchdog window
+            val backoffMs = ZroStreamingEngine.computeReconnectBackoffMs(attempt.coerceAtMost(5))
+            val remainingMs = (DISCONNECT_WATCHDOG_TIMEOUT_MS - (SystemClock.elapsedRealtime() - disconnectStartMs))
+                .coerceAtLeast(0L)
+            if (remainingMs <= 0L) break
+            delay(minOf(backoffMs, remainingMs))
+            if (!isStreaming.get()) return
             if (!hasActiveInternetConnection()) continue
 
             val res = runCatching {
@@ -2410,7 +2442,7 @@ class StreamingForegroundService : Service() {
                 return
             }
         }
-        val errMsg = "Stream disconnected after 4 reconnection attempts. Use Reconnect to Previous Live once network stabilizes."
+        val errMsg = "Connection lost for over 90 seconds. Use Reconnect to Previous Live once network returns."
         CrashRecoveryStore.recordEvent(applicationContext, "NETWORK", errMsg)
         stopAllCaptureAndBroadcast(error = errMsg)
     }
@@ -2700,7 +2732,8 @@ class StreamingForegroundService : Service() {
                             title = activeSessionTitle,
                             rtmpUrl = finishedUrl.ifBlank { cfg.effectivePrimaryServerUrl() },
                             platformLabel = finishedPlatform,
-                            resolutionName = cfg.resolution.name,
+                            resolutionName = activeSessionResolutionName.ifBlank { cfg.resolution.name },
+                            resolutionLabel = activeSessionResolutionLabel.ifBlank { cfg.resolution.shortLabel },
                             fps = activeSessionFps,
                             bitrateKbps = activeBitrateKbps,
                             activeSceneSlotName = ZroStreamCoordinator.activeSceneSlotName,

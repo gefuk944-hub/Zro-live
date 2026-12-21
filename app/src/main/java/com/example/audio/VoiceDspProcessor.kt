@@ -152,17 +152,19 @@ class VoiceDspProcessor(private val sampleRate: Int = 48_000) {
             }
             when {
                 gateIsOpen -> 1.0f
-                closeFocus || settings.noiseCancellationLevel == NoiseCancellationLevel.VOICE_ONLY -> 0.03f
-                else -> 0.06f
+                closeFocus || settings.noiseCancellationLevel == NoiseCancellationLevel.VOICE_ONLY -> 0.02f
+                settings.noiseCancellationLevel == NoiseCancellationLevel.HIGH ||
+                    settings.noiseCancellationLevel == NoiseCancellationLevel.AI_DSP -> 0.03f
+                else -> 0.05f
             }
         }
 
         val targetCombinedGain = (ncAttenuation * gateTarget).coerceIn(0f, 1.0f)
         val micDrive = settings.micVolume.coerceIn(0f, 1.5f) * sensitivity * 1.15f
 
-        // Always engage at least an 80 Hz broadcast high-pass rumble cut (scales up to 220 Hz with wind reduction)
+        // Engage at least a 95 Hz broadcast high-pass rumble cut (scales up to 240 Hz with wind/fan reduction)
         val windStrength = if (settings.windNoiseReduction) settings.windReductionStrength.coerceIn(0f, 1f) else 0f
-        val cutoffHz = (80f + windStrength * 140f).coerceIn(80f, 220f)
+        val cutoffHz = (95f + windStrength * 145f).coerceIn(95f, 240f)
         val hpfAlpha = run {
             val rc = 1f / (2f * Math.PI.toFloat() * cutoffHz)
             val dt = 1f / sampleRate.coerceAtLeast(8000)

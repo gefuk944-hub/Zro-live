@@ -108,6 +108,26 @@ class FloatingOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
+        /**
+         * Builds WindowManager flags for the floating `Z` bubble & expanded panel:
+         * - Preserves multi-touch gaming safety (`FLAG_NOT_FOCUSABLE`, `FLAG_NOT_TOUCH_MODAL`, `FLAG_LAYOUT_IN_SCREEN`).
+         * - Applies `FLAG_SECURE` when [hideFromStream] is enabled so viewers cannot see the floating overlay on stream
+         *   while it stays fully visible & interactive on the creator's device.
+         */
+        fun computeOverlayWindowFlags(
+            hideFromStream: Boolean,
+            focusable: Boolean = false
+        ): Int {
+            var flags = OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+            if (hideFromStream) {
+                flags = flags or WindowManager.LayoutParams.FLAG_SECURE
+            }
+            if (focusable) {
+                flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
+            }
+            return flags
+        }
+
         const val CANCEL_TARGET_DIAMETER_DP = 64
         const val CANCEL_TARGET_BOTTOM_MARGIN_DP = 48
         const val CANCEL_HIT_RADIUS_DP = 68
@@ -1031,7 +1051,10 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             typeFlag,
-            OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            computeOverlayWindowFlags(
+                hideFromStream = overlaySettings.hideFloatingFromStream,
+                focusable = false
+            ),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = grav
@@ -1351,6 +1374,9 @@ class FloatingOverlayService : Service() {
                 fontSize = ZroStreamCoordinator.overlayChatFontSize.value
             )
             discoverLiveVideoIdForOverlay(force = false)
+            if (ZroStreamCoordinator.isSessionActive() && ZroStreamCoordinator.liveChatMessages.value.isEmpty()) {
+                ZroStreamCoordinator.requestRefreshLiveChat()
+            }
         }
     }
 
@@ -1453,12 +1479,10 @@ class FloatingOverlayService : Service() {
         val wm = windowManager ?: return
         val root = rootContainer ?: return
         val lp = layoutParams ?: return
-        val desiredFlags = if (focusable) {
-            (OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED) and
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
-        } else {
-            OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-        }
+        val desiredFlags = computeOverlayWindowFlags(
+            hideFromStream = ZroStreamCoordinator.currentOverlaySettings.hideFloatingFromStream,
+            focusable = focusable
+        )
         if (lp.flags != desiredFlags) {
             lp.flags = desiredFlags
             runCatching { wm.updateViewLayout(root, lp) }
@@ -1850,6 +1874,9 @@ class FloatingOverlayService : Service() {
                     fontSize = ZroStreamCoordinator.overlayChatFontSize.value
                 )
                 discoverLiveVideoIdForOverlay(force = false)
+                if (ZroStreamCoordinator.isSessionActive() && ZroStreamCoordinator.liveChatMessages.value.isEmpty()) {
+                    ZroStreamCoordinator.requestRefreshLiveChat()
+                }
             }
         } else {
             stopPreviewStaleWatchdog()
@@ -1919,17 +1946,32 @@ class FloatingOverlayService : Service() {
 
         val lp = layoutParams
         val wm = windowManager
-        if (lp != null && wm != null && !isEdgeHidden) {
-            val (grav, _, _) = cornerParams(cfg.position)
-            if (lp.gravity != grav) {
-                val (_, initX, initY) = cornerParams(cfg.position)
-                lp.gravity = grav
-                lp.x = initX
-                lp.y = initY
-                lastNonHiddenX = initX
-                lastNonHiddenY = initY
+        if (lp != null && wm != null) {
+            var needsUpdate = false
+            val isCurrentlyFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
+            val desiredFlags = computeOverlayWindowFlags(
+                hideFromStream = cfg.hideFloatingFromStream,
+                focusable = isCurrentlyFocusable
+            )
+            if (lp.flags != desiredFlags) {
+                lp.flags = desiredFlags
+                needsUpdate = true
             }
-            runCatching { wm.updateViewLayout(root, lp) }
+            if (!isEdgeHidden) {
+                val (grav, _, _) = cornerParams(cfg.position)
+                if (lp.gravity != grav) {
+                    val (_, initX, initY) = cornerParams(cfg.position)
+                    lp.gravity = grav
+                    lp.x = initX
+                    lp.y = initY
+                    lastNonHiddenX = initX
+                    lastNonHiddenY = initY
+                    needsUpdate = true
+                }
+            }
+            if (needsUpdate) {
+                runCatching { wm.updateViewLayout(root, lp) }
+            }
         }
     }
 

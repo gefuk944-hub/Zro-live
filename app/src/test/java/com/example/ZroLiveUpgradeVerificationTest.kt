@@ -1598,6 +1598,94 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(60_000, corrupted!!.first)
         assertEquals(75, corrupted.second)
     }
+
+    @Test
+    fun overlayWindowFlags_toggleFlagSecureAndKeepTouchModal() {
+        val flagSecure = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        val flagNotFocusable = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        val flagNotTouchModal = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+
+        val hiddenNonFocus = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = true, focusable = false)
+        assertTrue((hiddenNonFocus and flagSecure) != 0)
+        assertTrue((hiddenNonFocus and flagNotFocusable) != 0)
+        assertTrue((hiddenNonFocus and flagNotTouchModal) != 0)
+
+        val visibleFocus = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = false, focusable = true)
+        assertEquals(0, visibleFocus and flagSecure)
+        assertEquals(0, visibleFocus and flagNotFocusable)
+        assertTrue((visibleFocus and flagNotTouchModal) != 0)
+    }
+
+    @Test
+    fun pcmShortRingBuffer_handlesPartialReadsAndCapsExcessLatency() {
+        val ring = ZroAudioEngine.PcmShortRingBuffer(capacity = 16, maxLatencySamples = 6)
+        // Write 10 samples (0..9); ring must drop oldest 4 so only the newest 6 remain (4..9)
+        val input = ShortArray(10) { it.toShort() }
+        ring.write(input, input.size)
+        assertEquals(6, ring.availableSamples)
+
+        val firstRead = ShortArray(4)
+        assertEquals(4, ring.read(firstRead, 4))
+        assertEquals(listOf<Short>(4, 5, 6, 7), firstRead.toList())
+        assertEquals(2, ring.availableSamples)
+
+        // Request 4 when only 2 remain -> partial read of 2 (and tail zero-filled)
+        val tailRead = ShortArray(4)
+        assertEquals(2, ring.read(tailRead, 4))
+        assertEquals(listOf<Short>(8, 9), tailRead.take(2))
+        assertEquals(0, ring.availableSamples)
+    }
+
+    @Test
+    fun youtubeBroadcastInsert_enablesAutoStop() {
+        val (insertBroadcast, _) = com.example.youtube.YouTubeLiveApiClient.buildAutoSetupPayloadsJson(
+            title = "Zro AutoStop Check",
+            description = "Ensure YouTube ends stream automatically on disconnect",
+            visibility = com.example.data.model.StreamVisibility.UNLISTED,
+            resolution = VideoResolution.P1080,
+            fps = 60
+        )
+        assertTrue(insertBroadcast.getJSONObject("contentDetails").getBoolean("enableAutoStop"))
+    }
+
+    @Test
+    fun activeLiveSessionSnapshot_preserves1080p90fps20MbpsAndDerivesLabel() {
+        val explicit = JSONObject().apply {
+            put("sessionId", "s_1080")
+            put("title", "BGMI 1080p Live")
+            put("resolutionName", VideoResolution.P1080.name)
+            put("resolutionLabel", "1080p")
+            put("fps", 90)
+            put("bitrateKbps", 20_000)
+        }
+        val parsedExplicit = com.example.telemetry.ActiveLiveSessionSnapshot.fromJson(explicit.toString())
+        assertNotNull(parsedExplicit)
+        assertEquals("1080p", parsedExplicit!!.resolutionLabel)
+        assertEquals(90, parsedExplicit.fps)
+        assertEquals(20_000, parsedExplicit.bitrateKbps)
+
+        val blankLabel = JSONObject().apply {
+            put("sessionId", "s_1440")
+            put("title", "BGMI 1440p Live")
+            put("resolutionName", VideoResolution.P1440.name)
+            put("resolutionLabel", "")
+            put("fps", 60)
+            put("bitrateKbps", 14_000)
+        }
+        val parsedDerived = com.example.telemetry.ActiveLiveSessionSnapshot.fromJson(blankLabel.toString())
+        assertNotNull(parsedDerived)
+        assertEquals("1440p", parsedDerived!!.resolutionLabel)
+    }
+
+    @Test
+    fun disconnectWatchdogTimeout_triggersAt105Seconds() {
+        assertEquals(105_000L, StreamingForegroundService.DISCONNECT_WATCHDOG_TIMEOUT_MS)
+        assertFalse(StreamingForegroundService.shouldStopAfterDisconnectTimeout(0L))
+        assertFalse(StreamingForegroundService.shouldStopAfterDisconnectTimeout(90_000L))
+        assertFalse(StreamingForegroundService.shouldStopAfterDisconnectTimeout(104_999L))
+        assertTrue(StreamingForegroundService.shouldStopAfterDisconnectTimeout(105_000L))
+        assertTrue(StreamingForegroundService.shouldStopAfterDisconnectTimeout(120_000L))
+    }
 }
 
 

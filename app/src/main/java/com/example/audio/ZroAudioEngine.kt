@@ -72,6 +72,7 @@ object ZroAudioEngine {
     @Volatile private var meterEmitIntervalMs = 85L
     @Volatile private var lockedBroadcastStereo: Boolean? = null
 
+    @Volatile private var captureThread: Thread? = null
     private var captureJob: Job? = null
     private var udpReceiveJob: Job? = null
     private var udpSocket: DatagramSocket? = null
@@ -315,7 +316,7 @@ object ZroAudioEngine {
 
             return AudioRecord.Builder()
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(maxOf(minBuf * 4, frameSamples * 8))
                 .setAudioPlaybackCaptureConfig(config)
                 .build()
         }
@@ -342,9 +343,63 @@ object ZroAudioEngine {
 
             return AudioRecord.Builder()
                 .setAudioFormat(format)
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(maxOf(minBuf * 4, frameSamples * 8))
                 .setAudioPlaybackCaptureConfig(config)
                 .build()
+        }
+    }
+
+    /**
+     * Zero-allocation circular PCM-16 ring buffer with latency capping so game/voice-comm
+     * capture never crackles on partial reads and never drifts behind live video.
+     */
+    internal class PcmShortRingBuffer(
+        private val capacity: Int,
+        private val maxLatencySamples: Int = capacity
+    ) {
+        private val data = ShortArray(capacity.coerceAtLeast(1))
+        private var readIdx = 0
+        private var writeIdx = 0
+        private var count = 0
+
+        val availableSamples: Int get() = count
+
+        fun write(src: ShortArray, length: Int) {
+            val safeLen = length.coerceAtMost(src.size).coerceAtLeast(0)
+            for (i in 0 until safeLen) {
+                if (count == capacity) {
+                    readIdx = (readIdx + 1) % capacity
+                    count--
+                }
+                data[writeIdx] = src[i]
+                writeIdx = (writeIdx + 1) % capacity
+                count++
+            }
+            // Trim stale excess samples so internal game audio never plays delayed
+            if (count > maxLatencySamples) {
+                val drop = count - maxLatencySamples
+                readIdx = (readIdx + drop) % capacity
+                count -= drop
+            }
+        }
+
+        fun read(dst: ShortArray, length: Int): Int {
+            val toRead = minOf(length.coerceAtMost(dst.size), count)
+            for (i in 0 until toRead) {
+                dst[i] = data[readIdx]
+                readIdx = (readIdx + 1) % capacity
+            }
+            count -= toRead
+            if (toRead < length) {
+                dst.fill(0, toRead, minOf(length, dst.size))
+            }
+            return toRead
+        }
+
+        fun clear() {
+            readIdx = 0
+            writeIdx = 0
+            count = 0
         }
     }
 
@@ -388,7 +443,8 @@ object ZroAudioEngine {
         }
         if (!isCapturing.compareAndSet(false, true)) return
 
-        captureJob = scope.launch {
+        val thread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
             try {
                 val minBuf = AudioRecord.getMinBufferSize(
                     SAMPLE_RATE,
@@ -396,14 +452,17 @@ object ZroAudioEngine {
                     AudioFormat.ENCODING_PCM_16BIT
                 ).coerceAtLeast(FRAME_SAMPLES * 4)
 
-                // BGMI Dual Capture: VOICE_RECOGNITION (fallback CAMCORDER) prevents Android from
+                // BGMI Dual Capture: VOICE_RECOGNITION (fallback MIC/CAMCORDER) prevents Android from
                 // muting our stream microphone while BGMI's in-game team mic is active.
-                // Never request exclusive AUDIOFOCUS_GAIN.
-                val record = createBgmiSafeMicAudioRecord(minBuf * 2)
+                // Use 4x minBuf so OS scheduling jitter never drops/crackles mic frames.
+                val record = createBgmiSafeMicAudioRecord(maxOf(minBuf * 4, FRAME_SAMPLES * 8))
                 if (record == null) {
                     Log.e(TAG, "AudioRecord failed to initialize across VOICE_RECOGNITION/CAMCORDER/MIC")
                     isCapturing.set(false)
-                    return@launch
+                    return@Thread
+                }
+                if (record.sampleRate != SAMPLE_RATE) {
+                    Log.w(TAG, "Mic AudioRecord sampleRate=${record.sampleRate} differs from target $SAMPLE_RATE Hz")
                 }
                 audioRecord = record
                 attachHardwareEffects(record.audioSessionId, settingsRef.get())
@@ -413,9 +472,16 @@ object ZroAudioEngine {
                 }
                 record.startRecording()
 
+                val micRawBuf = ShortArray(FRAME_SAMPLES)
                 val micBuf = ShortArray(FRAME_SAMPLES)
+                val gameDrainBuf = ShortArray(FRAME_SAMPLES * 2)
                 val gameBuf = ShortArray(FRAME_SAMPLES)
+                val voiceCommDrainBuf = ShortArray(FRAME_SAMPLES * 2)
                 val voiceCommBuf = ShortArray(FRAME_SAMPLES)
+                // Low-latency ring buffers (~256 ms capacity, capped at ~85 ms latency to avoid audio delay)
+                val gameRing = PcmShortRingBuffer(capacity = FRAME_SAMPLES * 12, maxLatencySamples = FRAME_SAMPLES * 4)
+                val voiceCommRing = PcmShortRingBuffer(capacity = FRAME_SAMPLES * 12, maxLatencySamples = FRAME_SAMPLES * 4)
+
                 val teamPlaybackBuf = ShortArray(FRAME_SAMPLES)
                 val teamBroadcastBuf = ShortArray(FRAME_SAMPLES)
                 val musicStereoBuf = ShortArray(FRAME_SAMPLES * 2)
@@ -427,12 +493,15 @@ object ZroAudioEngine {
                 var lastSpeakingPushMs = 0L
                 var lastMeterEmitMs = 0L
                 var prevSpeaking = false
+                var micAccum = 0
+                val frameDurationUs = (FRAME_SAMPLES.toLong() * 1_000_000L) / SAMPLE_RATE
+                var nextMonotonicPtsUs = 0L
 
                 // Drain any pre-buffered stale game/voice-comm audio queued between startRecording() and loop entry
                 gameAudioRecord?.let { gRec ->
                     repeat(8) {
                         val drained = runCatching {
-                            gRec.read(gameBuf, 0, FRAME_SAMPLES, AudioRecord.READ_NON_BLOCKING)
+                            gRec.read(gameDrainBuf, 0, gameDrainBuf.size, AudioRecord.READ_NON_BLOCKING)
                         }.getOrDefault(0)
                         if (drained <= 0) return@repeat
                     }
@@ -440,18 +509,37 @@ object ZroAudioEngine {
                 voiceCommAudioRecord?.let { vRec ->
                     repeat(8) {
                         val drained = runCatching {
-                            vRec.read(voiceCommBuf, 0, FRAME_SAMPLES, AudioRecord.READ_NON_BLOCKING)
+                            vRec.read(voiceCommDrainBuf, 0, voiceCommDrainBuf.size, AudioRecord.READ_NON_BLOCKING)
                         }.getOrDefault(0)
                         if (drained <= 0) return@repeat
                     }
                 }
 
-                while (isActive && isCapturing.get()) {
-                    val read = record.read(micBuf, 0, FRAME_SAMPLES)
-                    if (read <= 0) continue
+                while (isCapturing.get() && !Thread.currentThread().isInterrupted) {
+                    val needed = FRAME_SAMPLES - micAccum
+                    val chunkRead = record.read(micRawBuf, 0, needed)
+                    if (chunkRead <= 0) {
+                        if (chunkRead == AudioRecord.ERROR_INVALID_OPERATION || chunkRead == AudioRecord.ERROR_BAD_VALUE) {
+                            Thread.sleep(10L)
+                        }
+                        continue
+                    }
+                    System.arraycopy(micRawBuf, 0, micBuf, micAccum, chunkRead)
+                    micAccum += chunkRead
+                    if (micAccum < FRAME_SAMPLES) {
+                        // Wait until we have a full exact 1024-sample AAC-LC frame to avoid partial-read crackling
+                        continue
+                    }
+                    val read = FRAME_SAMPLES
+                    micAccum = 0
+
                     val captureEndUs = System.nanoTime() / 1000L
-                    val frameDurationUs = (read.toLong() * 1_000_000L) / SAMPLE_RATE
-                    val frameStartPtsUs = (captureEndUs - frameDurationUs).coerceAtLeast(0L)
+                    val expectedPtsUs = (captureEndUs - frameDurationUs).coerceAtLeast(0L)
+                    if (nextMonotonicPtsUs == 0L || kotlin.math.abs(expectedPtsUs - nextMonotonicPtsUs) > 120_000L) {
+                        nextMonotonicPtsUs = expectedPtsUs
+                    }
+                    val frameStartPtsUs = nextMonotonicPtsUs
+                    nextMonotonicPtsUs += frameDurationUs
 
                     val currentSettings = settingsRef.get()
                     val isLight = lightweightDsp
@@ -462,26 +550,46 @@ object ZroAudioEngine {
                         sendUdpVoiceFrame(micBuf, read)
                     }
 
-                    // Read internal game audio (USAGE_GAME / USAGE_MEDIA / USAGE_UNKNOWN — unaffected by Team Mute)
+                    // Drain internal game audio (USAGE_GAME / USAGE_MEDIA / USAGE_UNKNOWN) into low-latency ring buffer
                     var gameRead = 0
                     val gRec = gameAudioRecord
                     if (gRec != null && currentSettings.gameAudioEnabled) {
-                        gameRead = try {
-                            gRec.read(gameBuf, 0, read, AudioRecord.READ_NON_BLOCKING)
-                        } catch (_: Exception) {
-                            0
+                        repeat(3) {
+                            val drained = try {
+                                gRec.read(gameDrainBuf, 0, gameDrainBuf.size, AudioRecord.READ_NON_BLOCKING)
+                            } catch (_: Exception) {
+                                0
+                            }
+                            if (drained > 0) {
+                                gameRing.write(gameDrainBuf, drained)
+                            } else {
+                                return@repeat
+                            }
                         }
+                        gameRead = gameRing.read(gameBuf, read)
+                    } else {
+                        gameRing.clear()
                     }
 
-                    // Read separate external voice-comm app audio (USAGE_VOICE_COMMUNICATION — strictly gated by Team Mute)
+                    // Drain external voice-comm app audio (USAGE_VOICE_COMMUNICATION) into ring buffer (gated by Team Mute)
                     var voiceCommRead = 0
                     val vRec = voiceCommAudioRecord
                     if (vRec != null) {
-                        voiceCommRead = try {
-                            vRec.read(voiceCommBuf, 0, read, AudioRecord.READ_NON_BLOCKING)
-                        } catch (_: Exception) {
-                            0
+                        repeat(3) {
+                            val drained = try {
+                                vRec.read(voiceCommDrainBuf, 0, voiceCommDrainBuf.size, AudioRecord.READ_NON_BLOCKING)
+                            } catch (_: Exception) {
+                                0
+                            }
+                            if (drained > 0) {
+                                voiceCommRing.write(voiceCommDrainBuf, drained)
+                            } else {
+                                return@repeat
+                            }
                         }
+                        voiceCommRead = voiceCommRing.read(voiceCommBuf, read)
+                    } else {
+                        voiceCommRing.clear()
                     }
                     val teamGainForLive = computeTeamVoiceGain(currentSettings)
 
@@ -649,8 +757,16 @@ object ZroAudioEngine {
             } finally {
                 releaseCaptureResources()
                 isCapturing.set(false)
+                if (captureThread === Thread.currentThread()) {
+                    captureThread = null
+                }
             }
+        }, "ZroAudioCaptureThread").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+            start()
         }
+        captureThread = thread
     }
 
     private fun initPlaybackTrack() {
@@ -706,6 +822,10 @@ object ZroAudioEngine {
                     enabled = settings.automaticGainControl
                 }
             }
+            Log.i(
+                TAG,
+                "Hardware DSP effects attached: NS=${nsEffect?.enabled == true} AEC=${aecEffect?.enabled == true} AGC=${agcEffect?.enabled == true}"
+            )
         } catch (e: Exception) {
             Log.w(TAG, "Hardware audio effect attachment warning: ${e.message}")
         }
@@ -886,6 +1006,8 @@ object ZroAudioEngine {
             isCapturing.set(false)
             captureJob?.cancel()
             captureJob = null
+            runCatching { captureThread?.interrupt() }
+            captureThread = null
             releaseCaptureResources()
             _meterState.update {
                 it.copy(

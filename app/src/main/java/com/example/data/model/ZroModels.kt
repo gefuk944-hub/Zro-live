@@ -466,7 +466,8 @@ data class OverlaySettings(
     val position: OverlayCorner = OverlayCorner.TOP_RIGHT,
     val showChatBubble: Boolean = true,
     val showQuickControls: Boolean = true,
-    val chatFontSize: OverlayChatFontSize = OverlayChatFontSize.MEDIUM
+    val chatFontSize: OverlayChatFontSize = OverlayChatFontSize.MEDIUM,
+    val hideFloatingFromStream: Boolean = true
 ) {
     /** Computes effective (widthDp, heightDp) respecting Shape + Size preset or Custom Size. */
     fun effectiveDimensionsDp(): Pair<Int, Int> {

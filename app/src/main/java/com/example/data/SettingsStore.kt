@@ -121,6 +121,7 @@ class SettingsStore(private val context: Context) {
         val OVERLAY_CHAT_BUBBLE = booleanPreferencesKey("overlay_chat_bubble")
         val OVERLAY_QUICK_CONTROLS = booleanPreferencesKey("overlay_quick_controls")
         val OVERLAY_CHAT_FONT_SIZE = stringPreferencesKey("overlay_chat_font_size")
+        val OVERLAY_HIDE_FROM_STREAM = booleanPreferencesKey("overlay_hide_from_stream")
 
         val NOTIF_LIVE = booleanPreferencesKey("notif_live")
         val NOTIF_TIMER = booleanPreferencesKey("notif_timer")
@@ -296,7 +297,8 @@ class SettingsStore(private val context: Context) {
                     position = OverlayCorner.entries.firstOrNull { it.name == p[Keys.OVERLAY_POS] } ?: OverlayCorner.TOP_RIGHT,
                     showChatBubble = p[Keys.OVERLAY_CHAT_BUBBLE] ?: true,
                     showQuickControls = p[Keys.OVERLAY_QUICK_CONTROLS] ?: true,
-                    chatFontSize = OverlayChatFontSize.fromName(p[Keys.OVERLAY_CHAT_FONT_SIZE])
+                    chatFontSize = OverlayChatFontSize.fromName(p[Keys.OVERLAY_CHAT_FONT_SIZE]),
+                    hideFloatingFromStream = p[Keys.OVERLAY_HIDE_FROM_STREAM] ?: true
                 ),
                 notifications = NotificationSettings(
                     liveNotificationEnabled = p[Keys.NOTIF_LIVE] ?: true,
@@ -584,6 +586,7 @@ class SettingsStore(private val context: Context) {
             p[Keys.OVERLAY_CHAT_BUBBLE] = o.showChatBubble
             p[Keys.OVERLAY_QUICK_CONTROLS] = o.showQuickControls
             p[Keys.OVERLAY_CHAT_FONT_SIZE] = o.chatFontSize.name
+            p[Keys.OVERLAY_HIDE_FROM_STREAM] = o.hideFloatingFromStream
         }
     }
 

@@ -335,7 +335,7 @@ class YouTubeLiveApiClient(
                 })
                 put("contentDetails", JSONObject().apply {
                     put("enableAutoStart", true)
-                    put("enableAutoStop", false)
+                    put("enableAutoStop", true)
                     put("enableLowLatency", true)
                     put("latencyPreference", "ultraLow")
                     put("monitorStream", JSONObject().apply {

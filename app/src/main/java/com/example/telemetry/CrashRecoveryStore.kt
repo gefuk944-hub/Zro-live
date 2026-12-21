@@ -70,6 +70,19 @@ data class ActiveLiveSessionSnapshot(
                 if (sid.isEmpty()) return null
                 val hb = o.optLong("lastHeartbeatEpochMs", 0L)
                 val upd = o.optLong("lastUpdatedEpochMs", hb)
+                val resName = o.optString("resolutionName", "P720").ifBlank { "P720" }
+                val rawLabel = o.optString("resolutionLabel", "").trim()
+                val resolvedLabel = rawLabel.ifBlank {
+                    when (resName) {
+                        "P2160" -> "4K"
+                        "P1440" -> "1440p"
+                        "P1080" -> "1080p"
+                        "P720" -> "720p"
+                        "P480" -> "480p"
+                        "P360" -> "360p"
+                        else -> "720p"
+                    }
+                }
                 ActiveLiveSessionSnapshot(
                     sessionId = sid,
                     title = o.optString("title", "Previous Live Stream"),
@@ -77,10 +90,10 @@ data class ActiveLiveSessionSnapshot(
                     visibility = o.optString("visibility", "PUBLIC"),
                     platformLabel = o.optString("platformLabel", "YouTube / RTMP"),
                     rtmpUrl = o.optString("rtmpUrl", ""),
-                    resolutionName = o.optString("resolutionName", "P720"),
-                    resolutionLabel = o.optString("resolutionLabel", "720p"),
-                    fps = o.optInt("fps", 30).coerceIn(15, 60),
-                    bitrateKbps = o.optInt("bitrateKbps", 4500).coerceIn(1000, 15000),
+                    resolutionName = resName,
+                    resolutionLabel = resolvedLabel,
+                    fps = o.optInt("fps", 30).coerceIn(15, 90),
+                    bitrateKbps = o.optInt("bitrateKbps", 4500).coerceIn(1000, 20_000),
                     activeSceneSlotName = o.optString("activeSceneSlotName", "GAMEPLAY_LIVE"),
                     startedAtEpochMs = o.optLong("startedAtEpochMs", 0L),
                     lastHeartbeatEpochMs = hb,

@@ -28,6 +28,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -36,13 +37,16 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -529,6 +533,68 @@ fun SettingsScreen(
                                         }
                                     }
                                 )
+
+                                Spacer(modifier = Modifier.height(8.dp))
+                                var showHideFloatingInfo by remember { mutableStateOf(false) }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("hide_floating_from_stream_row"),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Text(
+                                                text = "Hide Floating Icon from Stream",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = Color.White,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            IconButton(
+                                                onClick = { showHideFloatingInfo = true },
+                                                modifier = Modifier.testTag("hide_floating_info_button")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.AutoMirrored.Rounded.HelpOutline,
+                                                    contentDescription = "Hide floating from stream info",
+                                                    tint = ZroCobalt,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = "Keep floating icon & panel visible only to you (FLAG_SECURE)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Switch(
+                                        checked = settings.overlay.hideFloatingFromStream,
+                                        onCheckedChange = { hide ->
+                                            onUpdateOverlay(settings.overlay.copy(hideFloatingFromStream = hide))
+                                        },
+                                        modifier = Modifier.testTag("hide_floating_from_stream_toggle")
+                                    )
+                                }
+
+                                if (showHideFloatingInfo) {
+                                    AlertDialog(
+                                        onDismissRequest = { showHideFloatingInfo = false },
+                                        title = { Text("Hide Floating from Stream") },
+                                        text = {
+                                            Text(
+                                                "Isse aapka floating icon aur panel viewers se hide ho jata hai, lekin aapko apne phone par saaf dikhta rehta hai. Tip: Kuch Android phones par Full Screen capture mein iski jagah black box dikh sakta hai—clean stream ke liye \"Game Only\" capture mode use karein."
+                                            )
+                                        },
+                                        confirmButton = {
+                                            TextButton(onClick = { showHideFloatingInfo = false }) {
+                                                Text("Got it")
+                                            }
+                                        }
+                                    )
+                                }
 
                                 Spacer(modifier = Modifier.height(8.dp))
                                 Row(
