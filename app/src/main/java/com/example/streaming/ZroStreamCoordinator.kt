@@ -66,6 +66,9 @@ object ZroStreamCoordinator {
     private val _floatingPreviewActive = MutableStateFlow(false)
     val floatingPreviewActive: StateFlow<Boolean> = _floatingPreviewActive.asStateFlow()
 
+    private val _floatingPanelExpanded = MutableStateFlow(false)
+    val floatingPanelExpanded: StateFlow<Boolean> = _floatingPanelExpanded.asStateFlow()
+
     private val _detectedLiveVideoId = MutableStateFlow("")
     val detectedLiveVideoId: StateFlow<String> = _detectedLiveVideoId.asStateFlow()
 
@@ -238,6 +241,18 @@ object ZroStreamCoordinator {
         _floatingPreviewActive.value = active
         if (active) {
             _previewRefreshEvents.tryEmit(Unit)
+        }
+    }
+
+    fun setFloatingPanelExpanded(expanded: Boolean) {
+        _floatingPanelExpanded.value = expanded
+    }
+
+    fun effectiveCaptureMode(): CaptureMode {
+        return if (isSessionActive() || isCaptureActive()) {
+            _telemetry.value.captureMode
+        } else {
+            currentStreamSettings.captureMode
         }
     }
 
@@ -448,6 +463,8 @@ object ZroStreamCoordinator {
     fun setOverlayVisible(visible: Boolean) {
         _overlayVisible.value = visible
         if (!visible) {
+            _floatingPanelExpanded.value = false
+            _floatingPreviewActive.value = false
             _overlayEdgeHidden.value = false
         }
     }

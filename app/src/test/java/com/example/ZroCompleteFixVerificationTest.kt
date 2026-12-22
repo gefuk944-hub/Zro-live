@@ -3,9 +3,15 @@ package com.example
 import com.example.data.model.RtmpTestResult
 import com.example.data.model.StreamLifecycleState
 import com.example.data.model.StreamRuntimeTelemetry
+import android.Manifest
+import android.os.Build
+import com.example.dualphone.DropOldestFrameQueue
+import com.example.dualphone.DualMirrorCodecConfig
 import com.example.dualphone.DualPairingPayload
 import com.example.dualphone.DualPhoneProtocol
 import com.example.dualphone.QrPairingHelper
+import com.example.dualphone.UsbTetherHelper
+import com.example.dualphone.WifiDirectHelper
 import com.example.streaming.RtmpPublisher
 import com.example.studio.DualConnectionMethod
 import com.example.studio.LayerSourceType
@@ -187,15 +193,15 @@ class ZroCompleteFixVerificationTest {
     }
 
     @Test
-    fun `dual connection visible options expose QR Code, Manual Address, and Cross-Network Internet Relay`() {
+    fun `dual connection visible options expose only QR Code offline and USB Cable`() {
         assertEquals(
             listOf(
                 DualConnectionMethod.QR_PAIRING,
-                DualConnectionMethod.MANUAL_IP,
-                DualConnectionMethod.INTERNET_RELAY
+                DualConnectionMethod.USB_CABLE
             ),
             DualConnectionMethod.VISIBLE_OPTIONS
         )
+        assertFalse(DualConnectionMethod.VISIBLE_OPTIONS.contains(DualConnectionMethod.MANUAL_IP))
         assertFalse(DualConnectionMethod.VISIBLE_OPTIONS.contains(DualConnectionMethod.LOCAL_WIFI))
         assertFalse(DualConnectionMethod.VISIBLE_OPTIONS.contains(DualConnectionMethod.HOTSPOT))
     }
@@ -397,4 +403,64 @@ class ZroCompleteFixVerificationTest {
         assertTrue("Layer must stay strictly within bottom boundary", out.y + out.height <= 1.0001f)
         assertEquals("Aspect ratio must not drift when clamped at canvas edge", initialAspect, out.width / out.height, 0.02f)
     }
+
+    @Test
+    fun `usb tether helper detects usb interfaces and prioritizes arp and gateway peer ips`() {
+        assertTrue(UsbTetherHelper.isUsbInterfaceName("rndis0"))
+        assertTrue(UsbTetherHelper.isUsbInterfaceName("usb0"))
+        assertTrue(UsbTetherHelper.isUsbInterfaceName("ncm0"))
+        assertTrue(UsbTetherHelper.isUsbInterfaceName("eth0"))
+        assertFalse(UsbTetherHelper.isUsbInterfaceName("wlan0"))
+        assertFalse(UsbTetherHelper.isUsbInterfaceName("rmnet0"))
+        assertFalse(UsbTetherHelper.isUsbInterfaceName("lo"))
+
+        val candidates = UsbTetherHelper.deriveCandidatePeerIps(
+            localIp = "192.168.42.10",
+            arpPeerIps = listOf("192.168.42.55", "192.168.42.10"),
+            routeGateways = listOf("192.168.42.129", "0.0.0.0")
+        )
+        assertEquals("192.168.42.55", candidates.first())
+        assertTrue(candidates.contains("192.168.42.129"))
+        assertTrue(candidates.contains("192.168.42.1"))
+        assertFalse(candidates.contains("192.168.42.10"))
+    }
+
+    @Test
+    fun `dual mirror codec bitrate presets enforce usb and wifi direct high-quality bands`() {
+        assertEquals(16_000, DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = true))
+        assertEquals(12_000, DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = true, requestedKbps = 4_000))
+        assertEquals(20_000, DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = true, requestedKbps = 35_000))
+
+        assertEquals(12_000, DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = false))
+        assertEquals(8_000, DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = false, requestedKbps = 3_000))
+        assertEquals(15_000, DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = false, requestedKbps = 25_000))
+    }
+
+    @Test
+    fun `drop oldest frame queue drops stale p frames and clears backlog on fresh keyframe`() {
+        val queue = DropOldestFrameQueue<String>(maxQueuedFrames = 3)
+        queue.offer(isKeyFrame = false, item = "p1")
+        queue.offer(isKeyFrame = false, item = "p2")
+        queue.offer(isKeyFrame = false, item = "p3")
+        queue.offer(isKeyFrame = false, item = "p4")
+
+        assertEquals(3, queue.size)
+        assertEquals(1, queue.droppedCount.get())
+        assertEquals("p2", queue.poll(50)?.second)
+
+        // Fill again and push keyframe -> clears all stale frames immediately
+        queue.offer(isKeyFrame = false, item = "p5")
+        queue.offer(isKeyFrame = true, item = "idr6")
+        assertEquals(1, queue.size)
+        assertEquals("idr6", queue.poll(50)?.second)
+    }
+
+    @Test
+    fun `wifi direct permission helper selects nearby wifi on api 33+ and fine location on api 32 and below`() {
+        assertEquals(Manifest.permission.NEARBY_WIFI_DEVICES, WifiDirectHelper.requiredPermissionForSdk(Build.VERSION_CODES.TIRAMISU))
+        assertEquals(Manifest.permission.NEARBY_WIFI_DEVICES, WifiDirectHelper.requiredPermissionForSdk(36))
+        assertEquals(Manifest.permission.ACCESS_FINE_LOCATION, WifiDirectHelper.requiredPermissionForSdk(Build.VERSION_CODES.S_V2))
+        assertEquals(Manifest.permission.ACCESS_FINE_LOCATION, WifiDirectHelper.requiredPermissionForSdk(Build.VERSION_CODES.Q))
+    }
 }
+

@@ -2,7 +2,9 @@ package com.example.dualphone
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.net.Network
 import android.util.Log
+import android.view.Surface
 import com.example.studio.DualConnectionMethod
 import com.example.studio.DualLinkState
 import com.example.studio.DualPhoneRole
@@ -11,6 +13,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -35,75 +38,114 @@ import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
-import kotlinx.coroutines.channels.Channel
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.Response
-import okhttp3.WebSocket
-import okhttp3.WebSocketListener
-import okio.ByteString
-import okio.ByteString.Companion.toByteString
 import java.security.MessageDigest
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.random.Random
 
 /**
- * Real LAN / Mobile Hotspot Dual-Phone Streaming Engine:
- * - Phone 2 (Studio Host): opens Control TCP socket + Mirror Video TCP socket, validates cryptographic session token,
- *   measures real PING/PONG RTT latency, receives low-latency mirrored gameplay frames, and dispatches Remote Control commands.
- * - Phone 1 (Gameplay Client): connects via QR payload or Manual IP, authenticates with token,
- *   streams compressed gameplay frames to Phone 2, executes incoming Remote Control commands, and auto-reconnects if dropped.
+ * Ultra-low-latency Dual-Phone Offline Mirroring Engine:
+ * - Supports ONLY local/offline zero-router transports:
+ *   1. **USB Cable (Zero Lag)** — auto-detects `rndis0`/`usb0`/`ncm0` tethering interfaces, 12–20 Mbps.
+ *   2. **QR Code (No Wi-Fi)** — Wi-Fi Direct (`WifiP2pManager`) / LocalOnlyHotspot fallback, 8–15 Mbps.
+ * - All OkHttp `wss://` relay code has been completely removed.
+ * - Carries hardware-encoded **1080p 60fps H.264 video + 48 kHz AAC audio** over `tcpNoDelay = true`
+ *   TCP sockets with 256 KB buffers and drop-oldest queue semantics.
+ * - Decodes directly onto Phone 2's bound `Surface` (Studio Preview `TextureView` or
+ *   `GlLiveStreamCompositor.virtualDisplaySurface`) with zero CPU `Bitmap` copies.
  */
 class DualPhoneEngine {
 
     companion object {
         private const val TAG = "DualPhoneEngine"
-        private const val MAX_MIRROR_FRAME_BYTES = 1_500_000
+        private const val MAX_MIRROR_FRAME_BYTES = DualMirrorCodecConfig.MAX_VIDEO_PACKET_BYTES
         val shared = DualPhoneEngine()
 
-        fun discoverLocalIpv4Address(): String {
+        fun discoverLocalIpv4Address(preferUsb: Boolean = false): String {
             return runCatching {
-                var fallback: String? = null
+                var wifiFallback: String? = null
+                var anyFallback: String? = null
                 val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "127.0.0.1"
                 for (ni in interfaces) {
                     if (!ni.isUp || ni.isLoopback) continue
                     val name = ni.name.lowercase()
-                    val preferred = name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("swlan") || name.startsWith("eth")
+                    val isUsb = UsbTetherHelper.isUsbInterfaceName(name)
+                    val isWifiDirect = name.startsWith("p2p") || name.startsWith("ap") || name.startsWith("swlan")
+                    val isWifi = name.startsWith("wlan")
                     for (addr in ni.inetAddresses) {
-                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                             val host = addr.hostAddress ?: continue
-                            if (preferred) return host
-                            if (fallback == null) fallback = host
+                            if (preferUsb && isUsb) return host
+                            if (!preferUsb && isWifiDirect) return host
+                            if (isWifi && wifiFallback == null) wifiFallback = host
+                            if (isUsb && anyFallback == null) anyFallback = host
+                            if (anyFallback == null) anyFallback = host
                         }
                     }
                 }
-                fallback ?: "127.0.0.1"
+                wifiFallback ?: anyFallback ?: "127.0.0.1"
             }.getOrDefault("127.0.0.1")
         }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private val _telemetry = MutableStateFlow(
-        DualPhoneTelemetry(localIp = "127.0.0.1")
-    )
+    private val _telemetry = MutableStateFlow(DualPhoneTelemetry(localIp = "127.0.0.1"))
     val telemetry: StateFlow<DualPhoneTelemetry> = _telemetry.asStateFlow()
 
     init {
         scope.launch {
-            val ip = discoverLocalIpv4Address()
-            _telemetry.update { if (it.localIp == "127.0.0.1" || it.localIp.isBlank()) it.copy(localIp = ip) else it }
+            val usb = UsbTetherHelper.scanUsbNetwork()
+            val ip = if (usb.detected) usb.localIp else discoverLocalIpv4Address()
+            _telemetry.update {
+                it.copy(
+                    localIp = if (it.localIp == "127.0.0.1" || it.localIp.isBlank()) ip else it.localIp,
+                    usbDetected = usb.detected,
+                    usbInterfaceName = usb.interfaceName
+                )
+            }
         }
     }
 
+    // Legacy JPEG fallback bitmap flow (used only when hardware H.264 isn't active)
     private val _mirroredFrame = MutableStateFlow<Bitmap?>(null)
     val mirroredFrame: StateFlow<Bitmap?> = _mirroredFrame.asStateFlow()
 
     private val _incomingCommands = MutableSharedFlow<DualRemoteCommand>(extraBufferCapacity = 32)
     val incomingCommands: SharedFlow<DualRemoteCommand> = _incomingCommands.asSharedFlow()
+
+    // Fired on Phone 1 whenever Phone 2 requests an instant IDR keyframe (e.g., new surface bound)
+    private val _keyframeRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
+    val keyframeRequests: SharedFlow<Unit> = _keyframeRequests.asSharedFlow()
+
+    // Hardware H.264 + AAC decoders for Phone 2 (zero-copy Surface rendering!)
+    private val h264Decoder = DualMirrorH264Decoder(
+        onDecodedSizeChanged = { w, h ->
+            _telemetry.update { it.copy(mirroredResolution = "${w}x${h}") }
+        },
+        onRequestKeyframe = { sendKeyframeRequest() }
+    )
+    private val aacDecoder = DualMirrorAacDecoder()
+
+    @Volatile private var previewSurface: Surface? = null
+    @Volatile private var compositorSurface: Surface? = null
+
+    fun setPreviewDecoderSurface(surface: Surface?) {
+        previewSurface = surface?.takeIf { it.isValid }
+        syncActiveDecoderSurface()
+    }
+
+    fun setCompositorDecoderSurface(surface: Surface?) {
+        compositorSurface = surface?.takeIf { it.isValid }
+        syncActiveDecoderSurface()
+    }
+
+    private fun syncActiveDecoderSurface() {
+        // When Phone 2 is actively streaming to YouTube, decode straight into the GL OES compositor surface!
+        val chosen = compositorSurface?.takeIf { it.isValid } ?: previewSurface?.takeIf { it.isValid }
+        h264Decoder.setOutputSurface(chosen)
+    }
 
     private var controlServerSocket: ServerSocket? = null
     private var videoServerSocket: ServerSocket? = null
@@ -112,6 +154,13 @@ class DualPhoneEngine {
 
     @Volatile private var controlWriter: BufferedWriter? = null
     @Volatile private var videoDataOut: DataOutputStream? = null
+
+    // Cached H.264/AAC headers on Phone 1 so reconnects immediately push SPS/PPS/ASC!
+    @Volatile private var cachedVideoConfig: VideoConfigPacket? = null
+    @Volatile private var cachedAudioConfig: AudioConfigPacket? = null
+
+    data class VideoConfigPacket(val width: Int, val height: Int, val fps: Int, val sps: ByteArray, val pps: ByteArray)
+    data class AudioConfigPacket(val sampleRate: Int, val channels: Int, val asc: ByteArray)
 
     private var controlLoopJob: Job? = null
     private var videoLoopJob: Job? = null
@@ -124,66 +173,99 @@ class DualPhoneEngine {
     private val bytesCounter = AtomicLong(0L)
     private val droppedMirrorFrames = AtomicInteger(0)
 
-    private var videoSenderJob: Job? = null
     private val latestMirrorFrameChannel = Channel<ByteArray>(capacity = Channel.CONFLATED)
+    private var jpegFallbackSenderJob: Job? = null
 
-    // Secure Internet Relay (wss:// WebSocket via OkHttp) for mobile data & different Wi-Fi networks
-    private val relayHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(15, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
-    }
-    @Volatile private var activeRelaySocket: WebSocket? = null
-    private var relayFrameSenderJob: Job? = null
-
+    @Volatile private var peerWifiNetwork: Network? = null
     private var lastConnectIp: String = ""
     private var lastConnectControlPort: Int = DualPhoneProtocol.DEFAULT_CONTROL_PORT
     private var lastConnectVideoPort: Int = DualPhoneProtocol.DEFAULT_VIDEO_PORT
     private var lastConnectToken: String = ""
     private var lastConnectDeviceName: String = "Phone 1 Gameplay"
     private var lastConnectMethod: DualConnectionMethod = DualConnectionMethod.QR_PAIRING
-    private var lastRelayServerUrl: String = ""
+    private var lastManualUsbIp: String = ""
 
     fun setRole(role: DualPhoneRole) {
         if (_telemetry.value.role != role) {
             disconnect(clearRole = false)
         }
+        val usb = UsbTetherHelper.scanUsbNetwork()
+        val preferUsb = _telemetry.value.connectionMethod == DualConnectionMethod.USB_CABLE
         _telemetry.update {
             it.copy(
                 role = role,
-                localIp = discoverLocalIpv4Address(),
+                localIp = if (preferUsb && usb.detected) usb.localIp else discoverLocalIpv4Address(preferUsb),
+                usbDetected = usb.detected,
+                usbInterfaceName = usb.interfaceName,
                 lastError = null
             )
         }
     }
 
     fun setConnectionMethod(method: DualConnectionMethod) {
-        _telemetry.update { it.copy(connectionMethod = method, localIp = discoverLocalIpv4Address()) }
+        val usb = UsbTetherHelper.scanUsbNetwork()
+        val preferUsb = method == DualConnectionMethod.USB_CABLE
+        _telemetry.update {
+            it.copy(
+                connectionMethod = method,
+                localIp = if (preferUsb && usb.detected) usb.localIp else discoverLocalIpv4Address(preferUsb),
+                usbDetected = usb.detected,
+                usbInterfaceName = usb.interfaceName,
+                transportModeLabel = if (preferUsb) "USB Cable (Zero Lag)" else "QR / Wi-Fi Direct"
+            )
+        }
     }
 
     fun setAutoReconnect(enabled: Boolean) {
         _telemetry.update { it.copy(autoReconnect = enabled) }
     }
 
+    fun updateUsbStatus(info: UsbNetworkInfo) {
+        _telemetry.update { prev ->
+            val shouldSwapIp = prev.connectionMethod == DualConnectionMethod.USB_CABLE && info.detected
+            prev.copy(
+                usbDetected = info.detected,
+                usbInterfaceName = info.interfaceName,
+                localIp = if (shouldSwapIp) info.localIp else prev.localIp,
+                signalQualityLabel = when {
+                    prev.linkState == DualLinkState.CONNECTED -> prev.signalQualityLabel
+                    prev.connectionMethod == DualConnectionMethod.USB_CABLE && info.detected -> "USB Ready (${info.interfaceName})"
+                    prev.connectionMethod == DualConnectionMethod.USB_CABLE -> "Waiting for USB..."
+                    else -> prev.signalQualityLabel
+                }
+            )
+        }
+    }
+
+    fun updateWifiCredentials(ssid: String, password: String, ownerIp: String = "") {
+        _telemetry.update { prev ->
+            prev.copy(
+                wifiSsid = ssid,
+                wifiPassword = password,
+                localIp = if (ownerIp.isNotBlank()) ownerIp else prev.localIp
+            )
+        }
+    }
+
     fun refreshLocalIp(): String {
-        val ip = discoverLocalIpv4Address()
+        val preferUsb = _telemetry.value.connectionMethod == DualConnectionMethod.USB_CABLE
+        val ip = discoverLocalIpv4Address(preferUsb)
         _telemetry.update { it.copy(localIp = ip) }
         return ip
     }
 
-    fun setRelayServerUrl(url: String) {
-        val clean = url.trim()
-        lastRelayServerUrl = clean
-        _telemetry.update { it.copy(relayServerUrl = clean) }
-    }
-
     fun currentPairingUri(hostName: String = "Zro Studio"): String {
         val t = _telemetry.value
-        val ip = t.localIp.ifBlank { discoverLocalIpv4Address() }
-        val token = t.pairingToken.ifBlank { DualPhoneProtocol.generateSecureToken() }
+        val ip = t.localIp.ifBlank { discoverLocalIpv4Address(t.connectionMethod == DualConnectionMethod.USB_CABLE) }
+        val token = t.pairingToken.ifBlank {
+            if (t.connectionMethod == DualConnectionMethod.USB_CABLE) DualPhoneProtocol.DEFAULT_USB_TOKEN
+            else DualPhoneProtocol.generateSecureToken()
+        }
+        val mode = when {
+            t.connectionMethod == DualConnectionMethod.USB_CABLE -> DualPhoneProtocol.MODE_USB
+            t.transportModeLabel.contains("Hotspot", ignoreCase = true) -> DualPhoneProtocol.MODE_HOTSPOT
+            else -> DualPhoneProtocol.MODE_WIFI_DIRECT
+        }
         return DualPhoneProtocol.buildPairingUri(
             DualPairingPayload(
                 ip = ip,
@@ -191,14 +273,48 @@ class DualPhoneEngine {
                 videoPort = t.videoPort,
                 token = token,
                 hostName = hostName,
-                relayUrl = t.relayServerUrl
+                ssid = t.wifiSsid,
+                password = t.wifiPassword,
+                mode = mode
             )
         )
     }
 
     /**
-     * Phone 2 (Streaming Studio Host): starts secure TCP control + video mirroring servers.
-     * Supports ephemeral ports (port = 0) for isolated unit tests as well as default ports 47920/47921.
+     * Phone 2 (Studio Host) for **USB Cable (Zero Lag)** mirroring.
+     * Binds local control + video/audio mirror servers and keeps Phone 2's own screen uncaptured.
+     */
+    fun startPhone2UsbHost(
+        hostDeviceName: String = "Zro Studio (Phone 2)",
+        usbInfo: UsbNetworkInfo = UsbTetherHelper.scanUsbNetwork(),
+        presetToken: String = DualPhoneProtocol.DEFAULT_USB_TOKEN
+    ) {
+        updateUsbStatus(usbInfo)
+        val ip = if (usbInfo.detected && usbInfo.localIp.isNotBlank()) {
+            usbInfo.localIp
+        } else {
+            discoverLocalIpv4Address(preferUsb = true)
+        }
+        startPhone2Host(
+            hostDeviceName = hostDeviceName,
+            controlPort = DualPhoneProtocol.DEFAULT_CONTROL_PORT,
+            videoPort = DualPhoneProtocol.DEFAULT_VIDEO_PORT,
+            method = DualConnectionMethod.USB_CABLE,
+            presetToken = presetToken,
+            preferredIpOverride = ip
+        )
+        _telemetry.update {
+            it.copy(
+                usbDetected = usbInfo.detected,
+                usbInterfaceName = usbInfo.interfaceName,
+                transportModeLabel = "USB Cable (Zero Lag)",
+                signalQualityLabel = if (usbInfo.detected) "USB Host Ready — Waiting for Phone 1" else "Waiting for USB..."
+            )
+        }
+    }
+
+    /**
+     * Phone 2 (Streaming Studio Host): opens low-latency `tcpNoDelay` control + H.264/AAC mirror servers.
      */
     fun startPhone2Host(
         hostDeviceName: String = "Zro Studio (Phone 2)",
@@ -206,37 +322,21 @@ class DualPhoneEngine {
         videoPort: Int = DualPhoneProtocol.DEFAULT_VIDEO_PORT,
         method: DualConnectionMethod = _telemetry.value.connectionMethod,
         presetToken: String? = null,
-        preferredIpOverride: String? = null
+        preferredIpOverride: String? = null,
+        transportLabel: String? = null
     ) {
         disconnect(clearRole = false)
         intentionalStop.set(false)
 
-        val token = presetToken?.takeIf { it.length >= 4 } ?: DualPhoneProtocol.generateSecureToken()
+        val token = presetToken?.takeIf { it.length >= 4 }
+            ?: if (method == DualConnectionMethod.USB_CABLE) DualPhoneProtocol.DEFAULT_USB_TOKEN
+            else DualPhoneProtocol.generateSecureToken()
+
+        val preferUsb = method == DualConnectionMethod.USB_CABLE
         val ip = preferredIpOverride?.trim()?.takeIf { DualPhoneProtocol.isValidIpv4OrHost(it) }
-            ?: discoverLocalIpv4Address()
+            ?: discoverLocalIpv4Address(preferUsb = preferUsb)
 
-        val relayUrl = _telemetry.value.relayServerUrl.trim()
-        if (method == DualConnectionMethod.INTERNET_RELAY && !DualPhoneProtocol.isValidRelayUrl(relayUrl)) {
-            _telemetry.update {
-                it.copy(
-                    role = DualPhoneRole.PHONE2_STUDIO,
-                    connectionMethod = method,
-                    linkState = DualLinkState.ERROR,
-                    signalQualityLabel = "Relay URL Required",
-                    lastError = "Enter a valid secure WebSocket relay URL (wss://...) to connect phones over mobile data or different Wi-Fi networks."
-                )
-            }
-            return
-        }
-
-        if (method == DualConnectionMethod.INTERNET_RELAY) {
-            startPhone2RelayHost(
-                relayUrl = relayUrl,
-                hostDeviceName = hostDeviceName,
-                presetToken = token
-            )
-            return
-        }
+        val label = transportLabel ?: if (preferUsb) "USB Cable (Zero Lag)" else "QR / Wi-Fi Direct"
 
         controlLoopJob = scope.launch {
             try {
@@ -259,29 +359,15 @@ class DualPhoneEngine {
                         pairingToken = token,
                         connectedDeviceName = "",
                         peerIp = "",
-                        transportModeLabel = "Direct LAN",
-                        signalQualityLabel = "Waiting for Phone 1",
+                        transportModeLabel = label,
+                        signalQualityLabel = if (preferUsb) "Waiting for USB..." else "Waiting for Phone 1",
                         latencyMs = 0,
                         lastError = null
                     )
                 }
 
-                // If user also configured a relay URL, keep relay standby connected simultaneously so Phone 1 can join via mobile data!
-                if (DualPhoneProtocol.isValidRelayUrl(relayUrl)) {
-                    openRelaySocket(
-                        relayUrl = relayUrl,
-                        roomToken = token,
-                        isStudioHost = true,
-                        localDeviceName = hostDeviceName
-                    )
-                }
+                videoLoopJob = scope.launch { runPhone2MirrorAcceptLoop(vServer) }
 
-                // Launch video accept loop
-                videoLoopJob = scope.launch {
-                    runPhone2VideoAcceptLoop(vServer)
-                }
-
-                // Control accept loop
                 while (isActive && !intentionalStop.get() && !cServer.isClosed) {
                     val client = try {
                         cServer.accept()
@@ -309,11 +395,13 @@ class DualPhoneEngine {
         return try {
             ServerSocket().apply {
                 reuseAddress = true
+                receiveBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
                 bind(InetSocketAddress(preferredPort))
             }
         } catch (_: Exception) {
             ServerSocket().apply {
                 reuseAddress = true
+                receiveBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
                 bind(InetSocketAddress(0))
             }
         }
@@ -331,7 +419,6 @@ class DualPhoneEngine {
             val reader = BufferedReader(InputStreamReader(client.getInputStream(), Charsets.UTF_8))
             val writer = BufferedWriter(OutputStreamWriter(client.getOutputStream(), Charsets.UTF_8))
 
-            // 1. Require AUTH handshake as first message
             val firstLine = reader.readLine()
             val authObj = firstLine?.let { runCatching { JSONObject(it) }.getOrNull() }
             if (authObj == null || authObj.optString("type") != DualPhoneProtocol.MSG_AUTH) {
@@ -341,8 +428,8 @@ class DualPhoneEngine {
             }
             val providedToken = authObj.optString("token", "")
             val tokenValid = MessageDigest.isEqual(
-                providedToken.toByteArray(Charsets.UTF_8),
-                expectedToken.toByteArray(Charsets.UTF_8)
+                providedToken.trim().uppercase().toByteArray(Charsets.UTF_8),
+                expectedToken.trim().uppercase().toByteArray(Charsets.UTF_8)
             )
             if (!tokenValid) {
                 writeLineSafe(writer, DualPhoneProtocol.encodeAuthFail("Invalid pairing token."))
@@ -352,7 +439,7 @@ class DualPhoneEngine {
             }
 
             val peerName = authObj.optString("deviceName", "Phone 1 Gameplay")
-            val peerAddress = client.inetAddress?.hostAddress ?: "LAN"
+            val peerAddress = client.inetAddress?.hostAddress ?: "Direct"
 
             runCatching { activeControlSocket?.close() }
             activeControlSocket = client
@@ -361,27 +448,26 @@ class DualPhoneEngine {
 
             writeLineSafe(writer, DualPhoneProtocol.encodeAuthOk(hostDeviceName, videoPort))
 
+            val isUsb = _telemetry.value.connectionMethod == DualConnectionMethod.USB_CABLE
             _telemetry.update {
                 it.copy(
                     linkState = DualLinkState.CONNECTED,
                     connectedDeviceName = peerName,
                     peerIp = peerAddress,
-                    signalQualityLabel = "Strong LAN",
+                    signalQualityLabel = if (isUsb) "USB Connected" else "Wi-Fi Direct Connected",
                     lastError = null
                 )
             }
 
-            // Start real PING RTT measurement every 1.5s
             pingJob?.cancel()
             pingJob = scope.launch {
                 while (isActive && activeControlSocket == client && !client.isClosed) {
                     val sent = writeLineSafe(writer, DualPhoneProtocol.encodePing(System.currentTimeMillis()))
                     if (!sent) break
-                    delay(1500L)
+                    delay(1200L)
                 }
             }
 
-            // Read control messages from Phone 1
             while (!intentionalStop.get() && !client.isClosed) {
                 val line = reader.readLine() ?: break
                 val obj = runCatching { JSONObject(line) }.getOrNull() ?: continue
@@ -390,11 +476,12 @@ class DualPhoneEngine {
                         val sentTs = obj.optLong("ts", 0L)
                         if (sentTs > 0L) {
                             val rtt = (System.currentTimeMillis() - sentTs).toInt().coerceAtLeast(1)
+                            val prefix = if (isUsb) "USB" else "Direct"
                             val quality = when {
-                                rtt <= 25 -> "Excellent (${rtt}ms)"
-                                rtt <= 70 -> "Good (${rtt}ms)"
-                                rtt <= 150 -> "Fair (${rtt}ms)"
-                                else -> "High Latency (${rtt}ms)"
+                                rtt <= 12 -> "$prefix Ultra (${rtt}ms)"
+                                rtt <= 35 -> "$prefix Excellent (${rtt}ms)"
+                                rtt <= 80 -> "$prefix Good (${rtt}ms)"
+                                else -> "$prefix Fair (${rtt}ms)"
                             }
                             _telemetry.update { it.copy(latencyMs = rtt, signalQualityLabel = quality) }
                         }
@@ -415,6 +502,9 @@ class DualPhoneEngine {
                     DualPhoneProtocol.MSG_COMMAND -> {
                         _incomingCommands.tryEmit(DualPhoneProtocol.decodeCommand(obj))
                     }
+                    DualPhoneProtocol.MSG_REQUEST_KEYFRAME -> {
+                        _keyframeRequests.tryEmit(Unit)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -428,11 +518,12 @@ class DualPhoneEngine {
             runCatching { client.close() }
             if (!intentionalStop.get() && controlServerSocket?.isClosed == false) {
                 _mirroredFrame.value = null
+                val isUsb = _telemetry.value.connectionMethod == DualConnectionMethod.USB_CABLE
                 _telemetry.update {
                     it.copy(
                         linkState = DualLinkState.HOSTING,
                         connectedDeviceName = "",
-                        signalQualityLabel = "Waiting for Phone 1",
+                        signalQualityLabel = if (isUsb) "Waiting for USB..." else "Waiting for Phone 1",
                         mirroredFps = 0,
                         uploadKbps = 0
                     )
@@ -441,7 +532,13 @@ class DualPhoneEngine {
         }
     }
 
-    private suspend fun runPhone2VideoAcceptLoop(vServer: ServerSocket) {
+    /**
+     * Phone 2 high-speed mirror receiver loop:
+     * Reads binary framed **H.264 video** (`PKT_VIDEO_CONFIG`/`PKT_VIDEO_FRAME`), **AAC audio**
+     * (`PKT_AUDIO_CONFIG`/`PKT_AUDIO_FRAME`), and legacy JPEG fallback packets straight off a
+     * `tcpNoDelay = true` socket and feeds them to zero-copy hardware decoders.
+     */
+    private suspend fun runPhone2MirrorAcceptLoop(vServer: ServerSocket) {
         while (!intentionalStop.get() && !vServer.isClosed) {
             val client = try {
                 vServer.accept()
@@ -450,58 +547,140 @@ class DualPhoneEngine {
             }
             try {
                 client.tcpNoDelay = true
-                client.receiveBufferSize = 128 * 1024
+                client.receiveBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
                 client.soTimeout = 4000
-                val dataIn = DataInputStream(BufferedInputStream(client.getInputStream(), 131072))
+                val dataIn = DataInputStream(
+                    BufferedInputStream(client.getInputStream(), DualMirrorCodecConfig.SOCKET_BUFFER_BYTES)
+                )
 
-                // Security: authenticate the video mirror socket with the active pairing token
                 val presentedToken = runCatching { dataIn.readUTF().trim().uppercase() }.getOrNull().orEmpty()
                 val expectedToken = _telemetry.value.pairingToken.trim().uppercase()
-                val tokenValid = expectedToken.isNotBlank() && java.security.MessageDigest.isEqual(
+                val tokenValid = expectedToken.isNotBlank() && MessageDigest.isEqual(
                     presentedToken.toByteArray(Charsets.UTF_8),
                     expectedToken.toByteArray(Charsets.UTF_8)
                 )
                 if (!tokenValid) {
-                    Log.w(TAG, "Rejected unauthenticated video mirror connection")
+                    Log.w(TAG, "Rejected unauthenticated mirror connection")
                     runCatching { client.close() }
                     continue
                 }
                 client.soTimeout = 0
                 activeVideoSocket = client
+                syncActiveDecoderSurface()
 
                 var lastStatMs = System.currentTimeMillis()
                 var framesInSec = 0
                 var bytesInSec = 0L
 
                 while (!intentionalStop.get() && !client.isClosed) {
-                    val frameLen = dataIn.readInt()
-                    if (frameLen <= 0 || frameLen > MAX_MIRROR_FRAME_BYTES) break
-                    val frameBytes = ByteArray(frameLen)
-                    dataIn.readFully(frameBytes)
-                    val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, frameLen)
-                    if (bmp != null) {
-                        _mirroredFrame.value = bmp
-                        framesInSec++
-                        bytesInSec += frameLen
-                        val now = System.currentTimeMillis()
-                        if (now - lastStatMs >= 1000L) {
-                            val kbps = ((bytesInSec * 8L) / 1000L).toInt()
+                    val pktType = dataIn.readByte()
+                    when (pktType) {
+                        DualPhoneProtocol.PKT_VIDEO_CONFIG -> {
+                            val w = dataIn.readInt()
+                            val h = dataIn.readInt()
+                            val fps = dataIn.readInt()
+                            val spsLen = dataIn.readInt()
+                            if (spsLen <= 0 || spsLen > 65536) break
+                            val sps = ByteArray(spsLen)
+                            dataIn.readFully(sps)
+                            val ppsLen = dataIn.readInt()
+                            if (ppsLen <= 0 || ppsLen > 65536) break
+                            val pps = ByteArray(ppsLen)
+                            dataIn.readFully(pps)
+                            h264Decoder.configure(w, h, sps, pps)
                             _telemetry.update {
                                 it.copy(
-                                    mirroredFps = framesInSec,
-                                    mirroredResolution = "${bmp.width}x${bmp.height}",
-                                    uploadKbps = kbps,
-                                    lastFrameEpochMs = now
+                                    mirroredResolution = "${w}x${h}",
+                                    mirrorCodecLabel = "H.264 HW @ ${fps}fps"
                                 )
                             }
-                            framesInSec = 0
-                            bytesInSec = 0L
-                            lastStatMs = now
+                        }
+
+                        DualPhoneProtocol.PKT_VIDEO_FRAME -> {
+                            val ptsUs = dataIn.readLong()
+                            val isKey = dataIn.readByte().toInt() != 0
+                            val len = dataIn.readInt()
+                            if (len <= 0 || len > MAX_MIRROR_FRAME_BYTES) break
+                            val payload = ByteArray(len)
+                            dataIn.readFully(payload)
+                            h264Decoder.enqueueFrame(ptsUs, isKey, payload)
+                            framesInSec++
+                            bytesInSec += len
+                            val now = System.currentTimeMillis()
+                            if (now - lastStatMs >= 1000L) {
+                                val elapsed = (now - lastStatMs).coerceAtLeast(1L)
+                                val kbps = ((bytesInSec * 8L) / elapsed).toInt()
+                                _telemetry.update {
+                                    it.copy(
+                                        mirroredFps = framesInSec,
+                                        uploadKbps = kbps,
+                                        lastFrameEpochMs = now
+                                    )
+                                }
+                                framesInSec = 0
+                                bytesInSec = 0L
+                                lastStatMs = now
+                            }
+                        }
+
+                        DualPhoneProtocol.PKT_AUDIO_CONFIG -> {
+                            val sr = dataIn.readInt()
+                            val ch = dataIn.readInt()
+                            val ascLen = dataIn.readInt()
+                            if (ascLen <= 0 || ascLen > 1024) break
+                            val asc = ByteArray(ascLen)
+                            dataIn.readFully(asc)
+                            aacDecoder.configure(sr, ch, asc)
+                        }
+
+                        DualPhoneProtocol.PKT_AUDIO_FRAME -> {
+                            val ptsUs = dataIn.readLong()
+                            val len = dataIn.readInt()
+                            if (len <= 0 || len > DualMirrorCodecConfig.MAX_AUDIO_PACKET_BYTES) break
+                            val payload = ByteArray(len)
+                            dataIn.readFully(payload)
+                            aacDecoder.enqueueAudio(ptsUs, payload)
+                            bytesInSec += len
+                        }
+
+                        DualPhoneProtocol.PKT_JPEG_FALLBACK -> {
+                            val len = dataIn.readInt()
+                            if (len <= 0 || len > MAX_MIRROR_FRAME_BYTES) break
+                            val frameBytes = ByteArray(len)
+                            dataIn.readFully(frameBytes)
+                            val bmp = BitmapFactory.decodeByteArray(frameBytes, 0, len)
+                            if (bmp != null) {
+                                _mirroredFrame.value = bmp
+                                framesInSec++
+                                bytesInSec += len
+                                val now = System.currentTimeMillis()
+                                if (now - lastStatMs >= 1000L) {
+                                    val elapsed = (now - lastStatMs).coerceAtLeast(1L)
+                                    val kbps = ((bytesInSec * 8L) / elapsed).toInt()
+                                    _telemetry.update {
+                                        it.copy(
+                                            mirroredFps = framesInSec,
+                                            mirroredResolution = "${bmp.width}x${bmp.height}",
+                                            mirrorCodecLabel = "JPEG Fallback",
+                                            uploadKbps = kbps,
+                                            lastFrameEpochMs = now
+                                        )
+                                    }
+                                    framesInSec = 0
+                                    bytesInSec = 0L
+                                    lastStatMs = now
+                                }
+                            }
+                        }
+
+                        else -> {
+                            Log.w(TAG, "Unknown mirror packet type: $pktType")
+                            break
                         }
                     }
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "Video mirror stream closed: ${e.message}")
+                Log.w(TAG, "Mirror stream closed: ${e.message}")
             } finally {
                 if (activeVideoSocket == client) {
                     activeVideoSocket = null
@@ -513,346 +692,57 @@ class DualPhoneEngine {
     }
 
     /**
-     * Phone 2 (Streaming Studio Host) over Mobile Data / Different Wi-Fi via secure wss:// WebSocket Relay.
+     * Phone 1 (Gameplay Client) for **USB Cable (Zero Lag)** mirroring.
+     * Automatically scans USB tethering interfaces (`rndis0`, `usb0`, `ncm0`) and tries each
+     * candidate host IP (plus optional [manualFallbackIp]) with zero typing needed on most devices.
      */
-    fun startPhone2RelayHost(
-        relayUrl: String,
-        hostDeviceName: String = "Zro Studio (Phone 2)",
-        presetToken: String? = null
-    ) {
-        val cleanRelay = relayUrl.trim()
-        if (!DualPhoneProtocol.isValidRelayUrl(cleanRelay)) {
-            _telemetry.update {
-                it.copy(
-                    linkState = DualLinkState.ERROR,
-                    signalQualityLabel = "Relay URL Invalid",
-                    lastError = "Enter a valid wss:// relay server URL for cross-network Dual-Phone pairing."
-                )
-            }
-            return
-        }
-        disconnect(clearRole = false)
-        intentionalStop.set(false)
-        lastRelayServerUrl = cleanRelay
-        val token = presetToken?.takeIf { it.length >= 4 } ?: DualPhoneProtocol.generateSecureToken()
-        _telemetry.update {
-            it.copy(
-                role = DualPhoneRole.PHONE2_STUDIO,
-                connectionMethod = DualConnectionMethod.INTERNET_RELAY,
-                linkState = DualLinkState.HOSTING,
-                relayServerUrl = cleanRelay,
-                pairingToken = token,
-                connectedDeviceName = "",
-                peerIp = "Internet Relay",
-                transportModeLabel = "Secure WebSocket Relay",
-                signalQualityLabel = "Connecting Relay…",
-                latencyMs = 0,
-                lastError = null
-            )
-        }
-        openRelaySocket(
-            relayUrl = cleanRelay,
-            roomToken = token,
-            isStudioHost = true,
-            localDeviceName = hostDeviceName
-        )
-    }
-
-    /**
-     * Phone 1 (Gameplay Client) over Mobile Data / Different Wi-Fi via secure wss:// WebSocket Relay.
-     */
-    fun connectPhone1ViaRelay(
-        relayUrl: String,
-        token: String,
+    fun connectPhone1ViaUsb(
+        usbInfo: UsbNetworkInfo = UsbTetherHelper.scanUsbNetwork(),
+        manualFallbackIp: String = "",
+        token: String = DualPhoneProtocol.DEFAULT_USB_TOKEN,
         deviceName: String = "Phone 1 Gameplay"
     ) {
-        val cleanRelay = relayUrl.trim()
-        val cleanToken = token.trim().uppercase()
-        if (!DualPhoneProtocol.isValidRelayUrl(cleanRelay)) {
+        updateUsbStatus(usbInfo)
+        lastManualUsbIp = manualFallbackIp.trim()
+        val cleanToken = token.trim().uppercase().ifBlank { DualPhoneProtocol.DEFAULT_USB_TOKEN }
+
+        val candidates = linkedSetOf<String>()
+        if (lastManualUsbIp.isNotBlank() && DualPhoneProtocol.isValidIpv4OrHost(lastManualUsbIp)) {
+            candidates.add(lastManualUsbIp)
+        }
+        candidates.addAll(usbInfo.candidatePeerIps)
+
+        if (candidates.isEmpty()) {
             _telemetry.update {
                 it.copy(
-                    linkState = DualLinkState.ERROR,
-                    lastError = "Enter a valid wss:// WebSocket relay URL."
+                    role = DualPhoneRole.PHONE1_GAMEPLAY,
+                    connectionMethod = DualConnectionMethod.USB_CABLE,
+                    linkState = DualLinkState.RECONNECTING,
+                    usbDetected = false,
+                    transportModeLabel = "USB Cable (Zero Lag)",
+                    signalQualityLabel = "Waiting for USB...",
+                    lastError = "Connect Type-C cable and turn ON USB Tethering on Phone 1."
                 )
             }
             return
         }
-        if (cleanToken.length < 4) {
-            _telemetry.update {
-                it.copy(
-                    linkState = DualLinkState.ERROR,
-                    lastError = "Enter the 8-character Room Token shown on Phone 2."
-                )
-            }
-            return
-        }
+
         disconnect(clearRole = false)
         intentionalStop.set(false)
-        lastRelayServerUrl = cleanRelay
+        peerWifiNetwork = null
+        lastConnectControlPort = DualPhoneProtocol.DEFAULT_CONTROL_PORT
+        lastConnectVideoPort = DualPhoneProtocol.DEFAULT_VIDEO_PORT
         lastConnectToken = cleanToken
         lastConnectDeviceName = deviceName
-        lastConnectMethod = DualConnectionMethod.INTERNET_RELAY
+        lastConnectMethod = DualConnectionMethod.USB_CABLE
+        lastConnectIp = candidates.first()
 
-        _telemetry.update {
-            it.copy(
-                role = DualPhoneRole.PHONE1_GAMEPLAY,
-                connectionMethod = DualConnectionMethod.INTERNET_RELAY,
-                linkState = DualLinkState.CONNECTING,
-                relayServerUrl = cleanRelay,
-                peerIp = "Internet Relay",
-                pairingToken = cleanToken,
-                transportModeLabel = "Secure WebSocket Relay",
-                signalQualityLabel = "Connecting Relay…",
-                lastError = null
-            )
-        }
-        openRelaySocket(
-            relayUrl = cleanRelay,
-            roomToken = cleanToken,
-            isStudioHost = false,
-            localDeviceName = deviceName
-        )
-    }
-
-    private fun openRelaySocket(
-        relayUrl: String,
-        roomToken: String,
-        isStudioHost: Boolean,
-        localDeviceName: String
-    ) {
-        closeRelaySocket()
-        val roleParam = if (isStudioHost) "studio" else "gameplay"
-        val endpoint = DualPhoneProtocol.buildRelayRoomEndpoint(relayUrl, roomToken, roleParam)
-        val req = Request.Builder().url(endpoint).build()
-        var lastStatMs = System.currentTimeMillis()
-        var framesInSec = 0
-        var bytesInSec = 0L
-
-        val listener = object : WebSocketListener() {
-            override fun onOpen(webSocket: WebSocket, response: Response) {
-                activeRelaySocket = webSocket
-                if (isStudioHost) {
-                    _telemetry.update {
-                        it.copy(
-                            linkState = if (it.linkState == DualLinkState.CONNECTED) DualLinkState.CONNECTED else DualLinkState.HOSTING,
-                            transportModeLabel = if (activeControlSocket != null) "Direct LAN + Relay" else "Secure WebSocket Relay",
-                            signalQualityLabel = if (it.linkState == DualLinkState.CONNECTED) it.signalQualityLabel else "Relay Ready — Waiting for Phone 1",
-                            lastError = null
-                        )
-                    }
-                } else {
-                    webSocket.send(DualPhoneProtocol.encodeAuth(roomToken, localDeviceName))
-                    startRelayFrameSenderLoop(webSocket)
-                    _telemetry.update {
-                        it.copy(
-                            linkState = DualLinkState.CONNECTING,
-                            transportModeLabel = "Secure WebSocket Relay",
-                            signalQualityLabel = "Authenticating via Relay…"
-                        )
-                    }
-                }
-            }
-
-            override fun onMessage(webSocket: WebSocket, text: String) {
-                val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
-                when (obj.optString("type")) {
-                    DualPhoneProtocol.MSG_AUTH -> {
-                        if (isStudioHost) {
-                            val providedToken = obj.optString("token", "")
-                            val valid = MessageDigest.isEqual(
-                                providedToken.trim().uppercase().toByteArray(Charsets.UTF_8),
-                                roomToken.trim().uppercase().toByteArray(Charsets.UTF_8)
-                            )
-                            if (!valid) {
-                                webSocket.send(DualPhoneProtocol.encodeAuthFail("Invalid pairing token."))
-                                return
-                            }
-                            val peerName = obj.optString("deviceName", "Phone 1 Gameplay")
-                            webSocket.send(DualPhoneProtocol.encodeAuthOk(localDeviceName, 0))
-                            _telemetry.update {
-                                it.copy(
-                                    linkState = DualLinkState.CONNECTED,
-                                    connectedDeviceName = peerName,
-                                    peerIp = "Internet Relay",
-                                    transportModeLabel = "Secure WebSocket Relay",
-                                    signalQualityLabel = "Relay Connected",
-                                    lastError = null
-                                )
-                            }
-                            startRelayPingLoop(webSocket)
-                        }
-                    }
-                    DualPhoneProtocol.MSG_AUTH_OK -> {
-                        if (!isStudioHost) {
-                            val studioName = obj.optString("deviceName", "Zro Studio (Phone 2)")
-                            _telemetry.update {
-                                it.copy(
-                                    linkState = DualLinkState.CONNECTED,
-                                    connectedDeviceName = studioName,
-                                    transportModeLabel = "Secure WebSocket Relay",
-                                    signalQualityLabel = "Relay Connected",
-                                    lastError = null
-                                )
-                            }
-                            startRelayPingLoop(webSocket)
-                        }
-                    }
-                    DualPhoneProtocol.MSG_AUTH_FAIL -> {
-                        val reason = obj.optString("reason", "Relay authentication failed.")
-                        intentionalStop.set(true)
-                        _telemetry.update {
-                            it.copy(
-                                linkState = DualLinkState.ERROR,
-                                signalQualityLabel = "Auth Failed",
-                                lastError = reason
-                            )
-                        }
-                        closeRelaySocket()
-                    }
-                    DualPhoneProtocol.MSG_PING -> {
-                        webSocket.send(DualPhoneProtocol.encodePong(obj.optLong("ts", System.currentTimeMillis())))
-                    }
-                    DualPhoneProtocol.MSG_PONG -> {
-                        val sentTs = obj.optLong("ts", 0L)
-                        if (sentTs > 0L) {
-                            val rtt = (System.currentTimeMillis() - sentTs).toInt().coerceAtLeast(1)
-                            val q = when {
-                                rtt <= 45 -> "Relay Excellent (${rtt}ms)"
-                                rtt <= 110 -> "Relay Good (${rtt}ms)"
-                                rtt <= 220 -> "Relay Fair (${rtt}ms)"
-                                else -> "Relay High Latency (${rtt}ms)"
-                            }
-                            _telemetry.update { it.copy(latencyMs = rtt, signalQualityLabel = q) }
-                        }
-                    }
-                    DualPhoneProtocol.MSG_TELEMETRY -> {
-                        _telemetry.update {
-                            it.copy(
-                                mirroredResolution = obj.optString("res", it.mirroredResolution),
-                                mirroredFps = obj.optInt("fps", it.mirroredFps),
-                                uploadKbps = obj.optInt("kbps", it.uploadKbps),
-                                packetLossPercent = obj.optDouble("loss", it.packetLossPercent.toDouble()).toFloat()
-                            )
-                        }
-                    }
-                    DualPhoneProtocol.MSG_COMMAND -> {
-                        _incomingCommands.tryEmit(DualPhoneProtocol.decodeCommand(obj))
-                    }
-                }
-            }
-
-            override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                if (!isStudioHost) return
-                val arr = bytes.toByteArray()
-                if (arr.isEmpty() || arr.size > MAX_MIRROR_FRAME_BYTES) return
-                val bmp = runCatching { BitmapFactory.decodeByteArray(arr, 0, arr.size) }.getOrNull() ?: return
-                _mirroredFrame.value = bmp
-                framesInSec++
-                bytesInSec += arr.size
-                val now = System.currentTimeMillis()
-                if (now - lastStatMs >= 1000L) {
-                    val kbps = ((bytesInSec * 8L) / 1000L).toInt()
-                    _telemetry.update {
-                        it.copy(
-                            mirroredFps = framesInSec,
-                            mirroredResolution = "${bmp.width}x${bmp.height}",
-                            uploadKbps = kbps,
-                            lastFrameEpochMs = now
-                        )
-                    }
-                    framesInSec = 0
-                    bytesInSec = 0L
-                    lastStatMs = now
-                }
-            }
-
-            override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (activeRelaySocket == webSocket) activeRelaySocket = null
-                relayFrameSenderJob?.cancel()
-                if (!intentionalStop.get() && activeControlSocket == null) {
-                    _mirroredFrame.value = null
-                    _telemetry.update {
-                        it.copy(
-                            linkState = if (it.autoReconnect) DualLinkState.RECONNECTING else DualLinkState.ERROR,
-                            signalQualityLabel = "Relay Disconnected",
-                            lastError = t.localizedMessage ?: "Unable to reach relay server ($relayUrl)."
-                        )
-                    }
-                    if (_telemetry.value.autoReconnect) {
-                        scheduleRelayReconnect(relayUrl, roomToken, isStudioHost, localDeviceName)
-                    }
-                }
-            }
-
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (activeRelaySocket == webSocket) activeRelaySocket = null
-                relayFrameSenderJob?.cancel()
-                if (!intentionalStop.get() && activeControlSocket == null) {
-                    _mirroredFrame.value = null
-                    if (_telemetry.value.autoReconnect) {
-                        scheduleRelayReconnect(relayUrl, roomToken, isStudioHost, localDeviceName)
-                    }
-                }
-            }
-        }
-        activeRelaySocket = relayHttpClient.newWebSocket(req, listener)
-    }
-
-    private fun startRelayPingLoop(ws: WebSocket) {
-        pingJob?.cancel()
-        pingJob = scope.launch {
-            while (isActive && activeRelaySocket == ws && !intentionalStop.get()) {
-                val ok = ws.send(DualPhoneProtocol.encodePing(System.currentTimeMillis()))
-                if (!ok) break
-                delay(2000L)
-            }
-        }
-    }
-
-    private fun startRelayFrameSenderLoop(ws: WebSocket) {
-        relayFrameSenderJob?.cancel()
-        relayFrameSenderJob = scope.launch {
-            for (jpegBytes in latestMirrorFrameChannel) {
-                if (intentionalStop.get() || activeRelaySocket != ws) break
-                // Backpressure guard: drop stale frame if relay outbound buffer exceeds 512 KB to keep latency low!
-                if (ws.queueSize() > 512 * 1024L) {
-                    droppedMirrorFrames.incrementAndGet()
-                    continue
-                }
-                val sent = runCatching { ws.send(jpegBytes.toByteString(0, jpegBytes.size)) }.getOrDefault(false)
-                if (sent) {
-                    framesCounter.incrementAndGet()
-                    bytesCounter.addAndGet(jpegBytes.size.toLong())
-                } else {
-                    droppedMirrorFrames.incrementAndGet()
-                }
-            }
-        }
-    }
-
-    private fun scheduleRelayReconnect(
-        relayUrl: String,
-        roomToken: String,
-        isStudioHost: Boolean,
-        localDeviceName: String
-    ) {
-        reconnectJob?.cancel()
-        reconnectJob = scope.launch {
-            delay(2500L + Random.nextLong(200L, 800L))
-            if (!intentionalStop.get() && activeControlSocket == null) {
-                openRelaySocket(relayUrl, roomToken, isStudioHost, localDeviceName)
-            }
-        }
-    }
-
-    private fun closeRelaySocket() {
-        relayFrameSenderJob?.cancel(); relayFrameSenderJob = null
-        runCatching { activeRelaySocket?.close(1000, "Disconnected") }
-        activeRelaySocket = null
+        startPhone1CandidateConnectionAttempt(candidates.toList(), attempt = 1)
     }
 
     /**
-     * Phone 1 (Gameplay Client): connects to Phone 2 Studio Host via QR payload, Manual IP, or Mobile Data Relay.
+     * Phone 1 (Gameplay Client): connects to Phone 2 Studio Host via QR Code (Wi-Fi Direct / Hotspot)
+     * or manual local IP address.
      */
     fun connectPhone1ToStudio(
         ip: String,
@@ -861,22 +751,16 @@ class DualPhoneEngine {
         token: String,
         deviceName: String = "Phone 1 Gameplay",
         method: DualConnectionMethod = _telemetry.value.connectionMethod,
-        relayUrl: String = _telemetry.value.relayServerUrl
+        boundNetwork: Network? = null
     ) {
         val cleanIp = ip.trim()
         val cleanToken = token.trim().uppercase()
-        val cleanRelay = relayUrl.trim()
-
-        if (method == DualConnectionMethod.INTERNET_RELAY || (cleanIp.isBlank() && DualPhoneProtocol.isValidRelayUrl(cleanRelay))) {
-            connectPhone1ViaRelay(cleanRelay, cleanToken, deviceName)
-            return
-        }
 
         if (!DualPhoneProtocol.isValidIpv4OrHost(cleanIp)) {
             _telemetry.update {
                 it.copy(
                     linkState = DualLinkState.ERROR,
-                    lastError = "Enter a valid IPv4 address (e.g. 192.168.1.24) or switch to Mobile Data / Relay."
+                    lastError = "Invalid host IP address. Scan Phone 2's QR code or switch to USB Cable (Zero Lag)."
                 )
             }
             return
@@ -885,7 +769,7 @@ class DualPhoneEngine {
             _telemetry.update {
                 it.copy(
                     linkState = DualLinkState.ERROR,
-                    lastError = "Enter the 8-character pairing token shown on Phone 2."
+                    lastError = "Enter the pairing token shown on Phone 2."
                 )
             }
             return
@@ -893,75 +777,111 @@ class DualPhoneEngine {
 
         disconnect(clearRole = false)
         intentionalStop.set(false)
+        peerWifiNetwork = boundNetwork
         lastConnectIp = cleanIp
         lastConnectControlPort = controlPort
         lastConnectVideoPort = videoPort
         lastConnectToken = cleanToken
         lastConnectDeviceName = deviceName
         lastConnectMethod = method
-        lastRelayServerUrl = cleanRelay
 
-        startPhone1ConnectionAttempt(attempt = 1)
+        startPhone1CandidateConnectionAttempt(listOf(cleanIp), attempt = 1)
     }
 
-    private fun startPhone1ConnectionAttempt(attempt: Int) {
+    private fun openClientSocket(host: String, port: Int, timeoutMs: Int): Socket {
+        val net = peerWifiNetwork
+        val sock = if (net != null && lastConnectMethod != DualConnectionMethod.USB_CABLE) {
+            runCatching { net.socketFactory.createSocket() }.getOrElse { Socket() }
+        } else {
+            Socket()
+        }
+        sock.tcpNoDelay = true
+        sock.sendBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
+        sock.receiveBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
+        sock.connect(InetSocketAddress(host, port), timeoutMs)
+        return sock
+    }
+
+    private fun startPhone1CandidateConnectionAttempt(candidates: List<String>, attempt: Int) {
         controlLoopJob = scope.launch {
+            val isUsb = lastConnectMethod == DualConnectionMethod.USB_CABLE
             _telemetry.update {
                 it.copy(
                     role = DualPhoneRole.PHONE1_GAMEPLAY,
                     connectionMethod = lastConnectMethod,
                     linkState = if (attempt == 1) DualLinkState.CONNECTING else DualLinkState.RECONNECTING,
-                    peerIp = lastConnectIp,
+                    peerIp = candidates.firstOrNull().orEmpty(),
                     hostPort = lastConnectControlPort,
                     videoPort = lastConnectVideoPort,
                     pairingToken = lastConnectToken,
-                    signalQualityLabel = if (attempt == 1) "Connecting…" else "Reconnecting (#$attempt)…",
+                    transportModeLabel = if (isUsb) "USB Cable (Zero Lag)" else "QR / Wi-Fi Direct",
+                    signalQualityLabel = when {
+                        isUsb && attempt == 1 -> "Connecting via USB…"
+                        isUsb -> "Waiting for USB (#$attempt)…"
+                        attempt == 1 -> "Connecting…"
+                        else -> "Reconnecting (#$attempt)…"
+                    },
                     lastError = null
                 )
             }
 
             var socket: Socket? = null
+            var connectedIp = ""
+            var lastErr: Exception? = null
             try {
-                socket = Socket().apply {
-                    tcpNoDelay = true
-                    connect(InetSocketAddress(lastConnectIp, lastConnectControlPort), 5000)
-                    soTimeout = 6000
+                for (hostIp in candidates) {
+                    if (intentionalStop.get()) return@launch
+                    val attemptSock = runCatching {
+                        openClientSocket(hostIp, lastConnectControlPort, timeoutMs = if (isUsb) 2200 else 4500)
+                    }.onFailure { err ->
+                        lastErr = err as? Exception
+                    }.getOrNull()
+                    if (attemptSock != null) {
+                        socket = attemptSock
+                        connectedIp = hostIp
+                        lastConnectIp = hostIp
+                        break
+                    }
                 }
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-                val writer = BufferedWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8))
+                val liveSock = socket ?: throw (lastErr ?: IllegalStateException("Host unreachable (${candidates.joinToString()})."))
+                liveSock.soTimeout = 6000
 
-                // Authenticate with session token
+                val reader = BufferedReader(InputStreamReader(liveSock.getInputStream(), Charsets.UTF_8))
+                val writer = BufferedWriter(OutputStreamWriter(liveSock.getOutputStream(), Charsets.UTF_8))
+
                 writeLineSafe(writer, DualPhoneProtocol.encodeAuth(lastConnectToken, lastConnectDeviceName))
                 val respLine = reader.readLine()
                     ?: throw IllegalStateException("Phone 2 closed the connection during handshake.")
                 val respObj = JSONObject(respLine)
                 if (respObj.optString("type") != DualPhoneProtocol.MSG_AUTH_OK) {
                     val reason = respObj.optString("reason", "Authentication rejected by Phone 2.")
-                    intentionalStop.set(true) // Don't spam reconnect on wrong token
+                    intentionalStop.set(true)
                     throw SecurityException(reason)
                 }
 
                 val studioName = respObj.optString("deviceName", "Zro Studio (Phone 2)")
                 val negotiatedVideoPort = respObj.optInt("videoPort", lastConnectVideoPort)
-                socket.soTimeout = 0
-                activeControlSocket = socket
+                liveSock.soTimeout = 0
+                activeControlSocket = liveSock
                 controlWriter = writer
 
-                // Connect authenticated video mirroring channel with automatic recovery
-                connectPhone1VideoChannel(lastConnectIp, negotiatedVideoPort, lastConnectToken)
+                connectPhone1MirrorChannel(connectedIp, negotiatedVideoPort, lastConnectToken)
 
                 _telemetry.update {
                     it.copy(
                         linkState = DualLinkState.CONNECTED,
                         connectedDeviceName = studioName,
+                        peerIp = connectedIp,
                         videoPort = negotiatedVideoPort,
-                        signalQualityLabel = "Connected to Studio",
+                        signalQualityLabel = if (isUsb) "USB Connected" else "Connected to Studio",
                         lastError = null
                     )
                 }
 
-                // Listen for PING & Remote Control Commands from Phone 2
-                while (isActive && !intentionalStop.get() && !socket.isClosed) {
+                // Request fresh IDR immediately when connected if mirror encoder is already running
+                _keyframeRequests.tryEmit(Unit)
+
+                while (isActive && !intentionalStop.get() && !liveSock.isClosed) {
                     val line = reader.readLine() ?: break
                     val obj = runCatching { JSONObject(line) }.getOrNull() ?: continue
                     when (obj.optString("type")) {
@@ -972,13 +892,15 @@ class DualPhoneEngine {
                             val sentTs = obj.optLong("ts", 0L)
                             if (sentTs > 0L) {
                                 val rtt = (System.currentTimeMillis() - sentTs).toInt().coerceAtLeast(1)
-                                _telemetry.update {
-                                    it.copy(latencyMs = rtt, signalQualityLabel = "Connected (${rtt}ms)")
-                                }
+                                val label = if (isUsb) "USB Connected (${rtt}ms)" else "Connected (${rtt}ms)"
+                                _telemetry.update { it.copy(latencyMs = rtt, signalQualityLabel = label) }
                             }
                         }
                         DualPhoneProtocol.MSG_COMMAND -> {
                             _incomingCommands.tryEmit(DualPhoneProtocol.decodeCommand(obj))
+                        }
+                        DualPhoneProtocol.MSG_REQUEST_KEYFRAME -> {
+                            _keyframeRequests.tryEmit(Unit)
                         }
                     }
                 }
@@ -992,22 +914,11 @@ class DualPhoneEngine {
                 }
             } catch (e: Exception) {
                 if (!intentionalStop.get()) {
-                    // Automatic Mobile-Data / Different-Wi-Fi fallback: if direct LAN timed out and a relay URL is configured, switch to Relay!
-                    if (DualPhoneProtocol.isValidRelayUrl(lastRelayServerUrl)) {
-                        Log.i(TAG, "Direct LAN unavailable (${e.message}); falling back to secure WebSocket relay")
-                        openRelaySocket(
-                            relayUrl = lastRelayServerUrl,
-                            roomToken = lastConnectToken,
-                            isStudioHost = false,
-                            localDeviceName = lastConnectDeviceName
-                        )
-                        return@launch
-                    }
                     Log.w(TAG, "Phone 1 connection interrupted: ${e.message}")
                     _telemetry.update {
                         it.copy(
-                            linkState = if (it.autoReconnect && attempt < 20) DualLinkState.RECONNECTING else DualLinkState.ERROR,
-                            signalQualityLabel = "Disconnected",
+                            linkState = if (it.autoReconnect && attempt < 30) DualLinkState.RECONNECTING else DualLinkState.ERROR,
+                            signalQualityLabel = if (isUsb) "Waiting for USB..." else "Disconnected",
                             lastError = e.localizedMessage ?: "Connection to Phone 2 lost."
                         )
                     }
@@ -1020,38 +931,47 @@ class DualPhoneEngine {
                 runCatching { socket?.close() }
                 closeVideoChannel()
 
-                if (!intentionalStop.get() && activeRelaySocket == null && _telemetry.value.autoReconnect && attempt < 20) {
+                if (!intentionalStop.get() && _telemetry.value.autoReconnect && attempt < 30) {
                     scheduleAutoReconnect(attempt + 1)
                 }
             }
         }
     }
 
-    private fun connectPhone1VideoChannel(ip: String, videoPort: Int, token: String) {
+    private fun connectPhone1MirrorChannel(ip: String, videoPort: Int, token: String) {
         videoLoopJob?.cancel()
-        videoSenderJob?.cancel()
+        jpegFallbackSenderJob?.cancel()
         videoLoopJob = scope.launch {
-            var retryDelayMs = 1000L
+            var retryDelayMs = 600L
             while (isActive && !intentionalStop.get() && activeControlSocket?.isClosed == false) {
                 var vs: Socket? = null
                 try {
-                    vs = Socket().apply {
-                        tcpNoDelay = true
-                        sendBufferSize = 128 * 1024
-                        connect(InetSocketAddress(ip, videoPort), 4000)
-                    }
+                    vs = openClientSocket(ip, videoPort, timeoutMs = 4000)
                     activeVideoSocket = vs
-                    val out = DataOutputStream(BufferedOutputStream(vs.getOutputStream(), 131072))
-                    // Send pairing token header before streaming frames
+                    val out = DataOutputStream(
+                        BufferedOutputStream(vs.getOutputStream(), DualMirrorCodecConfig.SOCKET_BUFFER_BYTES)
+                    )
                     out.writeUTF(token)
                     out.flush()
                     videoDataOut = out
-                    retryDelayMs = 1000L
+                    retryDelayMs = 600L
 
+                    // Immediately send cached H.264 SPS/PPS & AAC ASC headers if available!
+                    cachedVideoConfig?.let { vc ->
+                        DualMirrorCodecConfig.writeVideoConfig(out, vc.width, vc.height, vc.fps, vc.sps, vc.pps)
+                    }
+                    cachedAudioConfig?.let { ac ->
+                        DualMirrorCodecConfig.writeAudioConfig(out, ac.sampleRate, ac.channels, ac.asc)
+                    }
+                    _keyframeRequests.tryEmit(Unit)
+
+                    // Drain legacy JPEG fallback frames only when no H.264 config is active
                     for (jpegBytes in latestMirrorFrameChannel) {
                         if (intentionalStop.get() || vs.isClosed || activeControlSocket?.isClosed == true) break
+                        if (cachedVideoConfig != null) continue
                         try {
                             synchronized(out) {
+                                out.writeByte(DualPhoneProtocol.PKT_JPEG_FALLBACK.toInt())
                                 out.writeInt(jpegBytes.size)
                                 out.write(jpegBytes)
                                 out.flush()
@@ -1064,7 +984,7 @@ class DualPhoneEngine {
                         }
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Video mirror socket warning: ${e.message}")
+                    Log.w(TAG, "Mirror socket warning: ${e.message}")
                 } finally {
                     videoDataOut = null
                     if (activeVideoSocket == vs) activeVideoSocket = null
@@ -1072,7 +992,7 @@ class DualPhoneEngine {
                 }
                 if (!intentionalStop.get() && activeControlSocket?.isClosed == false) {
                     delay(retryDelayMs)
-                    retryDelayMs = (retryDelayMs * 2L).coerceAtMost(5000L)
+                    retryDelayMs = (retryDelayMs * 2L).coerceAtMost(4000L)
                 }
             }
         }
@@ -1081,23 +1001,83 @@ class DualPhoneEngine {
     private fun scheduleAutoReconnect(nextAttempt: Int) {
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
-            val baseDelay = (1000L shl (nextAttempt - 1).coerceAtMost(3)).coerceAtMost(8000L)
-            val jitter = Random.nextLong(150L, 650L)
+            val isUsb = lastConnectMethod == DualConnectionMethod.USB_CABLE
+            val baseDelay = if (isUsb) 1200L else (1000L shl (nextAttempt - 1).coerceAtMost(3)).coerceAtMost(6000L)
+            val jitter = Random.nextLong(100L, 450L)
             delay(baseDelay + jitter)
             if (!intentionalStop.get() && _telemetry.value.role == DualPhoneRole.PHONE1_GAMEPLAY) {
-                startPhone1ConnectionAttempt(nextAttempt)
+                val targets = if (isUsb) {
+                    val fresh = UsbTetherHelper.scanUsbNetwork()
+                    updateUsbStatus(fresh)
+                    buildList {
+                        if (lastManualUsbIp.isNotBlank()) add(lastManualUsbIp)
+                        addAll(fresh.candidatePeerIps)
+                        if (isEmpty() && lastConnectIp.isNotBlank()) add(lastConnectIp)
+                    }
+                } else {
+                    listOf(lastConnectIp)
+                }
+                if (targets.isNotEmpty()) {
+                    startPhone1CandidateConnectionAttempt(targets, nextAttempt)
+                } else if (nextAttempt < 30) {
+                    scheduleAutoReconnect(nextAttempt + 1)
+                }
             }
         }
     }
 
-    /**
-     * Pushes a compressed JPEG gameplay frame from Phone 1 to Phone 2 over a single-slot
-     * CONFLATED latest-frame channel (up to 30 FPS) so stale frames are dropped immediately
-     * instead of queueing up glass-to-glass latency.
-     */
+    // --- Phone 1 H.264 + AAC Mirror Push API ---
+
+    fun pushMirroredVideoConfig(width: Int, height: Int, fps: Int, sps: ByteArray, pps: ByteArray) {
+        val cfg = VideoConfigPacket(width, height, fps, sps.copyOf(), pps.copyOf())
+        cachedVideoConfig = cfg
+        val out = videoDataOut ?: return
+        runCatching {
+            DualMirrorCodecConfig.writeVideoConfig(out, width, height, fps, cfg.sps, cfg.pps)
+            _telemetry.update {
+                it.copy(
+                    mirroredResolution = "${width}x${height}",
+                    mirrorCodecLabel = "H.264 HW @ ${fps}fps"
+                )
+            }
+        }
+    }
+
+    fun pushMirroredVideoFrame(ptsUs: Long, isKeyFrame: Boolean, data: ByteArray, length: Int) {
+        val out = videoDataOut ?: return
+        if (length <= 0 || length > MAX_MIRROR_FRAME_BYTES) return
+        runCatching {
+            DualMirrorCodecConfig.writeVideoFrame(out, ptsUs, isKeyFrame, data, length)
+            framesCounter.incrementAndGet()
+            bytesCounter.addAndGet(length.toLong())
+        }.onFailure {
+            droppedMirrorFrames.incrementAndGet()
+        }
+    }
+
+    fun pushMirroredAudioConfig(sampleRate: Int, channels: Int, asc: ByteArray) {
+        val cfg = AudioConfigPacket(sampleRate, channels, asc.copyOf())
+        cachedAudioConfig = cfg
+        val out = videoDataOut ?: return
+        runCatching {
+            DualMirrorCodecConfig.writeAudioConfig(out, sampleRate, channels, cfg.asc)
+        }
+    }
+
+    fun pushMirroredAudioFrame(ptsUs: Long, data: ByteArray, length: Int) {
+        val out = videoDataOut ?: return
+        if (length <= 0 || length > DualMirrorCodecConfig.MAX_AUDIO_PACKET_BYTES) return
+        runCatching {
+            DualMirrorCodecConfig.writeAudioFrame(out, ptsUs, data, length)
+            bytesCounter.addAndGet(length.toLong())
+        }
+    }
+
+    /** Legacy fallback JPEG frame push (used only when hardware H.264 sender isn't active). */
     fun pushMirroredFrameJpeg(jpegBytes: ByteArray, width: Int, height: Int, minIntervalMs: Long = 33L) {
+        if (cachedVideoConfig != null) return
         if (_telemetry.value.linkState != DualLinkState.CONNECTED) return
-        if (videoDataOut == null && activeRelaySocket == null) return
+        if (videoDataOut == null) return
         val now = System.currentTimeMillis()
         if (now - lastFrameSentMs.get() < minIntervalMs) return
         lastFrameSentMs.set(now)
@@ -1105,33 +1085,35 @@ class DualPhoneEngine {
         latestMirrorFrameChannel.trySend(jpegBytes)
     }
 
+    fun clearCachedMirrorCodecHeaders() {
+        cachedVideoConfig = null
+        cachedAudioConfig = null
+    }
+
+    fun sendKeyframeRequest() {
+        val writer = controlWriter ?: return
+        scope.launch { writeLineSafe(writer, DualPhoneProtocol.encodeRequestKeyframe()) }
+    }
+
     fun sendRemoteCommand(cmd: DualRemoteCommand): Boolean {
         val encoded = DualPhoneProtocol.encodeCommand(cmd)
-        val writer = controlWriter
-        if (writer != null) {
-            scope.launch { writeLineSafe(writer, encoded) }
-            return true
-        }
-        val relay = activeRelaySocket ?: return false
-        return runCatching { relay.send(encoded) }.getOrDefault(false)
+        val writer = controlWriter ?: return false
+        scope.launch { writeLineSafe(writer, encoded) }
+        return true
     }
 
     fun sendTelemetrySnapshot(resolution: String, fps: Int, uploadKbps: Int, packetLossPercent: Float) {
         val encoded = DualPhoneProtocol.encodeTelemetry(resolution, fps, uploadKbps, packetLossPercent)
-        val writer = controlWriter
-        if (writer != null) {
-            scope.launch { writeLineSafe(writer, encoded) }
-            return
-        }
-        activeRelaySocket?.let { ws -> runCatching { ws.send(encoded) } }
+        val writer = controlWriter ?: return
+        scope.launch { writeLineSafe(writer, encoded) }
     }
 
     fun reconnect() {
         val t = _telemetry.value
         when (t.role) {
             DualPhoneRole.PHONE2_STUDIO -> {
-                if (t.connectionMethod == DualConnectionMethod.INTERNET_RELAY && DualPhoneProtocol.isValidRelayUrl(t.relayServerUrl)) {
-                    startPhone2RelayHost(t.relayServerUrl, presetToken = t.pairingToken.takeIf { it.length >= 4 })
+                if (t.connectionMethod == DualConnectionMethod.USB_CABLE) {
+                    startPhone2UsbHost(presetToken = t.pairingToken.ifBlank { DualPhoneProtocol.DEFAULT_USB_TOKEN })
                 } else {
                     startPhone2Host(
                         controlPort = t.hostPort,
@@ -1141,8 +1123,12 @@ class DualPhoneEngine {
                 }
             }
             DualPhoneRole.PHONE1_GAMEPLAY -> {
-                if (lastConnectMethod == DualConnectionMethod.INTERNET_RELAY && DualPhoneProtocol.isValidRelayUrl(lastRelayServerUrl) && lastConnectToken.isNotBlank()) {
-                    connectPhone1ViaRelay(lastRelayServerUrl, lastConnectToken, lastConnectDeviceName)
+                if (lastConnectMethod == DualConnectionMethod.USB_CABLE) {
+                    connectPhone1ViaUsb(
+                        manualFallbackIp = lastManualUsbIp,
+                        token = lastConnectToken.ifBlank { DualPhoneProtocol.DEFAULT_USB_TOKEN },
+                        deviceName = lastConnectDeviceName
+                    )
                 } else if (lastConnectIp.isNotBlank() && lastConnectToken.isNotBlank()) {
                     connectPhone1ToStudio(
                         ip = lastConnectIp,
@@ -1151,7 +1137,7 @@ class DualPhoneEngine {
                         token = lastConnectToken,
                         deviceName = lastConnectDeviceName,
                         method = lastConnectMethod,
-                        relayUrl = lastRelayServerUrl
+                        boundNetwork = peerWifiNetwork
                     )
                 }
             }
@@ -1165,7 +1151,6 @@ class DualPhoneEngine {
         pingJob?.cancel(); pingJob = null
         controlLoopJob?.cancel(); controlLoopJob = null
         videoLoopJob?.cancel(); videoLoopJob = null
-        closeRelaySocket()
 
         runCatching { activeControlSocket?.close() }; activeControlSocket = null
         controlWriter = null
@@ -1173,13 +1158,15 @@ class DualPhoneEngine {
         runCatching { controlServerSocket?.close() }; controlServerSocket = null
         runCatching { videoServerSocket?.close() }; videoServerSocket = null
 
+        h264Decoder.release()
+        aacDecoder.release()
         _mirroredFrame.value = null
         _telemetry.update { prev ->
             prev.copy(
                 role = if (clearRole) DualPhoneRole.SOLO_DEVICE else prev.role,
                 linkState = DualLinkState.DISCONNECTED,
                 connectedDeviceName = "",
-                signalQualityLabel = "Offline",
+                signalQualityLabel = if (prev.connectionMethod == DualConnectionMethod.USB_CABLE) "Waiting for USB..." else "Offline",
                 latencyMs = 0,
                 mirroredFps = 0,
                 uploadKbps = 0,
@@ -1189,7 +1176,7 @@ class DualPhoneEngine {
     }
 
     private fun closeVideoChannel() {
-        videoSenderJob?.cancel(); videoSenderJob = null
+        jpegFallbackSenderJob?.cancel(); jpegFallbackSenderJob = null
         runCatching { videoDataOut?.close() }; videoDataOut = null
         runCatching { activeVideoSocket?.close() }; activeVideoSocket = null
     }

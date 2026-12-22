@@ -1,0 +1,572 @@
+package com.example.dualphone
+
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.os.Process
+import android.util.Log
+import android.view.Surface
+import com.example.streaming.ZroStreamingEngine
+import java.io.DataOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+
+/**
+ * Ultra-low-latency hardware H.264 + AAC codec & framing helpers for Dual-Phone offline mirroring:
+ * - Video: 1920x1080 @ 60fps default (1:1 native pixel mapping, NO downscaling),
+ *   AVCProfileHigh (fallback Main/Baseline), BITRATE_MODE_CBR, KEY_I_FRAME_INTERVAL = 1,
+ *   KEY_LATENCY = 0, KEY_MAX_B_FRAMES = 0, KEY_PRIORITY = 0.
+ * - Bitrate defaults: 16 Mbps over USB Cable (12–20 Mbps), 12 Mbps over Wi-Fi Direct / QR (8–15 Mbps).
+ * - Decoder renders directly onto Phone 2's Surface / GL OES texture (zero CPU Bitmap copies)
+ *   with drop-oldest frame recovery if brief jitter creates any queue backlog.
+ * - Audio: 48 kHz stereo AAC with monotonic System.nanoTime() timestamps and low-latency AudioTrack.
+ */
+object DualMirrorCodecConfig {
+    const val DEFAULT_USB_BITRATE_KBPS = 16_000
+    const val MIN_USB_BITRATE_KBPS = 12_000
+    const val MAX_USB_BITRATE_KBPS = 20_000
+
+    const val DEFAULT_WIFI_DIRECT_BITRATE_KBPS = 12_000
+    const val MIN_WIFI_DIRECT_BITRATE_KBPS = 8_000
+    const val MAX_WIFI_DIRECT_BITRATE_KBPS = 15_000
+
+    const val MIRROR_AUDIO_SAMPLE_RATE = 48_000
+    const val MIRROR_AUDIO_CHANNELS = 2
+    const val MIRROR_AUDIO_BITRATE_KBPS = 192
+    const val MIRROR_KEYFRAME_INTERVAL_SEC = 1
+    const val MAX_VIDEO_PACKET_BYTES = 4 * 1024 * 1024
+    const val MAX_AUDIO_PACKET_BYTES = 128 * 1024
+    const val SOCKET_BUFFER_BYTES = 256 * 1024
+
+    fun recommendedMirrorBitrateKbps(isUsbCable: Boolean, requestedKbps: Int = 0): Int {
+        return if (isUsbCable) {
+            if (requestedKbps > 0) requestedKbps.coerceIn(MIN_USB_BITRATE_KBPS, MAX_USB_BITRATE_KBPS)
+            else DEFAULT_USB_BITRATE_KBPS
+        } else {
+            if (requestedKbps > 0) requestedKbps.coerceIn(MIN_WIFI_DIRECT_BITRATE_KBPS, MAX_WIFI_DIRECT_BITRATE_KBPS)
+            else DEFAULT_WIFI_DIRECT_BITRATE_KBPS
+        }
+    }
+
+    /**
+     * Configures a low-latency CBR H.264 encoder MediaFormat preserving exact native width/height (1:1).
+     */
+    fun buildLowLatencyEncoderFormat(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        profile: Int = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+    ): MediaFormat {
+        val (safeW, safeH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+        val safeFps = ZroStreamingEngine.clampTargetFpsForResolution(safeW, safeH, fps)
+        val bps = bitrateKbps.coerceIn(MIN_WIFI_DIRECT_BITRATE_KBPS, MAX_USB_BITRATE_KBPS) * 1000
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bps)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, MIRROR_KEYFRAME_INTERVAL_SEC)
+            setInteger(MediaFormat.KEY_PROFILE, profile)
+            if (profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) {
+                setInteger(MediaFormat.KEY_LEVEL, MediaCodecInfo.CodecProfileLevel.AVCLevel42)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                setInteger(MediaFormat.KEY_OPERATING_RATE, safeFps)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0) // Zero reordering latency
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LATENCY, 0)
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+        }
+    }
+
+    /**
+     * Configures a low-latency H.264 decoder MediaFormat targeting zero-copy Surface rendering.
+     */
+    fun buildLowLatencyDecoderFormat(
+        width: Int,
+        height: Int,
+        sps: ByteArray,
+        pps: ByteArray
+    ): MediaFormat {
+        val (safeW, safeH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
+            setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+            setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                setInteger(MediaFormat.KEY_LATENCY, 0)
+            }
+        }
+    }
+
+    fun selectHardwareAvcEncoderName(): String? {
+        return runCatching {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            list.codecInfos.firstOrNull { info ->
+                info.isEncoder &&
+                    info.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) } &&
+                    !info.name.lowercase().startsWith("omx.google.") &&
+                    !info.name.lowercase().startsWith("c2.android.")
+            }?.name
+        }.getOrNull()
+    }
+
+    fun writeVideoConfig(out: DataOutputStream, width: Int, height: Int, fps: Int, sps: ByteArray, pps: ByteArray) {
+        synchronized(out) {
+            out.writeByte(DualPhoneProtocol.PKT_VIDEO_CONFIG.toInt())
+            out.writeInt(width)
+            out.writeInt(height)
+            out.writeInt(fps)
+            out.writeInt(sps.size)
+            out.write(sps)
+            out.writeInt(pps.size)
+            out.write(pps)
+            out.flush()
+        }
+    }
+
+    fun writeVideoFrame(out: DataOutputStream, ptsUs: Long, isKeyFrame: Boolean, data: ByteArray, length: Int) {
+        synchronized(out) {
+            out.writeByte(DualPhoneProtocol.PKT_VIDEO_FRAME.toInt())
+            out.writeLong(ptsUs)
+            out.writeByte(if (isKeyFrame) 1 else 0)
+            out.writeInt(length)
+            out.write(data, 0, length)
+            out.flush()
+        }
+    }
+
+    fun writeAudioConfig(out: DataOutputStream, sampleRate: Int, channels: Int, asc: ByteArray) {
+        synchronized(out) {
+            out.writeByte(DualPhoneProtocol.PKT_AUDIO_CONFIG.toInt())
+            out.writeInt(sampleRate)
+            out.writeInt(channels)
+            out.writeInt(asc.size)
+            out.write(asc)
+            out.flush()
+        }
+    }
+
+    fun writeAudioFrame(out: DataOutputStream, ptsUs: Long, data: ByteArray, length: Int) {
+        synchronized(out) {
+            out.writeByte(DualPhoneProtocol.PKT_AUDIO_FRAME.toInt())
+            out.writeLong(ptsUs)
+            out.writeInt(length)
+            out.write(data, 0, length)
+            out.flush()
+        }
+    }
+
+    fun isAnnexBKeyFrame(flags: Int): Boolean =
+        (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+    /**
+     * Extracts SPS (NAL type 7) and PPS (NAL type 8) from an Annex-B buffer or concatenated csd-0/csd-1.
+     */
+    fun createAvcEncoderWithFallback(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int
+    ): Pair<MediaCodec, String> {
+        val profiles = listOf(
+            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to "High",
+            MediaCodecInfo.CodecProfileLevel.AVCProfileMain to "Main",
+            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline to "Baseline"
+        )
+        val preferredName = selectHardwareAvcEncoderName()
+        var lastError: Throwable? = null
+        for ((profile, label) in profiles) {
+            val fmt = buildLowLatencyEncoderFormat(width, height, fps, bitrateKbps, profile)
+            val codec = runCatching {
+                val c = if (preferredName != null) {
+                    MediaCodec.createByCodecName(preferredName)
+                } else {
+                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                }
+                c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                c
+            }.onFailure { err ->
+                lastError = err
+            }.getOrNull()
+            if (codec != null) {
+                return codec to "${preferredName ?: "H.264"} ($label)"
+            }
+        }
+        // Final generic fallback without explicit profile constraint
+        val fallbackFormat = MediaFormat.createVideoFormat(
+            MediaFormat.MIMETYPE_VIDEO_AVC,
+            ((width + 1) / 2) * 2,
+            ((height + 1) / 2) * 2
+        ).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateKbps.coerceIn(8_000, 20_000) * 1000)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(15, 60))
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, MIRROR_KEYFRAME_INTERVAL_SEC)
+        }
+        val codec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        return codec to "H.264 Fallback (${lastError?.javaClass?.simpleName ?: "default"})"
+    }
+
+    fun requestKeyFrame(codec: MediaCodec?) {
+        codec ?: return
+        runCatching {
+            val b = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0) }
+            codec.setParameters(b)
+        }
+    }
+}
+
+/**
+ * Pure drop-oldest queue guard for ultra-low-latency mirroring.
+ * Drops stale non-keyframe packets whenever the backlog exceeds [maxQueuedFrames] so playback never drifts behind.
+ */
+class DropOldestFrameQueue<T>(
+    private val maxQueuedFrames: Int = 3
+) {
+    private val queue = LinkedBlockingQueue<Pair<Boolean, T>>(maxQueuedFrames.coerceAtLeast(1) * 4)
+    val droppedCount = AtomicInteger(0)
+
+    fun offer(isKeyFrame: Boolean, item: T): Boolean {
+        if (queue.size >= maxQueuedFrames) {
+            if (isKeyFrame) {
+                // On a fresh keyframe, clear everything stale immediately so latency snaps back to 0ms!
+                while (queue.poll() != null) {
+                    droppedCount.incrementAndGet()
+                }
+            } else {
+                // Drop oldest queued frame to prevent latency buildup
+                val polled = queue.poll()
+                if (polled != null) droppedCount.incrementAndGet()
+            }
+        }
+        return queue.offer(isKeyFrame to item)
+    }
+
+    fun poll(timeoutMs: Long): Pair<Boolean, T>? = queue.poll(timeoutMs, TimeUnit.MILLISECONDS)
+
+    fun clear() {
+        queue.clear()
+    }
+
+    val size: Int get() = queue.size
+}
+
+/**
+ * Hardware H.264 Surface Decoder (ZERO CPU Bitmap copies) for Phone 2 Studio Preview & GL Compositor.
+ */
+class DualMirrorH264Decoder(
+    private val onDecodedSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
+    private val onRequestKeyframe: () -> Unit = {}
+) {
+    companion object {
+        private const val TAG = "DualMirrorH264Dec"
+    }
+
+    private val running = AtomicBoolean(false)
+    private val frameQueue = DropOldestFrameQueue<EncodedVideoPacket>(maxQueuedFrames = 3)
+    private var workerThread: Thread? = null
+
+    @Volatile private var targetSurface: Surface? = null
+    @Volatile private var codec: MediaCodec? = null
+    @Volatile private var configuredWidth = 0
+    @Volatile private var configuredHeight = 0
+    @Volatile private var lastSps: ByteArray? = null
+    @Volatile private var lastPps: ByteArray? = null
+    @Volatile private var waitingForKeyFrame = true
+    private var surfaceDirty = AtomicBoolean(false)
+
+    data class EncodedVideoPacket(val ptsUs: Long, val isKeyFrame: Boolean, val data: ByteArray)
+
+    fun setOutputSurface(surface: Surface?) {
+        val valid = surface?.takeIf { it.isValid }
+        if (targetSurface !== valid) {
+            targetSurface = valid
+            surfaceDirty.set(true)
+            waitingForKeyFrame = true
+            if (valid != null && lastSps != null && lastPps != null) {
+                onRequestKeyframe()
+            }
+        }
+    }
+
+    fun configure(width: Int, height: Int, sps: ByteArray, pps: ByteArray) {
+        configuredWidth = width
+        configuredHeight = height
+        lastSps = sps.copyOf()
+        lastPps = pps.copyOf()
+        surfaceDirty.set(true)
+        waitingForKeyFrame = true
+        frameQueue.clear()
+        startWorkerIfNeeded()
+        onDecodedSizeChanged(width, height)
+    }
+
+    fun enqueueFrame(ptsUs: Long, isKeyFrame: Boolean, data: ByteArray) {
+        if (!running.get()) startWorkerIfNeeded()
+        if (waitingForKeyFrame && !isKeyFrame) {
+            return
+        }
+        if (isKeyFrame) waitingForKeyFrame = false
+        frameQueue.offer(isKeyFrame, EncodedVideoPacket(ptsUs, isKeyFrame, data))
+    }
+
+    val droppedFrames: Int get() = frameQueue.droppedCount.get()
+
+    private fun startWorkerIfNeeded() {
+        if (running.getAndSet(true)) return
+        workerThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+            val info = MediaCodec.BufferInfo()
+            while (running.get()) {
+                if (surfaceDirty.compareAndSet(true, false)) {
+                    rebuildDecoder()
+                }
+                val dec = codec
+                if (dec == null) {
+                    Thread.sleep(8L)
+                    continue
+                }
+                val pkt = frameQueue.poll(12L)
+                if (pkt != null) {
+                    val (_, frame) = pkt
+                    try {
+                        val inIdx = dec.dequeueInputBuffer(8_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = dec.getInputBuffer(inIdx)
+                            inBuf?.clear()
+                            inBuf?.put(frame.data)
+                            val flags = if (frame.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                            dec.queueInputBuffer(inIdx, 0, frame.data.size, frame.ptsUs, flags)
+                        } else {
+                            // Input buffers full -> drop & request fresh IDR if stalled
+                            frameQueue.droppedCount.incrementAndGet()
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Decoder input warning: ${e.message}")
+                        surfaceDirty.set(true)
+                        waitingForKeyFrame = true
+                        onRequestKeyframe()
+                    }
+                }
+                try {
+                    var outIdx = dec.dequeueOutputBuffer(info, 0L)
+                    while (outIdx >= 0) {
+                        // Render immediately to Surface with zero presentation delay!
+                        dec.releaseOutputBuffer(outIdx, true)
+                        outIdx = dec.dequeueOutputBuffer(info, 0L)
+                    }
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val fmt = dec.outputFormat
+                        val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        if (w > 0 && h > 0) onDecodedSizeChanged(w, h)
+                    }
+                } catch (_: Exception) {
+                    surfaceDirty.set(true)
+                }
+            }
+            releaseDecoderOnly()
+        }, "ZroMirrorH264Decoder").apply {
+            priority = Thread.MAX_PRIORITY - 1
+            start()
+        }
+    }
+
+    private fun rebuildDecoder() {
+        releaseDecoderOnly()
+        val sps = lastSps ?: return
+        val pps = lastPps ?: return
+        val surf = targetSurface?.takeIf { it.isValid } ?: return
+        if (configuredWidth <= 0 || configuredHeight <= 0) return
+        runCatching {
+            val fmt = DualMirrorCodecConfig.buildLowLatencyDecoderFormat(configuredWidth, configuredHeight, sps, pps)
+            val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            dec.configure(fmt, surf, null, 0)
+            dec.start()
+            codec = dec
+            waitingForKeyFrame = true
+            Log.i(TAG, "HW H.264 mirror decoder active: ${configuredWidth}x${configuredHeight} -> zero-copy Surface")
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to start H.264 decoder: ${err.message}")
+        }
+    }
+
+    private fun releaseDecoderOnly() {
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        codec = null
+    }
+
+    fun release() {
+        running.set(false)
+        frameQueue.clear()
+        runCatching { workerThread?.interrupt() }
+        workerThread = null
+        releaseDecoderOnly()
+        targetSurface = null
+        lastSps = null
+        lastPps = null
+    }
+}
+
+/**
+ * Low-latency 48 kHz AAC Audio Decoder playing mirrored Game Audio + Mic on Phone 2
+ * via AudioTrack PERFORMANCE_MODE_LOW_LATENCY with bounded queue to prevent delay buildup.
+ */
+class DualMirrorAacDecoder {
+    companion object {
+        private const val TAG = "DualMirrorAacDec"
+    }
+
+    private val running = AtomicBoolean(false)
+    private val audioQueue = DropOldestFrameQueue<Pair<Long, ByteArray>>(maxQueuedFrames = 6)
+    private var workerThread: Thread? = null
+    @Volatile private var codec: MediaCodec? = null
+    @Volatile private var audioTrack: AudioTrack? = null
+    @Volatile private var pendingConfig: Triple<Int, Int, ByteArray>? = null
+    private val configDirty = AtomicBoolean(false)
+
+    fun configure(sampleRate: Int, channels: Int, asc: ByteArray) {
+        pendingConfig = Triple(sampleRate, channels, asc.copyOf())
+        configDirty.set(true)
+        audioQueue.clear()
+        startWorkerIfNeeded()
+    }
+
+    fun enqueueAudio(ptsUs: Long, data: ByteArray) {
+        if (!running.get()) startWorkerIfNeeded()
+        audioQueue.offer(false, ptsUs to data)
+    }
+
+    private fun startWorkerIfNeeded() {
+        if (running.getAndSet(true)) return
+        workerThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            val info = MediaCodec.BufferInfo()
+            while (running.get()) {
+                if (configDirty.compareAndSet(true, false)) {
+                    rebuildAudioPipeline()
+                }
+                val dec = codec
+                val track = audioTrack
+                if (dec == null || track == null) {
+                    Thread.sleep(10L)
+                    continue
+                }
+                val item = audioQueue.poll(10L)
+                if (item != null) {
+                    val (ptsUs, bytes) = item.second
+                    runCatching {
+                        val inIdx = dec.dequeueInputBuffer(5_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = dec.getInputBuffer(inIdx)
+                            inBuf?.clear()
+                            inBuf?.put(bytes)
+                            dec.queueInputBuffer(inIdx, 0, bytes.size, ptsUs, 0)
+                        }
+                    }
+                }
+                runCatching {
+                    var outIdx = dec.dequeueOutputBuffer(info, 0L)
+                    while (outIdx >= 0) {
+                        val outBuf = dec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val pcm = ByteArray(info.size)
+                            outBuf.get(pcm)
+                            track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                        }
+                        dec.releaseOutputBuffer(outIdx, false)
+                        outIdx = dec.dequeueOutputBuffer(info, 0L)
+                    }
+                }
+            }
+            releaseResources()
+        }, "ZroMirrorAacDecoder").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+    }
+
+    private fun rebuildAudioPipeline() {
+        releaseResources()
+        val (sr, ch, asc) = pendingConfig ?: return
+        runCatching {
+            val channelMask = if (ch >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+            val minBuf = AudioTrack.getMinBufferSize(sr, channelMask, AudioFormat.ENCODING_PCM_16BIT)
+                .coerceAtLeast(4096)
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(sr)
+                        .setChannelMask(channelMask)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    }
+                }
+                .build()
+            track.play()
+            audioTrack = track
+
+            val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sr, ch).apply {
+                setByteBuffer("csd-0", ByteBuffer.wrap(asc))
+            }
+            val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+            dec.configure(fmt, null, null, 0)
+            dec.start()
+            codec = dec
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to start AAC mirror decoder: ${err.message}")
+        }
+    }
+
+    private fun releaseResources() {
+        runCatching { codec?.stop() }
+        runCatching { codec?.release() }
+        codec = null
+        runCatching { audioTrack?.stop() }
+        runCatching { audioTrack?.release() }
+        audioTrack = null
+    }
+
+    fun release() {
+        running.set(false)
+        audioQueue.clear()
+        runCatching { workerThread?.interrupt() }
+        workerThread = null
+        releaseResources()
+    }
+}

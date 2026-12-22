@@ -23,6 +23,7 @@ import com.example.telemetry.DeviceTelemetryMonitor
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -160,31 +161,41 @@ class ZroUpgradeVerificationTest {
     }
 
     @Test
-    fun dualPhoneProtocolRelayUriRoundTripAndValidation() {
-        assertTrue(DualPhoneProtocol.isValidRelayUrl("wss://relay.zrolive.example/ws"))
-        assertTrue(DualPhoneProtocol.isValidRelayUrl("ws://192.168.1.50:8080/relay"))
-        assertFalse(DualPhoneProtocol.isValidRelayUrl("https://not-a-ws.example"))
-        assertFalse(DualPhoneProtocol.isValidRelayUrl(""))
-
+    fun dualPhoneProtocolOfflineQrRoundTripAndValidation() {
         val payload = DualPairingPayload(
-            ip = "192.168.1.44",
+            ip = "192.168.49.1",
             controlPort = 47920,
             videoPort = 47921,
             token = "AB12CD34",
             hostName = "Studio Pixel",
-            relayUrl = "wss://relay.example.com/ws"
+            ssid = "DIRECT-ZR-Studio",
+            password = "ZroPass!2026",
+            mode = DualPhoneProtocol.MODE_WIFI_DIRECT
         )
         val uri = DualPhoneProtocol.buildPairingUri(payload)
         val parsed = DualPhoneProtocol.parsePairingUri(uri)
         assertNotNull(parsed)
-        assertEquals("192.168.1.44", parsed!!.ip)
+        assertEquals("192.168.49.1", parsed!!.ip)
+        assertEquals(47920, parsed.controlPort)
+        assertEquals(47921, parsed.videoPort)
         assertEquals("AB12CD34", parsed.token)
-        assertEquals("wss://relay.example.com/ws", parsed.relayUrl)
+        assertEquals("Studio Pixel", parsed.hostName)
+        assertEquals("DIRECT-ZR-Studio", parsed.ssid)
+        assertEquals("ZroPass!2026", parsed.password)
+        assertEquals(DualPhoneProtocol.MODE_WIFI_DIRECT, parsed.mode)
 
-        val endpoint = DualPhoneProtocol.buildRelayRoomEndpoint("wss://relay.example.com/ws", "AB12CD34", "studio")
-        assertTrue(endpoint.startsWith("wss://relay.example.com/ws?"))
-        assertTrue(endpoint.contains("room=AB12CD34"))
-        assertTrue(endpoint.contains("role=studio"))
+        // Hotspot fallback mode round-trip
+        val hotspotUri = DualPhoneProtocol.buildPairingUri(
+            payload.copy(ip = "192.168.43.1", mode = DualPhoneProtocol.MODE_HOTSPOT)
+        )
+        val parsedHotspot = DualPhoneProtocol.parsePairingUri(hotspotUri)
+        assertNotNull(parsedHotspot)
+        assertEquals(DualPhoneProtocol.MODE_HOTSPOT, parsedHotspot!!.mode)
+
+        // Reject invalid IP, blank/short token, and wrong scheme
+        assertNull(DualPhoneProtocol.parsePairingUri("zrolive://pair?ip=999.999.1.1&token=AB12CD34"))
+        assertNull(DualPhoneProtocol.parsePairingUri("zrolive://pair?ip=192.168.49.1&token=AB"))
+        assertNull(DualPhoneProtocol.parsePairingUri("https://pair?ip=192.168.49.1&token=AB12CD34"))
     }
 
     @Test

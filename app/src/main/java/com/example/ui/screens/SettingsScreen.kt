@@ -536,6 +536,8 @@ fun SettingsScreen(
 
                                 Spacer(modifier = Modifier.height(8.dp))
                                 var showHideFloatingInfo by remember { mutableStateOf(false) }
+                                val isGameOnlyMode = settings.stream.captureMode == CaptureMode.GAME_APP_ONLY
+                                val hideFloatingEffective = isGameOnlyMode && settings.overlay.hideFloatingFromStream
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -548,7 +550,7 @@ fun SettingsScreen(
                                             Text(
                                                 text = "Hide Floating Icon from Stream",
                                                 style = MaterialTheme.typography.titleSmall,
-                                                color = Color.White,
+                                                color = if (isGameOnlyMode) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.weight(1f, fill = false)
                                             )
                                             IconButton(
@@ -564,14 +566,19 @@ fun SettingsScreen(
                                             }
                                         }
                                         Text(
-                                            text = "Keep floating icon & panel visible only to you (FLAG_SECURE)",
+                                            text = if (isGameOnlyMode) {
+                                                "Active in Game Only mode (no black box on stream)"
+                                            } else {
+                                                "Auto-disabled in Full Screen mode to prevent a black box on stream"
+                                            },
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = if (isGameOnlyMode) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                                         )
                                     }
                                     Spacer(modifier = Modifier.width(8.dp))
                                     Switch(
-                                        checked = settings.overlay.hideFloatingFromStream,
+                                        checked = hideFloatingEffective,
+                                        enabled = isGameOnlyMode,
                                         onCheckedChange = { hide ->
                                             onUpdateOverlay(settings.overlay.copy(hideFloatingFromStream = hide))
                                         },
@@ -585,7 +592,7 @@ fun SettingsScreen(
                                         title = { Text("Hide Floating from Stream") },
                                         text = {
                                             Text(
-                                                "Isse aapka floating icon aur panel viewers se hide ho jata hai, lekin aapko apne phone par saaf dikhta rehta hai. Tip: Kuch Android phones par Full Screen capture mein iski jagah black box dikh sakta hai—clean stream ke liye \"Game Only\" capture mode use karein."
+                                                "Hide Floating sirf Game Only capture mode mein kaam karta hai (bina black box ke). Full Screen mode mein black box se bachne ke liye ye automatically disable rehta hai."
                                             )
                                         },
                                         confirmButton = {

@@ -47,6 +47,7 @@ import com.example.R
 import com.example.audio.BackgroundMusicEngine
 import com.example.chat.LiveStreamStats
 import com.example.chat.YouTubeLiveChatAutoResolver
+import com.example.data.model.CaptureMode
 import com.example.data.model.LiveVideoSource
 import com.example.data.model.OverlayChatFontSize
 import com.example.data.model.OverlayCorner
@@ -109,17 +110,28 @@ class FloatingOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
         /**
+         * `Hide Floating Icon from Stream` (`FLAG_SECURE`) is strictly restricted to
+         * [CaptureMode.GAME_APP_ONLY] so single-app capture excludes the floating overlay cleanly.
+         * In [CaptureMode.FULL_SCREEN] mode it is automatically disabled to prevent Android
+         * from drawing a black box over the live stream.
+         */
+        fun resolveEffectiveHideFromStream(
+            hideFromStreamRequested: Boolean,
+            captureMode: CaptureMode
+        ): Boolean = hideFromStreamRequested && captureMode == CaptureMode.GAME_APP_ONLY
+
+        /**
          * Builds WindowManager flags for the floating `Z` bubble & expanded panel:
          * - Preserves multi-touch gaming safety (`FLAG_NOT_FOCUSABLE`, `FLAG_NOT_TOUCH_MODAL`, `FLAG_LAYOUT_IN_SCREEN`).
-         * - Applies `FLAG_SECURE` when [hideFromStream] is enabled so viewers cannot see the floating overlay on stream
-         *   while it stays fully visible & interactive on the creator's device.
+         * - Applies `FLAG_SECURE` only when [hideFromStream] is enabled AND [captureMode] is [CaptureMode.GAME_APP_ONLY].
          */
         fun computeOverlayWindowFlags(
             hideFromStream: Boolean,
-            focusable: Boolean = false
+            focusable: Boolean = false,
+            captureMode: CaptureMode = CaptureMode.GAME_APP_ONLY
         ): Int {
             var flags = OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-            if (hideFromStream) {
+            if (resolveEffectiveHideFromStream(hideFromStream, captureMode)) {
                 flags = flags or WindowManager.LayoutParams.FLAG_SECURE
             }
             if (focusable) {
@@ -227,6 +239,8 @@ class FloatingOverlayService : Service() {
     private val floatingPreviewSurfaceHolder = arrayOfNulls<Surface>(1)
     private var previewImageView: ImageView? = null
     private var previewHintText: TextView? = null
+    private var antiMirrorBadge: TextView? = null
+    @Volatile private var lastCleanPreviewBitmap: Bitmap? = null
     private var previewWatchdogJob: Job? = null
     @Volatile private var lastPreviewFrameArrivalMs: Long = 0L
 
@@ -676,6 +690,31 @@ class FloatingOverlayService : Service() {
         }
         previewHintText = hintTv
         previewCard.addView(hintTv)
+
+        val antiMirrorPill = TextView(this).apply {
+            text = "Clean View • Anti-Mirror"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(7), dp(3), dp(7), dp(3))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#CC0F172A"))
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), Color.parseColor("#5538BDF8"))
+            }
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(6)
+                marginEnd = dp(6)
+            }
+        }
+        antiMirrorBadge = antiMirrorPill
+        previewCard.addView(antiMirrorPill)
+
         previewSection.addView(previewCard)
         previewTabContainer = previewSection
         panel.addView(previewSection)
@@ -1053,7 +1092,8 @@ class FloatingOverlayService : Service() {
             typeFlag,
             computeOverlayWindowFlags(
                 hideFromStream = overlaySettings.hideFloatingFromStream,
-                focusable = false
+                focusable = false,
+                captureMode = ZroStreamCoordinator.effectiveCaptureMode()
             ),
             PixelFormat.TRANSLUCENT
         ).apply {
@@ -1433,16 +1473,31 @@ class FloatingOverlayService : Service() {
             val hasBmp = (iv?.drawable != null)
             previewHintText?.visibility = if (hasBmp) View.GONE else View.VISIBLE
         }
+        val isFullScreen = ZroStreamCoordinator.effectiveCaptureMode() == CaptureMode.FULL_SCREEN
+        antiMirrorBadge?.visibility = if (isExpanded && activeTab == PanelTab.PREVIEW && isFullScreen && (ZroStreamCoordinator.isSessionActive() || ZroStreamCoordinator.isCaptureActive())) {
+            View.VISIBLE
+        } else {
+            View.GONE
+        }
     }
 
     private fun updateLivePreviewBitmap(bmp: Bitmap?) {
         val iv = previewImageView ?: return
+        val isFullScreen = ZroStreamCoordinator.effectiveCaptureMode() == CaptureMode.FULL_SCREEN
+        if (bmp != null && !bmp.isRecycled && (!isFullScreen || !isExpanded)) {
+            lastCleanPreviewBitmap = bmp
+        }
         if (shouldUseFloatingGlTexture()) {
             previewHintText?.visibility = View.GONE
             return
         }
-        if (bmp != null && !bmp.isRecycled) {
-            iv.setImageBitmap(bmp)
+        val displayBmp = if (isFullScreen && isExpanded) {
+            lastCleanPreviewBitmap?.takeIf { !it.isRecycled } ?: bmp
+        } else {
+            bmp
+        }
+        if (displayBmp != null && !displayBmp.isRecycled) {
+            iv.setImageBitmap(displayBmp)
             iv.invalidate()
             previewHintText?.visibility = View.GONE
         } else {
@@ -1481,7 +1536,8 @@ class FloatingOverlayService : Service() {
         val lp = layoutParams ?: return
         val desiredFlags = computeOverlayWindowFlags(
             hideFromStream = ZroStreamCoordinator.currentOverlaySettings.hideFloatingFromStream,
-            focusable = focusable
+            focusable = focusable,
+            captureMode = ZroStreamCoordinator.effectiveCaptureMode()
         )
         if (lp.flags != desiredFlags) {
             lp.flags = desiredFlags
@@ -1843,6 +1899,9 @@ class FloatingOverlayService : Service() {
             return
         }
         isExpanded = expand
+        // Set expanded state BEFORE changing panel visibility so the GL anti-mirror snapshot
+        // freezes strictly before Full Screen MediaProjection can see the expanded panel.
+        ZroStreamCoordinator.setFloatingPanelExpanded(expand)
         val cfg = ZroStreamCoordinator.currentOverlaySettings
         rootContainer?.alpha = resolveOverlayContainerAlpha(
             isExpanded = expand,
@@ -1951,7 +2010,8 @@ class FloatingOverlayService : Service() {
             val isCurrentlyFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
             val desiredFlags = computeOverlayWindowFlags(
                 hideFromStream = cfg.hideFloatingFromStream,
-                focusable = isCurrentlyFocusable
+                focusable = isCurrentlyFocusable,
+                captureMode = ZroStreamCoordinator.effectiveCaptureMode()
             )
             if (lp.flags != desiredFlags) {
                 lp.flags = desiredFlags

@@ -323,6 +323,15 @@ class GlLiveStreamCompositor(
     private var hasValidComposedFrame = false
     private val eglDimQueryBuf = IntArray(1)
 
+    // Anti-mirror GPU snapshot FBO holding the latest clean scene/gameplay frame captured
+    // BEFORE the floating panel expands in Full Screen capture mode (prevents infinity mirror).
+    private var cleanFloatingFboId = 0
+    private var cleanFloatingTexId = 0
+    private var cleanFloatingFboW = 0
+    private var cleanFloatingFboH = 0
+    private var hasValidCleanFloatingFrame = false
+    private var lastCleanFloatingCopyMs = 0L
+
     private var blitProgram = 0
     private var blitPosLoc = -1
     private var blitTexLoc = -1
@@ -1019,8 +1028,16 @@ class GlLiveStreamCompositor(
             nowElapsedMs = nowElapsedMs
         )
 
-        // Output 3: Floating Overlay Preview TextureView (up to 30 FPS) — exact same composed frame!
-        renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs)
+        // Maintain anti-mirror snapshot whenever panel is collapsed in Full Screen mode (~5.5 Hz GPU blit)
+        val isFullScreenCapture = ZroStreamCoordinator.effectiveCaptureMode() == com.example.data.model.CaptureMode.FULL_SCREEN
+        if (hasValidComposedFrame && isFullScreenCapture && !ZroStreamCoordinator.floatingPanelExpanded.value &&
+            (nowElapsedMs - lastCleanFloatingCopyMs) >= 180L
+        ) {
+            copyComposedToCleanFloatingFbo(nowElapsedMs)
+        }
+
+        // Output 3: Floating Overlay Preview TextureView (up to 30 FPS)
+        renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs, useCleanAntiMirror = isFullScreenCapture)
 
         if ((nowElapsedMs - lastHealthLogMs) >= 5_000L) {
             lastHealthLogMs = nowElapsedMs
@@ -1136,8 +1153,12 @@ class GlLiveStreamCompositor(
      * Zero-copy shared OpenGL ES blit directly to the floating overlay `Preview` TextureView
      * Surface. Attaches/detaches gracefully without ever interrupting the encoder or compositor.
      */
-    private fun renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs: Long) {
-        if (!hasValidComposedFrame) return
+    private fun renderToFloatingPreviewSurfaceIfAttached(
+        nowElapsedMs: Long,
+        useCleanAntiMirror: Boolean = false
+    ) {
+        val useCleanTex = useCleanAntiMirror && hasValidCleanFloatingFrame && cleanFloatingTexId != 0
+        if (!useCleanTex && !hasValidComposedFrame) return
         val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 66L else IN_APP_PREVIEW_MIN_INTERVAL_MS
         if ((nowElapsedMs - floatingLastSwapMs) < minIntervalMs) return
         val cfg = eglConfig ?: return
@@ -1167,7 +1188,14 @@ class GlLiveStreamCompositor(
 
                 if (EGL14.eglMakeCurrent(eglDisplay, floatingEglSurface, floatingEglSurface, eglContext)) {
                     val (fw, fh) = querySurfaceSize(floatingEglSurface, target.width, target.height)
-                    blitComposedToCurrentSurface(fw, fh, fitToViewport = true)
+                    blitTextureToCurrentSurface(
+                        texId = if (useCleanTex) cleanFloatingTexId else composedTexId,
+                        srcW = if (useCleanTex) cleanFloatingFboW else composedFboW,
+                        srcH = if (useCleanTex) cleanFloatingFboH else composedFboH,
+                        dstW = fw,
+                        dstH = fh,
+                        fitToViewport = true
+                    )
                     val swapped = EGL14.eglSwapBuffers(eglDisplay, floatingEglSurface)
                     if (!swapped) {
                         Log.w(TAG, "Floating preview eglSwapBuffers failed (err=0x${Integer.toHexString(EGL14.eglGetError())}); recreating surface")
@@ -1188,6 +1216,90 @@ class GlLiveStreamCompositor(
         }
     }
 
+    private fun copyComposedToCleanFloatingFbo(nowElapsedMs: Long) {
+        if (!hasValidComposedFrame || composedTexId == 0) return
+        val targetW = composedFboW.coerceAtLeast(16)
+        val targetH = composedFboH.coerceAtLeast(16)
+        if (!ensureCleanFloatingFbo(targetW, targetH)) return
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, cleanFloatingFboId)
+        GLES20.glViewport(0, 0, cleanFloatingFboW, cleanFloatingFboH)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        setIdentity(mvpMatrix)
+        GLES20.glUseProgram(blitProgram)
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, composedTexId)
+        GLES20.glUniform1i(blitSamplerLoc, 0)
+        GLES20.glUniformMatrix4fv(blitMvpLoc, 1, false, mvpMatrix, 0)
+        vertexBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(blitPosLoc)
+        GLES20.glVertexAttribPointer(blitPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
+        texCoordOesBuffer.position(0)
+        GLES20.glEnableVertexAttribArray(blitTexLoc)
+        GLES20.glVertexAttribPointer(blitTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordOesBuffer)
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES20.glDisableVertexAttribArray(blitPosLoc)
+        GLES20.glDisableVertexAttribArray(blitTexLoc)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        hasValidCleanFloatingFrame = true
+        lastCleanFloatingCopyMs = nowElapsedMs
+    }
+
+    private fun ensureCleanFloatingFbo(width: Int, height: Int): Boolean {
+        val safeW = width.coerceAtLeast(16)
+        val safeH = height.coerceAtLeast(16)
+        if (cleanFloatingFboId != 0 && cleanFloatingTexId != 0 && cleanFloatingFboW == safeW && cleanFloatingFboH == safeH) {
+            return true
+        }
+        destroyCleanFloatingFbo()
+        val ids = IntArray(1)
+        GLES20.glGenFramebuffers(1, ids, 0)
+        val fboId = ids[0]
+        GLES20.glGenTextures(1, ids, 0)
+        val texId = ids[0]
+        if (fboId == 0 || texId == 0) return false
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, safeW, safeH, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, texId, 0
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            GLES20.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
+            GLES20.glDeleteTextures(1, intArrayOf(texId), 0)
+            return false
+        }
+        cleanFloatingFboId = fboId
+        cleanFloatingTexId = texId
+        cleanFloatingFboW = safeW
+        cleanFloatingFboH = safeH
+        hasValidCleanFloatingFrame = false
+        return true
+    }
+
+    private fun destroyCleanFloatingFbo() {
+        if (cleanFloatingFboId != 0) {
+            runCatching { GLES20.glDeleteFramebuffers(1, intArrayOf(cleanFloatingFboId), 0) }
+            cleanFloatingFboId = 0
+        }
+        if (cleanFloatingTexId != 0) {
+            runCatching { GLES20.glDeleteTextures(1, intArrayOf(cleanFloatingTexId), 0) }
+            cleanFloatingTexId = 0
+        }
+        cleanFloatingFboW = 0
+        cleanFloatingFboH = 0
+        hasValidCleanFloatingFrame = false
+    }
+
     private fun querySurfaceSize(surface: EGLSurface, fallbackW: Int, fallbackH: Int): Pair<Int, Int> {
         var w = 0
         var h = 0
@@ -1205,6 +1317,24 @@ class GlLiveStreamCompositor(
     }
 
     private fun blitComposedToCurrentSurface(dstW: Int, dstH: Int, fitToViewport: Boolean) {
+        blitTextureToCurrentSurface(
+            texId = composedTexId,
+            srcW = composedFboW,
+            srcH = composedFboH,
+            dstW = dstW,
+            dstH = dstH,
+            fitToViewport = fitToViewport
+        )
+    }
+
+    private fun blitTextureToCurrentSurface(
+        texId: Int,
+        srcW: Int,
+        srcH: Int,
+        dstW: Int,
+        dstH: Int,
+        fitToViewport: Boolean
+    ) {
         val safeW = dstW.coerceAtLeast(1)
         val safeH = dstH.coerceAtLeast(1)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
@@ -1215,8 +1345,8 @@ class GlLiveStreamCompositor(
 
         if (fitToViewport) {
             computeAspectLockMatrix(
-                srcWidth = composedFboW.coerceAtLeast(1),
-                srcHeight = composedFboH.coerceAtLeast(1),
+                srcWidth = srcW.coerceAtLeast(1),
+                srcHeight = srcH.coerceAtLeast(1),
                 dstWidth = safeW,
                 dstHeight = safeH,
                 fillMode = false,
@@ -1228,7 +1358,7 @@ class GlLiveStreamCompositor(
 
         GLES20.glUseProgram(blitProgram)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, composedTexId)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texId)
         GLES20.glUniform1i(blitSamplerLoc, 0)
         GLES20.glUniformMatrix4fv(blitMvpLoc, 1, false, mvpMatrix, 0)
 
@@ -1236,7 +1366,7 @@ class GlLiveStreamCompositor(
         GLES20.glEnableVertexAttribArray(blitPosLoc)
         GLES20.glVertexAttribPointer(blitPosLoc, 2, GLES20.GL_FLOAT, false, 0, vertexBuffer)
 
-        // OpenGL FBO origin is bottom-left — do NOT flip V when blitting composedTexId.
+        // OpenGL FBO origin is bottom-left — do NOT flip V when blitting FBO textures.
         texCoordOesBuffer.position(0)
         GLES20.glEnableVertexAttribArray(blitTexLoc)
         GLES20.glVertexAttribPointer(blitTexLoc, 2, GLES20.GL_FLOAT, false, 0, texCoordOesBuffer)
@@ -1788,6 +1918,7 @@ class GlLiveStreamCompositor(
                 EGL14.eglMakeCurrent(eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
             }
             destroyComposedFbo()
+            destroyCleanFloatingFbo()
             if (oesProgram != 0) {
                 runCatching { GLES20.glDeleteProgram(oesProgram) }
                 oesProgram = 0

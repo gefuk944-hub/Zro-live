@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Chat
 import androidx.compose.material.icons.automirrored.rounded.VolumeDown
@@ -63,16 +64,19 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.VideocamOff
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.VoiceOverOff
+import androidx.compose.material.icons.rounded.WifiTethering
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -85,6 +89,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,6 +106,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -111,9 +117,15 @@ import com.example.data.model.LiveVideoSource
 import com.example.data.model.StreamLifecycleState
 import com.example.data.model.StreamRuntimeTelemetry
 import com.example.data.model.YouTubeChatMessage
+import com.example.dualphone.DualPhoneEngine
 import com.example.dualphone.DualPhoneProtocol
 import com.example.dualphone.DualRemoteCommand
+import com.example.dualphone.UsbNetworkInfo
 import com.example.dualphone.WifiDirectState
+import android.graphics.SurfaceTexture
+import android.view.Surface
+import android.view.TextureView
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.streaming.StreamStateManager
 import com.example.streaming.ZroStreamCoordinator
@@ -210,15 +222,16 @@ fun DualPhoneStudioScreen(
     onSwitchScene: (SceneSlot) -> Unit = {},
     onOpenFullScreenPreview: () -> Unit = {},
     wifiDirectState: WifiDirectState = WifiDirectState(),
+    usbState: UsbNetworkInfo = UsbNetworkInfo(),
     connectivitySnapshot: AppConnectivitySnapshot = AppConnectivitySnapshot(),
     onStartWifiDirectHost: () -> Unit = {},
     onStopWifiDirectHost: () -> Unit = {},
+    onStartPhone2UsbHost: () -> Unit = {},
+    onConnectPhone1ViaUsb: (String, String) -> Unit = { _, _ -> },
+    onRefreshUsbStatus: () -> Unit = {},
     onProbeStunServer: () -> Unit = {},
     onSharePhone1Screen: () -> Unit = {},
-    localCapturedFrame: Bitmap? = null,
-    onSetRelayServerUrl: (String) -> Unit = {},
-    onStartPhone2RelayHost: (String) -> Unit = {},
-    onConnectPhone1ViaRelay: (String, String) -> Unit = { _, _ -> }
+    localCapturedFrame: Bitmap? = null
 ) {
     var activeSection by remember(initialSection) { mutableStateOf(initialSection) }
     var showStopConfirm by remember { mutableStateOf(false) }
@@ -229,11 +242,25 @@ fun DualPhoneStudioScreen(
     var renameTargetLayer by remember { mutableStateOf<SceneLayer?>(null) }
     var showRenameCaptureDialog by remember { mutableStateOf(false) }
 
-    var manualIp by remember { mutableStateOf(dualTelemetry.peerIp.ifBlank { "192.168.1." }) }
-    var manualPort by remember { mutableStateOf(DualPhoneProtocol.DEFAULT_CONTROL_PORT.toString()) }
-    var manualToken by remember { mutableStateOf("") }
-    var relayUrlInput by remember(dualTelemetry.relayServerUrl) { mutableStateOf(dualTelemetry.relayServerUrl) }
-    var relayTokenInput by remember { mutableStateOf("") }
+    var showManualUsbFallback by remember { mutableStateOf(false) }
+    var manualUsbIp by remember(usbState.candidatePeerIps) {
+        mutableStateOf(usbState.candidatePeerIps.firstOrNull().orEmpty())
+    }
+    var manualUsbToken by remember { mutableStateOf(DualPhoneProtocol.DEFAULT_USB_TOKEN) }
+
+    var manualHostIp by remember {
+        mutableStateOf(
+            dualTelemetry.peerIp.ifBlank {
+                wifiDirectState.groupOwnerAddress.ifBlank { "" }
+            }
+        )
+    }
+    var manualHostPort by remember {
+        mutableStateOf(DualPhoneProtocol.DEFAULT_CONTROL_PORT.toString())
+    }
+    var manualPairingToken by remember {
+        mutableStateOf(dualTelemetry.pairingToken.takeIf { it.isNotBlank() && it != DualPhoneProtocol.DEFAULT_USB_TOKEN }.orEmpty())
+    }
 
     val isLive = streamTelemetry.state == StreamLifecycleState.LIVE
     val isPaused = streamTelemetry.state == StreamLifecycleState.PAUSED
@@ -1176,7 +1203,7 @@ fun DualPhoneStudioScreen(
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
-                            text = "Transport: ${dualTelemetry.transportModeLabel} • Feed: ${dualTelemetry.mirroredResolution} @ ${dualTelemetry.mirroredFps} FPS • IP: ${dualTelemetry.localIp.ifBlank { "Mobile Data" }}",
+                            text = "Transport: ${dualTelemetry.transportModeLabel} • ${dualTelemetry.mirrorCodecLabel} • Feed: ${dualTelemetry.mirroredResolution} @ ${dualTelemetry.mirroredFps} FPS • IP: ${dualTelemetry.localIp.ifBlank { "Detecting…" }}",
                             style = MaterialTheme.typography.labelSmall,
                             fontFamily = JetBrainsMonoFontFamily,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -1282,13 +1309,19 @@ fun DualPhoneStudioScreen(
                     )
                 }
 
-                // Role-specific QR / Manual Address Pairing (ONLY QR Code & Manual Address)
+                // Role-specific Offline Pairing (ONLY QR Code (No Wi-Fi) & USB Cable (Zero Lag))
                 if (dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO) {
                     item(key = "pairing_phone2_host_card") {
+                        val connected = dualTelemetry.linkState == DualLinkState.CONNECTED
+                        val activeMethod = if (dualTelemetry.connectionMethod in DualConnectionMethod.VISIBLE_OPTIONS) {
+                            dualTelemetry.connectionMethod
+                        } else {
+                            DualConnectionMethod.QR_PAIRING
+                        }
                         GlassCard {
                             SectionHeader(
                                 title = "Phone 2 Studio Host",
-                                subtitle = "Pair via QR Code or Manual Address. Phone 2 NEVER captures its own screen."
+                                subtitle = "Zero-router offline mirroring. Phone 2 NEVER captures its own screen."
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Row(
@@ -1296,15 +1329,28 @@ fun DualPhoneStudioScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 DualConnectionMethod.VISIBLE_OPTIONS.forEach { method ->
-                                    val selected = dualTelemetry.connectionMethod == method ||
-                                        (dualTelemetry.connectionMethod !in DualConnectionMethod.VISIBLE_OPTIONS &&
-                                            method == DualConnectionMethod.QR_PAIRING)
+                                    val selected = activeMethod == method
                                     FilterChip(
                                         selected = selected,
                                         onClick = { onSelectMethod(method) },
-                                        label = { Text(method.label, fontSize = 11.sp, maxLines = 1) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (method == DualConnectionMethod.USB_CABLE) {
+                                                    Icons.Rounded.Usb
+                                                } else {
+                                                    Icons.Rounded.WifiTethering
+                                                },
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text(method.label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                                         colors = FilterChipDefaults.filterChipColors(
-                                            selectedContainerColor = ZroCobalt.copy(alpha = 0.22f),
+                                            selectedContainerColor = if (method == DualConnectionMethod.USB_CABLE) {
+                                                ZroEmerald.copy(alpha = 0.22f)
+                                            } else {
+                                                ZroCobalt.copy(alpha = 0.22f)
+                                            },
                                             selectedLabelColor = Color.White
                                         ),
                                         modifier = Modifier
@@ -1313,176 +1359,310 @@ fun DualPhoneStudioScreen(
                                     )
                                 }
                             }
-                            if (dualTelemetry.connectionMethod == DualConnectionMethod.INTERNET_RELAY) {
+
+                            Spacer(modifier = Modifier.height(10.dp))
+                            if (activeMethod == DualConnectionMethod.USB_CABLE) {
+                                UsbCableStepGuideCard(
+                                    usbState = usbState,
+                                    isConnected = connected,
+                                    onRefreshUsb = onRefreshUsbStatus
+                                )
                                 Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedTextField(
-                                    value = relayUrlInput,
-                                    onValueChange = {
-                                        relayUrlInput = it
-                                        onSetRelayServerUrl(it)
-                                    },
-                                    label = { Text("Secure Relay Server URL (wss://)") },
-                                    placeholder = { Text("wss://relay.yourdomain.com/ws", fontSize = 11.sp) },
-                                    supportingText = {
-                                        Text(
-                                            text = "Works across mobile data & different Wi-Fi networks via your reachable WebSocket relay.",
-                                            fontSize = 10.sp
-                                        )
-                                    },
-                                    singleLine = true,
+                                BrandGradientButton(
+                                    text = if (dualTelemetry.linkState == DualLinkState.HOSTING) "RESTART USB HOST" else "START USB HOST",
+                                    icon = Icons.Rounded.Usb,
+                                    onClick = onStartPhone2UsbHost,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("phone2_relay_url_input")
+                                        .testTag("start_usb_host_btn")
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
-                                BrandGradientButton(
-                                    text = if (dualTelemetry.linkState == DualLinkState.HOSTING) "REFRESH MOBILE DATA RELAY HOST" else "START MOBILE DATA RELAY HOST",
-                                    onClick = { onStartPhone2RelayHost(relayUrlInput) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("start_phone2_relay_host_btn")
+                                Text(
+                                    text = if (connected) {
+                                        "USB Connected • ${dualTelemetry.mirrorCodecLabel} • ${dualTelemetry.mirroredResolution}"
+                                    } else if (dualTelemetry.linkState == DualLinkState.HOSTING) {
+                                        "Waiting for USB... • Token: ${dualTelemetry.pairingToken.ifBlank { DualPhoneProtocol.DEFAULT_USB_TOKEN }}"
+                                    } else {
+                                        usbState.statusText
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = if (connected || usbState.detected) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             } else {
-                                Spacer(modifier = Modifier.height(8.dp))
+                                // One-Tap QR Code Offline Mirroring (Wi-Fi Direct / LocalOnlyHotspot fallback)
                                 BrandGradientButton(
-                                    text = if (dualTelemetry.linkState == DualLinkState.HOSTING) "REFRESH HOST QR" else "START PHONE 2 HOST",
-                                    onClick = onStartPhone2Host,
+                                    text = if (wifiDirectState.groupActive) "REFRESH QR MIRROR (NO WI-FI)" else "START QR MIRROR (NO WI-FI)",
+                                    icon = Icons.Rounded.WifiTethering,
+                                    onClick = onStartWifiDirectHost,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .testTag("start_phone2_host_button")
+                                        .testTag("start_qr_mirror_btn")
                                 )
-                            }
-                            if (wifiDirectState.supported) {
-                                Spacer(modifier = Modifier.height(6.dp))
-                                OutlinedButton(
-                                    onClick = if (wifiDirectState.groupActive) onStopWifiDirectHost else onStartWifiDirectHost,
-                                    shape = RoundedCornerShape(6.dp),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .testTag("wifi_direct_toggle_btn")
-                                ) {
-                                    Text(
-                                        text = if (wifiDirectState.groupActive) {
-                                            "Stop Wi-Fi Direct (${wifiDirectState.groupOwnerAddress})"
-                                        } else {
-                                            "Enable Wi-Fi Direct P2P (No Router Needed)"
-                                        },
-                                        fontSize = 11.sp
-                                    )
+                                if (wifiDirectState.groupActive) {
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    OutlinedButton(
+                                        onClick = onStopWifiDirectHost,
+                                        shape = RoundedCornerShape(6.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("stop_wifi_direct_btn")
+                                    ) {
+                                        Text(
+                                            text = "Stop Offline Mirror Network (${wifiDirectState.groupOwnerAddress})",
+                                            fontSize = 11.sp
+                                        )
+                                    }
                                 }
+                                Spacer(modifier = Modifier.height(4.dp))
                                 Text(
                                     text = wifiDirectState.statusText,
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = JetBrainsMonoFontFamily,
-                                    color = if (wifiDirectState.groupActive) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 3.dp)
+                                    color = if (wifiDirectState.groupActive) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (pairingUri.isNotBlank() && dualTelemetry.pairingToken.isNotBlank()) {
+                                    Spacer(modifier = Modifier.height(10.dp))
+                                    QrPairingDisplayCard(
+                                        pairingUri = pairingUri,
+                                        localIp = dualTelemetry.localIp.ifBlank { "192.168.49.1" },
+                                        port = dualTelemetry.hostPort,
+                                        token = dualTelemetry.pairingToken,
+                                        ssid = wifiDirectState.networkName.ifBlank { dualTelemetry.wifiSsid },
+                                        networkModeLabel = if (wifiDirectState.isHotspotFallback) {
+                                            "Local Wi-Fi Hotspot • No Router Needed"
+                                        } else {
+                                            "Wi-Fi Direct P2P • No Router Needed"
+                                        }
+                                    )
+                                }
                             }
-                            if (pairingUri.isNotBlank() && dualTelemetry.pairingToken.isNotBlank()) {
-                                Spacer(modifier = Modifier.height(10.dp))
-                                QrPairingDisplayCard(
-                                    pairingUri = pairingUri,
-                                    localIp = dualTelemetry.localIp.ifBlank { "127.0.0.1" },
-                                    port = dualTelemetry.hostPort,
-                                    token = dualTelemetry.pairingToken
+
+                            // Zero-copy live hardware Surface preview when Phone 1 is connected & idle (not yet composited on stream)
+                            if (connected && !isActiveStream) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                SectionHeader(
+                                    title = "Zero-Copy H.264 Mirror Preview",
+                                    subtitle = "${dualTelemetry.mirroredResolution} • ${dualTelemetry.mirroredFps} FPS • ${dualTelemetry.latencyMs} ms"
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                ZeroCopyMirrorSurfacePreview(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .aspectRatio(16f / 9f)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .border(1.dp, ZroEmerald.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
                                 )
                             }
                         }
                     }
                 } else {
                     item(key = "pairing_phone1_connect_card") {
+                        val connected = dualTelemetry.linkState == DualLinkState.CONNECTED
+                        val activeMethod = if (dualTelemetry.connectionMethod in DualConnectionMethod.VISIBLE_OPTIONS) {
+                            dualTelemetry.connectionMethod
+                        } else {
+                            DualConnectionMethod.QR_PAIRING
+                        }
                         GlassCard {
                             SectionHeader(
                                 title = "Connect Phone 1 to Phone 2 Studio",
-                                subtitle = "Scan Phone 2's QR code or enter its manual IP address & token"
+                                subtitle = "Stream crisp 1080p 60fps H.264 + AAC gameplay offline with zero router lag"
                             )
                             Spacer(modifier = Modifier.height(8.dp))
-                            BrandGradientButton(
-                                text = "SCAN PHONE 2 QR CODE",
-                                icon = Icons.Rounded.QrCodeScanner,
-                                onClick = onOpenQrScanner,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("scan_qr_button")
-                            )
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = manualIp,
-                                    onValueChange = { manualIp = it },
-                                    label = { Text("Phone 2 IP") },
-                                    singleLine = true,
-                                    modifier = Modifier
-                                        .weight(1.4f)
-                                        .testTag("manual_ip_input")
-                                )
-                                OutlinedTextField(
-                                    value = manualPort,
-                                    onValueChange = { manualPort = it },
-                                    label = { Text("Port") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.8f)
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedTextField(
-                                value = manualToken,
-                                onValueChange = { manualToken = it.uppercase() },
-                                label = { Text("Secure Pairing Token") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("manual_token_input")
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = { onConnectManual(manualIp, manualPort, manualToken) },
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("connect_manual_ip_button")
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Text("Connect via Manual Address (Same Wi-Fi)")
+                                DualConnectionMethod.VISIBLE_OPTIONS.forEach { method ->
+                                    val selected = activeMethod == method
+                                    FilterChip(
+                                        selected = selected,
+                                        onClick = { onSelectMethod(method) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (method == DualConnectionMethod.USB_CABLE) {
+                                                    Icons.Rounded.Usb
+                                                } else {
+                                                    Icons.Rounded.QrCodeScanner
+                                                },
+                                                contentDescription = null,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                        },
+                                        label = { Text(method.label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        colors = FilterChipDefaults.filterChipColors(
+                                            selectedContainerColor = if (method == DualConnectionMethod.USB_CABLE) {
+                                                ZroEmerald.copy(alpha = 0.22f)
+                                            } else {
+                                                ZroCobalt.copy(alpha = 0.22f)
+                                            },
+                                            selectedLabelColor = Color.White
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("phone1_method_${method.name.lowercase()}")
+                                    )
+                                }
                             }
 
-                            Spacer(modifier = Modifier.height(12.dp))
-                            SectionHeader(
-                                title = "Mobile Data / Different Wi-Fi (Relay)",
-                                subtitle = "Enter the same wss:// relay URL & Phone 2's Room Token"
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedTextField(
-                                value = relayUrlInput,
-                                onValueChange = {
-                                    relayUrlInput = it
-                                    onSetRelayServerUrl(it)
-                                },
-                                label = { Text("Secure Relay Server URL (wss://)") },
-                                placeholder = { Text("wss://relay.yourdomain.com/ws", fontSize = 11.sp) },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("phone1_relay_url_input")
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedTextField(
-                                value = relayTokenInput,
-                                onValueChange = { relayTokenInput = it.uppercase() },
-                                label = { Text("Room Token (from Phone 2)") },
-                                singleLine = true,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("phone1_relay_token_input")
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            OutlinedButton(
-                                onClick = { onConnectPhone1ViaRelay(relayUrlInput, relayTokenInput) },
-                                shape = RoundedCornerShape(6.dp),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("connect_phone1_relay_btn")
-                            ) {
-                                Text("Connect via Mobile Data Relay")
+                            Spacer(modifier = Modifier.height(10.dp))
+                            if (activeMethod == DualConnectionMethod.USB_CABLE) {
+                                UsbCableStepGuideCard(
+                                    usbState = usbState,
+                                    isConnected = connected,
+                                    onRefreshUsb = onRefreshUsbStatus
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                BrandGradientButton(
+                                    text = if (connected) "USB CONNECTED — RECONNECT" else "CONNECT VIA USB",
+                                    icon = Icons.Rounded.Usb,
+                                    onClick = {
+                                        onConnectPhone1ViaUsb(
+                                            if (showManualUsbFallback) manualUsbIp else "",
+                                            manualUsbToken
+                                        )
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("connect_via_usb_btn")
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                TextButton(
+                                    onClick = { showManualUsbFallback = !showManualUsbFallback },
+                                    modifier = Modifier.testTag("toggle_manual_usb_ip_btn")
+                                ) {
+                                    Text(
+                                        text = if (showManualUsbFallback) "Hide Manual Fallback USB IP" else "Auto-detect failed? Enter Manual USB IP",
+                                        fontSize = 11.sp,
+                                        color = ZroCobalt
+                                    )
+                                }
+                                if (showManualUsbFallback) {
+                                    OutlinedTextField(
+                                        value = manualUsbIp,
+                                        onValueChange = { manualUsbIp = it },
+                                        label = { Text("Manual Fallback USB IP (Phone 2)") },
+                                        placeholder = { Text("192.168.42.129", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("manual_usb_ip_input")
+                                    )
+                                    Spacer(modifier = Modifier.height(6.dp))
+                                    OutlinedTextField(
+                                        value = manualUsbToken,
+                                        onValueChange = { manualUsbToken = it.uppercase() },
+                                        label = { Text("USB Pairing Token (Optional)") },
+                                        singleLine = true,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("manual_usb_token_input")
+                                    )
+                                }
+                            } else {
+                                BrandGradientButton(
+                                    text = "SCAN PHONE 2 QR CODE",
+                                    icon = Icons.Rounded.QrCodeScanner,
+                                    onClick = onOpenQrScanner,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("scan_qr_button")
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = wifiDirectState.statusText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    color = if (wifiDirectState.isClientConnected) ZroEmerald else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+                                Spacer(modifier = Modifier.height(10.dp))
+                                Text(
+                                    text = "Manual Address (No Camera Fallback)",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Enter the IP, Port, and Secure Token shown under Phone 2's QR Code",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedTextField(
+                                        value = manualHostIp,
+                                        onValueChange = { manualHostIp = it.trim() },
+                                        label = { Text("Phone 2 IP", maxLines = 1) },
+                                        placeholder = { Text("192.168.49.1", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
+                                        modifier = Modifier
+                                            .weight(1.6f)
+                                            .testTag("manual_host_ip_input")
+                                    )
+                                    OutlinedTextField(
+                                        value = manualHostPort,
+                                        onValueChange = { input ->
+                                            manualHostPort = input.filter { it.isDigit() }.take(5)
+                                        },
+                                        label = { Text("Port", maxLines = 1) },
+                                        placeholder = { Text("47920", fontSize = 11.sp) },
+                                        singleLine = true,
+                                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("manual_host_port_input")
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                OutlinedTextField(
+                                    value = manualPairingToken,
+                                    onValueChange = { manualPairingToken = it.trim().uppercase() },
+                                    label = { Text("Secure Pairing Token") },
+                                    placeholder = { Text("e.g. AB12CD34", fontSize = 11.sp) },
+                                    singleLine = true,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("manual_pairing_token_input")
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = {
+                                        onConnectManual(
+                                            manualHostIp.trim(),
+                                            manualHostPort.trim().ifBlank { DualPhoneProtocol.DEFAULT_CONTROL_PORT.toString() },
+                                            manualPairingToken.trim().uppercase()
+                                        )
+                                    },
+                                    enabled = manualHostIp.isNotBlank() && manualPairingToken.trim().length >= 4,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (manualHostIp.isNotBlank() && manualPairingToken.trim().length >= 4) {
+                                            ZroCobalt
+                                        } else {
+                                            MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                                        }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("connect_via_manual_address_btn")
+                                ) {
+                                    Text(
+                                        text = "Connect via Manual Address",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (manualHostIp.isNotBlank() && manualPairingToken.trim().length >= 4) {
+                                            Color.White
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1492,16 +1672,21 @@ fun DualPhoneStudioScreen(
                 item(key = "pairing_setup_guide") {
                     GlassCard(onClick = { showSetupGuide = !showSetupGuide }) {
                         SectionHeader(
-                            title = "Dual-Phone Setup Guide",
-                            subtitle = if (showSetupGuide) "Tap to collapse" else "Tap for 4-step connection guide"
+                            title = "Dual-Phone Offline Setup Guide",
+                            subtitle = if (showSetupGuide) "Tap to collapse" else "Zero-lag USB & No-Router QR guide"
                         )
                         if (showSetupGuide) {
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "1. Put both phones on the same Wi-Fi network, or enable Wi-Fi Direct P2P on Phone 2.\n" +
-                                    "2. On Phone 2 (Studio / Remote Control), select 'Phone 2 — Studio Control' and tap 'Start Phone 2 Host'.\n" +
-                                    "3. On Phone 1 (Gameplay), scan Phone 2's QR Code or enter its Manual Address + Secure Token.\n" +
-                                    "4. Tap 'Share This Phone's Screen to Studio' on Phone 1 — Phone 2 automatically switches the live feed to Phone 1 and shows only the Remote Control + compact preview.",
+                                text = "USB Cable (Zero Lag — 12–20 Mbps 1080p 60fps):\n" +
+                                    "1. Connect both phones using a Type-C to Type-C (or OTG) cable.\n" +
+                                    "2. Turn ON USB Tethering on Phone 1 (Gameplay).\n" +
+                                    "3. Tap 'Start USB Host' on Phone 2 and 'Connect via USB' on Phone 1.\n\n" +
+                                    "QR Code (No Wi-Fi Router Needed — 8–15 Mbps 1080p 60fps):\n" +
+                                    "1. Keep Wi-Fi toggled ON (no router or internet needed on Wi-Fi).\n" +
+                                    "2. On Phone 2, tap 'Start QR Mirror (No Wi-Fi)' to generate the pairing QR.\n" +
+                                    "3. On Phone 1, tap 'Scan Phone 2 QR Code' — Phone 1 joins automatically and mirrors gameplay straight into Phone 2's Studio Preview.\n" +
+                                    "4. Phone 2 pushes the final composited broadcast to YouTube Live using its own 4G/5G data or Wi-Fi.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -1758,3 +1943,142 @@ private fun RemoteTactileSurface(
         content = content
     )
 }
+
+@Composable
+private fun UsbCableStepGuideCard(
+    usbState: UsbNetworkInfo,
+    isConnected: Boolean,
+    onRefreshUsb: () -> Unit
+) {
+    val badgeColor = when {
+        isConnected -> ZroEmerald
+        usbState.detected -> ZroEmerald
+        else -> ZroAmber
+    }
+    val badgeText = when {
+        isConnected -> "USB Connected"
+        usbState.detected -> "USB Ready (${usbState.interfaceName} • ${usbState.localIp})"
+        else -> "Waiting for USB..."
+    }
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.55f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("usb_cable_step_guide_card")
+    ) {
+        Column(modifier = Modifier.padding(start = 12.dp, top = 6.dp, end = 4.dp, bottom = 10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Usb,
+                        contentDescription = null,
+                        tint = badgeColor,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = badgeText,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontFamily = JetBrainsMonoFontFamily,
+                        color = badgeColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.testTag("usb_status_badge")
+                    )
+                }
+                IconButton(
+                    onClick = onRefreshUsb,
+                    modifier = Modifier.testTag("usb_refresh_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Refresh USB connection",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.padding(end = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "1. Connect both phones using a Type-C to Type-C (or OTG) cable.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "2. Turn ON USB Tethering on Phone 1 (Gameplay).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "3. Tap 'Start USB Host' on Phone 2 and 'Connect via USB' on Phone 1.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ZeroCopyMirrorSurfacePreview(modifier: Modifier = Modifier) {
+    var activeSurface by remember { mutableStateOf<Surface?>(null) }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            DualPhoneEngine.shared.setPreviewDecoderSurface(null)
+            activeSurface?.release()
+            activeSurface = null
+        }
+    }
+
+    AndroidView(
+        factory = { ctx ->
+            TextureView(ctx).apply {
+                isOpaque = true
+                contentDescription = "Live mirrored gameplay preview"
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(
+                        surfaceTexture: SurfaceTexture,
+                        width: Int,
+                        height: Int
+                    ) {
+                        activeSurface?.release()
+                        val surface = Surface(surfaceTexture)
+                        activeSurface = surface
+                        DualPhoneEngine.shared.setPreviewDecoderSurface(surface)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(
+                        surfaceTexture: SurfaceTexture,
+                        width: Int,
+                        height: Int
+                    ) = Unit
+
+                    override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
+                        DualPhoneEngine.shared.setPreviewDecoderSurface(null)
+                        activeSurface?.release()
+                        activeSurface = null
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(surfaceTexture: SurfaceTexture) = Unit
+                }
+            }
+        },
+        modifier = modifier.testTag("zero_copy_mirror_surface_preview")
+    )
+}
+

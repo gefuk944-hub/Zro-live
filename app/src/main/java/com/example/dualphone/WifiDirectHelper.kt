@@ -4,88 +4,130 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
+import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
+import android.os.Handler
 import android.os.Looper
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 data class WifiDirectState(
     val supported: Boolean = false,
     val groupActive: Boolean = false,
     val groupOwnerAddress: String = "",
     val networkName: String = "",
+    val passphrase: String = "",
+    val mode: String = DualPhoneProtocol.MODE_WIFI_DIRECT,
+    val isHotspotFallback: Boolean = false,
+    val isClientConnecting: Boolean = false,
+    val isClientConnected: Boolean = false,
     val statusText: String = "Wi-Fi Direct idle",
     val needsPermission: Boolean = false
 )
 
 /**
- * Real Android Wi-Fi Direct (WifiP2pManager) helper allowing two phones to form a direct
- * high-bandwidth peer-to-peer group (typically 192.168.49.1) without needing an external router.
- * Uses Android 13+ NEARBY_WIFI_DEVICES (neverForLocation) for Play Policy compliance.
+ * Zero-router offline peer-to-peer helper for One-Tap QR Code mirroring:
+ * - Phone 2 (Host): creates a Wi-Fi Direct group via [WifiP2pManager.createGroup] (192.168.49.1),
+ *   automatically falling back to [WifiManager.startLocalOnlyHotspot] if P2P is unavailable/busy.
+ *   Exposes SSID, password, and host IP for encoding into a single QR code.
+ * - Phone 1 (Client): connects directly to Phone 2's SSID/password via [WifiNetworkSpecifier]
+ *   (Android 10+) or [WifiP2pManager.connect] fallback, delivering the bound [Network] so mirror
+ *   sockets travel exclusively over the direct high-speed Wi-Fi link while Phone 2 keeps its own
+ *   4G/5G mobile data active for YouTube Live.
  */
 class WifiDirectHelper(private val appContext: Context) {
 
-    private val manager: WifiP2pManager? =
+    private val p2pManager: WifiP2pManager? =
         runCatching { appContext.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager }.getOrNull()
+    private val wifiManager: WifiManager? =
+        runCatching { appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager }.getOrNull()
+    private val connectivityManager: ConnectivityManager? =
+        runCatching { appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: WifiP2pManager.Channel? = null
+    private var hotspotReservation: WifiManager.LocalOnlyHotspotReservation? = null
+    private var peerNetworkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile var boundPeerNetwork: Network? = null
+        private set
 
     private val _state = MutableStateFlow(
         WifiDirectState(
-            supported = manager != null,
-            statusText = if (manager != null) "Wi-Fi Direct ready" else "Wi-Fi Direct unsupported on this device",
+            supported = p2pManager != null || wifiManager != null,
+            statusText = if (p2pManager != null) "Wi-Fi Direct ready (no router needed)" else "Local Hotspot fallback ready",
             needsPermission = !hasWifiDirectPermission(appContext)
         )
     )
     val state: StateFlow<WifiDirectState> = _state.asStateFlow()
 
     private fun ensureChannel(): WifiP2pManager.Channel? {
-        val mgr = manager ?: return null
+        val mgr = p2pManager ?: return null
         if (channel == null) {
             channel = runCatching { mgr.initialize(appContext, Looper.getMainLooper(), null) }.getOrNull()
         }
         return channel
     }
 
+    /**
+     * Phone 2: starts Wi-Fi Direct group (preferred) and automatically falls back to
+     * LocalOnlyHotspot if Wi-Fi Direct fails or is unsupported on the ROM.
+     */
     @SuppressLint("MissingPermission")
-    fun startDirectGroup(onGroupAddressReady: (String) -> Unit = {}) {
-        val mgr = manager
-        if (mgr == null) {
-            _state.update { it.copy(supported = false, statusText = "Wi-Fi Direct not supported on this hardware") }
-            return
-        }
+    fun startDirectGroup(
+        onGroupReady: (ip: String, ssid: String, password: String, mode: String) -> Unit = { _, _, _, _ -> }
+    ) {
         if (!hasWifiDirectPermission(appContext)) {
+            val neededLabel = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                "Nearby Wi-Fi Devices"
+            } else {
+                "Location"
+            }
             _state.update {
                 it.copy(
                     needsPermission = true,
-                    statusText = "Grant Nearby Wi-Fi Devices permission to start Wi-Fi Direct."
+                    statusText = "Grant $neededLabel permission to start offline QR Mirror."
                 )
             }
             return
         }
-        val ch = ensureChannel() ?: run {
-            _state.update { it.copy(statusText = "Unable to initialize Wi-Fi Direct channel.") }
+        val mgr = p2pManager
+        val ch = ensureChannel()
+        if (mgr == null || ch == null) {
+            startLocalOnlyHotspotFallback(onGroupReady)
             return
         }
-        _state.update { it.copy(needsPermission = false, statusText = "Starting Wi-Fi Direct group…") }
 
+        _state.update { it.copy(needsPermission = false, statusText = "Starting Wi-Fi Direct (No Router)…") }
         runCatching {
             mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
                 override fun onSuccess() {
-                    queryGroupAndConnectionInfo(mgr, ch, onGroupAddressReady)
+                    queryGroupAndConnectionInfo(mgr, ch, onGroupReady, allowHotspotFallback = true)
                 }
 
                 override fun onFailure(reason: Int) {
-                    // Group may already exist — inspect existing group info cleanly
-                    queryGroupAndConnectionInfo(mgr, ch, onGroupAddressReady, fallbackReason = reason)
+                    queryGroupAndConnectionInfo(
+                        mgr,
+                        ch,
+                        onGroupReady,
+                        fallbackReason = reason,
+                        allowHotspotFallback = true
+                    )
                 }
             })
-        }.onFailure { err ->
-            _state.update { it.copy(statusText = err.localizedMessage ?: "Wi-Fi Direct unavailable.") }
+        }.onFailure {
+            startLocalOnlyHotspotFallback(onGroupReady)
         }
     }
 
@@ -93,83 +135,311 @@ class WifiDirectHelper(private val appContext: Context) {
     private fun queryGroupAndConnectionInfo(
         mgr: WifiP2pManager,
         ch: WifiP2pManager.Channel,
-        onGroupAddressReady: (String) -> Unit,
-        fallbackReason: Int? = null
+        onGroupReady: (ip: String, ssid: String, password: String, mode: String) -> Unit,
+        fallbackReason: Int? = null,
+        allowHotspotFallback: Boolean = true
     ) {
+        var resolvedIp = "192.168.49.1"
+        var delivered = false
+
+        fun tryDeliver(ip: String, ssid: String, pwd: String) {
+            if (delivered) return
+            if (ip.isBlank()) return
+            delivered = true
+            _state.update {
+                it.copy(
+                    groupActive = true,
+                    groupOwnerAddress = ip,
+                    networkName = ssid,
+                    passphrase = pwd,
+                    mode = DualPhoneProtocol.MODE_WIFI_DIRECT,
+                    isHotspotFallback = false,
+                    statusText = if (ssid.isNotBlank()) "Wi-Fi Direct ready: $ssid ($ip)" else "Wi-Fi Direct ready ($ip)"
+                )
+            }
+            onGroupReady(ip, ssid, pwd, DualPhoneProtocol.MODE_WIFI_DIRECT)
+        }
+
         runCatching {
             mgr.requestConnectionInfo(ch) { info ->
                 val ownerIp = info?.groupOwnerAddress?.hostAddress.orEmpty()
                 if (ownerIp.isNotBlank()) {
-                    _state.update {
-                        it.copy(
-                            groupActive = true,
-                            groupOwnerAddress = ownerIp,
-                            statusText = "Wi-Fi Direct active ($ownerIp)"
-                        )
-                    }
-                    onGroupAddressReady(ownerIp)
-                } else if (fallbackReason != null) {
-                    val msg = when (fallbackReason) {
-                        WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct is unsupported on this device."
-                        WifiP2pManager.BUSY -> "Wi-Fi Direct is busy — ensure Wi-Fi is turned ON and retry."
-                        else -> "Turn Wi-Fi ON to start Wi-Fi Direct (code $fallbackReason)."
-                    }
-                    _state.update { it.copy(groupActive = false, statusText = msg) }
-                } else {
-                    _state.update {
-                        it.copy(
-                            groupActive = true,
-                            groupOwnerAddress = "192.168.49.1",
-                            statusText = "Wi-Fi Direct group ready (192.168.49.1)"
-                        )
-                    }
-                    onGroupAddressReady("192.168.49.1")
+                    resolvedIp = ownerIp
                 }
-            }
-            mgr.requestGroupInfo(ch) { group ->
-                if (group != null) {
-                    _state.update {
-                        it.copy(
-                            groupActive = true,
-                            networkName = group.networkName.orEmpty()
-                        )
+                mgr.requestGroupInfo(ch) { group ->
+                    if (group != null) {
+                        val ssid = group.networkName.orEmpty()
+                        val pwd = group.passphrase.orEmpty()
+                        tryDeliver(resolvedIp, ssid, pwd)
+                    } else if (fallbackReason != null && allowHotspotFallback) {
+                        // P2P group failed -> fall back cleanly to LocalOnlyHotspot!
+                        startLocalOnlyHotspotFallback(onGroupReady)
+                    } else if (fallbackReason == null) {
+                        tryDeliver(resolvedIp, "", "")
+                    } else {
+                        val msg = when (fallbackReason) {
+                            WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported on this device."
+                            WifiP2pManager.BUSY -> "Wi-Fi Direct busy — ensure Wi-Fi is ON and retry."
+                            else -> "Turn Wi-Fi ON to start QR Mirror (code $fallbackReason)."
+                        }
+                        _state.update { it.copy(groupActive = false, statusText = msg) }
                     }
                 }
             }
+        }.onFailure {
+            if (allowHotspotFallback) startLocalOnlyHotspotFallback(onGroupReady)
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun stopDirectGroup() {
-        val mgr = manager ?: return
-        val ch = channel ?: return
+    private fun startLocalOnlyHotspotFallback(
+        onGroupReady: (ip: String, ssid: String, password: String, mode: String) -> Unit
+    ) {
+        val wm = wifiManager
+        if (wm == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            _state.update {
+                it.copy(
+                    groupActive = false,
+                    statusText = "Turn Wi-Fi ON to start offline QR Mirror."
+                )
+            }
+            return
+        }
+        stopLocalHotspotOnly()
+        _state.update { it.copy(statusText = "Starting Local Wi-Fi Hotspot fallback…") }
         runCatching {
-            mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {
+            wm.startLocalOnlyHotspot(object : WifiManager.LocalOnlyHotspotCallback() {
+                override fun onStarted(reservation: WifiManager.LocalOnlyHotspotReservation?) {
+                    hotspotReservation = reservation
+                    val ssid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        reservation?.softApConfiguration?.ssid.orEmpty()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        reservation?.wifiConfiguration?.SSID.orEmpty().trim('"')
+                    }
+                    val pwd = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        reservation?.softApConfiguration?.passphrase.orEmpty()
+                    } else {
+                        @Suppress("DEPRECATION")
+                        reservation?.wifiConfiguration?.preSharedKey.orEmpty().trim('"')
+                    }
+                    val ip = discoverHotspotIp().ifBlank { "192.168.43.1" }
+                    _state.update {
+                        it.copy(
+                            groupActive = true,
+                            groupOwnerAddress = ip,
+                            networkName = ssid,
+                            passphrase = pwd,
+                            mode = DualPhoneProtocol.MODE_HOTSPOT,
+                            isHotspotFallback = true,
+                            statusText = if (ssid.isNotBlank()) "Hotspot ready: $ssid ($ip)" else "Local Hotspot ready ($ip)"
+                        )
+                    }
+                    onGroupReady(ip, ssid, pwd, DualPhoneProtocol.MODE_HOTSPOT)
+                }
+
+                override fun onFailed(reason: Int) {
                     _state.update {
                         it.copy(
                             groupActive = false,
-                            groupOwnerAddress = "",
-                            networkName = "",
-                            statusText = "Wi-Fi Direct stopped"
+                            statusText = "Turn Wi-Fi ON (Hotspot fallback code $reason)."
                         )
                     }
                 }
 
-                override fun onFailure(reason: Int) {
-                    _state.update { it.copy(groupActive = false, statusText = "Wi-Fi Direct idle") }
+                override fun onStopped() {
+                    hotspotReservation = null
+                    _state.update { it.copy(groupActive = false, isHotspotFallback = false, statusText = "Hotspot stopped") }
                 }
-            })
+            }, mainHandler)
+        }.onFailure { err ->
+            _state.update { it.copy(groupActive = false, statusText = err.localizedMessage ?: "Hotspot unavailable.") }
         }
+    }
+
+    /**
+     * Phone 1: auto-connects to Phone 2's offline Wi-Fi Direct / LocalOnlyHotspot network
+     * using [WifiNetworkSpecifier] (Android 10+) so no manual Wi-Fi switching is needed.
+     */
+    @SuppressLint("MissingPermission")
+    fun connectToPeerWifiNetwork(
+        ssid: String,
+        password: String,
+        onConnected: (Network?) -> Unit,
+        onFailed: (String) -> Unit
+    ) {
+        if (ssid.isBlank()) {
+            onConnected(null)
+            return
+        }
+        val cm = connectivityManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && cm != null && password.isNotBlank()) {
+            disconnectPeerWifiNetwork()
+            _state.update {
+                it.copy(
+                    isClientConnecting = true,
+                    isClientConnected = false,
+                    networkName = ssid,
+                    statusText = "Joining $ssid…"
+                )
+            }
+            val specifier = WifiNetworkSpecifier.Builder()
+                .setSsid(ssid)
+                .setWpa2Passphrase(password)
+                .build()
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(specifier)
+                .build()
+
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    boundPeerNetwork = network
+                    _state.update {
+                        it.copy(
+                            isClientConnecting = false,
+                            isClientConnected = true,
+                            statusText = "Connected to $ssid"
+                        )
+                    }
+                    onConnected(network)
+                }
+
+                override fun onUnavailable() {
+                    boundPeerNetwork = null
+                    _state.update {
+                        it.copy(
+                            isClientConnecting = false,
+                            isClientConnected = false,
+                            statusText = "Could not join $ssid — keep Phone 2 QR Mirror active."
+                        )
+                    }
+                    onFailed("Could not join $ssid — retrying over current Wi-Fi link.")
+                }
+
+                override fun onLost(network: Network) {
+                    if (boundPeerNetwork == network) {
+                        boundPeerNetwork = null
+                        _state.update {
+                            it.copy(
+                                isClientConnected = false,
+                                statusText = "Direct Wi-Fi link lost"
+                            )
+                        }
+                    }
+                }
+            }
+            peerNetworkCallback = cb
+            runCatching {
+                cm.requestNetwork(req, cb, 18_000)
+            }.onFailure { err ->
+                peerNetworkCallback = null
+                _state.update { it.copy(isClientConnecting = false, statusText = err.localizedMessage ?: "Wi-Fi join failed") }
+                onFailed(err.localizedMessage ?: "Wi-Fi join failed")
+            }
+            return
+        }
+
+        // Legacy fallback (< Android 10): attempt WifiP2pManager.connect() when no passphrase specifier available
+        val mgr = p2pManager
+        val ch = ensureChannel()
+        if (mgr != null && ch != null && hasWifiDirectPermission(appContext)) {
+            val cfg = WifiP2pConfig().apply {
+                deviceAddress = ""
+            }
+            runCatching {
+                mgr.connect(ch, cfg, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() = onConnected(null)
+                    override fun onFailure(reason: Int) = onConnected(null)
+                })
+            }.onFailure { onConnected(null) }
+        } else {
+            onConnected(null)
+        }
+    }
+
+    fun disconnectPeerWifiNetwork() {
+        val cb = peerNetworkCallback
+        peerNetworkCallback = null
+        boundPeerNetwork = null
+        if (cb != null) {
+            runCatching { connectivityManager?.unregisterNetworkCallback(cb) }
+        }
+        _state.update { it.copy(isClientConnecting = false, isClientConnected = false) }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun stopDirectGroup() {
+        stopLocalHotspotOnly()
+        val mgr = p2pManager
+        val ch = channel
+        if (mgr != null && ch != null) {
+            runCatching {
+                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        _state.update {
+                            it.copy(
+                                groupActive = false,
+                                groupOwnerAddress = "",
+                                networkName = "",
+                                passphrase = "",
+                                isHotspotFallback = false,
+                                statusText = "Wi-Fi Direct stopped"
+                            )
+                        }
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        _state.update {
+                            it.copy(
+                                groupActive = false,
+                                networkName = "",
+                                passphrase = "",
+                                statusText = "Wi-Fi Direct idle"
+                            )
+                        }
+                    }
+                })
+            }
+        } else {
+            _state.update {
+                it.copy(groupActive = false, networkName = "", passphrase = "", statusText = "Wi-Fi Direct idle")
+            }
+        }
+    }
+
+    private fun stopLocalHotspotOnly() {
+        runCatching { hotspotReservation?.close() }
+        hotspotReservation = null
+    }
+
+    private fun discoverHotspotIp(): String {
+        return runCatching {
+            val interfaces = NetworkInterface.getNetworkInterfaces() ?: return ""
+            for (ni in interfaces) {
+                if (!ni.isUp || ni.isLoopback) continue
+                val n = ni.name.lowercase()
+                if (n.startsWith("ap") || n.startsWith("swlan") || n.startsWith("wlan") || n.startsWith("softap")) {
+                    for (addr in ni.inetAddresses) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val host = addr.hostAddress.orEmpty()
+                            if (host.startsWith("192.168.")) return host
+                        }
+                    }
+                }
+            }
+            ""
+        }.getOrDefault("")
     }
 
     companion object {
         @SuppressLint("InlinedApi")
-        fun requiredPermissionForSdk(sdkInt: Int = Build.VERSION.SDK_INT): String? {
+        fun requiredPermissionForSdk(sdkInt: Int = Build.VERSION.SDK_INT): String {
             return if (sdkInt >= Build.VERSION_CODES.TIRAMISU) {
                 Manifest.permission.NEARBY_WIFI_DEVICES
             } else {
-                null
+                Manifest.permission.ACCESS_FINE_LOCATION
             }
         }
 
@@ -180,7 +450,10 @@ class WifiDirectHelper(private val appContext: Context) {
                     Manifest.permission.NEARBY_WIFI_DEVICES
                 ) == PackageManager.PERMISSION_GRANTED
             } else {
-                true
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.ACCESS_FINE_LOCATION
+                ) == PackageManager.PERMISSION_GRANTED
             }
         }
     }

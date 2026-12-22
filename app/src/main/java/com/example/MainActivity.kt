@@ -344,6 +344,7 @@ private fun ZroMainShell(
     val externalCameraInventory by viewModel.externalCameraInventory.collectAsStateWithLifecycle()
     val connectivitySnapshot by viewModel.connectivitySnapshot.collectAsStateWithLifecycle()
     val wifiDirectState by viewModel.wifiDirectState.collectAsStateWithLifecycle()
+    val usbState by viewModel.usbState.collectAsStateWithLifecycle()
     val overlayEdgeHidden by viewModel.overlayEdgeHidden.collectAsStateWithLifecycle()
     val profileUiState by viewModel.profileUiState.collectAsStateWithLifecycle()
     val youTubeChannels by viewModel.youTubeChannels.collectAsStateWithLifecycle()
@@ -713,16 +714,14 @@ private fun ZroMainShell(
         if (granted) {
             pendingWifiDirectAction?.invoke()
         } else {
-            viewModel.showMessage("Nearby Wi-Fi Devices permission is required for Wi-Fi Direct P2P pairing.")
+            viewModel.showMessage("Nearby Wi-Fi Devices / Location permission is required for offline QR mirroring.")
         }
         pendingWifiDirectAction = null
     }
 
     val ensureWifiDirectPermissionAndRun: (() -> Unit) -> Unit = { action ->
         val requiredPerm = WifiDirectHelper.requiredPermissionForSdk()
-        if (requiredPerm == null ||
-            ContextCompat.checkSelfPermission(context, requiredPerm) == PackageManager.PERMISSION_GRANTED
-        ) {
+        if (ContextCompat.checkSelfPermission(context, requiredPerm) == PackageManager.PERMISSION_GRANTED) {
             action()
         } else {
             pendingWifiDirectAction = action
@@ -897,7 +896,7 @@ private fun ZroMainShell(
         QrScannerDialog(
             onQrScanned = { raw ->
                 showQrScanner = false
-                viewModel.connectPhone1ByQrUri(raw)
+                ensureWifiDirectPermissionAndRun { viewModel.connectPhone1ByQrUri(raw) }
             },
             onDismiss = { showQrScanner = false }
         )
@@ -1417,15 +1416,16 @@ private fun ZroMainShell(
                             onSwitchScene = { viewModel.switchScene(it) },
                             onOpenFullScreenPreview = { showFullScreenPreview = true },
                             wifiDirectState = wifiDirectState,
+                            usbState = usbState,
                             connectivitySnapshot = connectivitySnapshot,
                             onStartWifiDirectHost = { ensureWifiDirectPermissionAndRun { viewModel.startWifiDirectHost() } },
                             onStopWifiDirectHost = { viewModel.stopWifiDirectHost() },
+                            onStartPhone2UsbHost = { viewModel.startPhone2UsbHost() },
+                            onConnectPhone1ViaUsb = { ip, tok -> viewModel.connectPhone1ViaUsb(ip, tok) },
+                            onRefreshUsbStatus = { viewModel.refreshUsbStatus() },
                             onProbeStunServer = { viewModel.probeStunAndRefreshConnectivity() },
                             onSharePhone1Screen = requestSelectGameCapture,
-                            localCapturedFrame = null,
-                            onSetRelayServerUrl = { viewModel.setDualRelayServerUrl(it) },
-                            onStartPhone2RelayHost = { viewModel.startPhone2RelayHost(it) },
-                            onConnectPhone1ViaRelay = { url, tok -> viewModel.connectPhone1ViaRelay(url, tok) }
+                            localCapturedFrame = null
                         )
 
                         AppSubpage.VOICE_ROOM -> VoiceRoomScreen(
@@ -1565,15 +1565,16 @@ private fun ZroMainShell(
                                 onSwitchScene = { viewModel.switchScene(it) },
                                 onOpenFullScreenPreview = { showFullScreenPreview = true },
                                 wifiDirectState = wifiDirectState,
+                                usbState = usbState,
                                 connectivitySnapshot = connectivitySnapshot,
                                 onStartWifiDirectHost = { ensureWifiDirectPermissionAndRun { viewModel.startWifiDirectHost() } },
                                 onStopWifiDirectHost = { viewModel.stopWifiDirectHost() },
+                                onStartPhone2UsbHost = { viewModel.startPhone2UsbHost() },
+                                onConnectPhone1ViaUsb = { ip, tok -> viewModel.connectPhone1ViaUsb(ip, tok) },
+                                onRefreshUsbStatus = { viewModel.refreshUsbStatus() },
                                 onProbeStunServer = { viewModel.probeStunAndRefreshConnectivity() },
                                 onSharePhone1Screen = requestSelectGameCapture,
-                                localCapturedFrame = null,
-                                onSetRelayServerUrl = { viewModel.setDualRelayServerUrl(it) },
-                                onStartPhone2RelayHost = { viewModel.startPhone2RelayHost(it) },
-                                onConnectPhone1ViaRelay = { url, tok -> viewModel.connectPhone1ViaRelay(url, tok) }
+                                localCapturedFrame = null
                             )
 
                             ZroNavTab.LIVE -> LiveStudioScreen(

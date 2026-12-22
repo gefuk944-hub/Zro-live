@@ -309,6 +309,19 @@ class ZroMainViewModel(
     private val connectivityMonitor = ConnectivityStatusMonitor(appContext)
     private val wifiDirectHelper = WifiDirectHelper(appContext)
     val wifiDirectState: StateFlow<WifiDirectState> = wifiDirectHelper.state
+    private val usbWatcher = com.example.dualphone.UsbTetherHelper.Watcher(appContext) { info ->
+        dualEngine.updateUsbStatus(info)
+        val dt = dualEngine.telemetry.value
+        if (dt.role == DualPhoneRole.PHONE1_GAMEPLAY &&
+            dt.connectionMethod == DualConnectionMethod.USB_CABLE &&
+            dt.autoReconnect &&
+            info.detected &&
+            (dt.linkState == DualLinkState.RECONNECTING || dt.linkState == DualLinkState.DISCONNECTED)
+        ) {
+            dualEngine.connectPhone1ViaUsb(usbInfo = info, deviceName = "Phone 1 (${Build.MODEL})")
+        }
+    }.also { it.start() }
+    val usbState: StateFlow<com.example.dualphone.UsbNetworkInfo> = usbWatcher.usbState
 
     val connectivitySnapshot: StateFlow<AppConnectivitySnapshot> = combine(
         combine(
@@ -1744,11 +1757,14 @@ class ZroMainViewModel(
      */
     fun selectCaptureMode(mode: CaptureMode, explicitFullScreenConfirmed: Boolean = true) {
         val current = settings.value.stream
-        if (mode == CaptureMode.FULL_SCREEN) {
+        val nextMode = if (mode == CaptureMode.FULL_SCREEN) CaptureMode.FULL_SCREEN else CaptureMode.GAME_APP_ONLY
+        ZroStreamCoordinator.pendingCaptureMode = nextMode
+        if (nextMode == CaptureMode.FULL_SCREEN) {
             updateStreamSettings(current.copy(captureMode = CaptureMode.FULL_SCREEN, fullScreenExplicitlyEnabled = true))
         } else {
             updateStreamSettings(current.copy(captureMode = CaptureMode.GAME_APP_ONLY))
         }
+        refreshFloatingOverlayServiceFlags()
     }
 
     fun setFullScreenOptInEnabled(enabled: Boolean) {
@@ -1758,12 +1774,26 @@ class ZroMainViewModel(
         } else {
             current.captureMode
         }
+        ZroStreamCoordinator.pendingCaptureMode = nextMode
         updateStreamSettings(
             current.copy(
                 fullScreenExplicitlyEnabled = enabled,
                 captureMode = nextMode
             )
         )
+        refreshFloatingOverlayServiceFlags()
+    }
+
+    private fun refreshFloatingOverlayServiceFlags() {
+        if (ZroStreamCoordinator.overlayVisible.value) {
+            runCatching {
+                appContext.startService(
+                    Intent(appContext, FloatingOverlayService::class.java).apply {
+                        action = FloatingOverlayService.ACTION_REFRESH
+                    }
+                )
+            }
+        }
     }
 
     // --- CRASH RECOVERY, LIVE MANAGER PROFILES & EXTERNAL CAMERAS ---
@@ -4059,19 +4089,61 @@ class ZroMainViewModel(
     }
 
     fun startWifiDirectHost() {
-        wifiDirectHelper.startDirectGroup { ownerIp ->
+        wifiDirectHelper.startDirectGroup { ownerIp, ssid, password, mode ->
+            val label = if (mode == DualPhoneProtocol.MODE_HOTSPOT) {
+                "Local Wi-Fi Hotspot (QR)"
+            } else {
+                "Wi-Fi Direct (No Router)"
+            }
+            dualEngine.updateWifiCredentials(ssid = ssid, password = password, ownerIp = ownerIp)
             dualEngine.startPhone2Host(
                 hostDeviceName = "Zro Studio (${Build.MODEL})",
                 method = DualConnectionMethod.QR_PAIRING,
-                preferredIpOverride = ownerIp
+                preferredIpOverride = ownerIp,
+                transportLabel = label
             )
-            showMessage("Wi-Fi Direct ready ($ownerIp) — QR code updated for Phone 1.")
+            showMessage(
+                if (ssid.isNotBlank()) "QR Mirror ready ($ssid • $ownerIp) — scan on Phone 1."
+                else "Wi-Fi Direct ready ($ownerIp) — scan QR code on Phone 1."
+            )
         }
     }
 
     fun stopWifiDirectHost() {
         wifiDirectHelper.stopDirectGroup()
-        showMessage("Wi-Fi Direct group stopped.")
+        dualEngine.updateWifiCredentials("", "", "")
+        showMessage("Offline QR Mirror network stopped.")
+    }
+
+    fun startPhone2UsbHost() {
+        val info = usbWatcher.refresh()
+        dualEngine.startPhone2UsbHost(
+            hostDeviceName = "Zro Studio (${Build.MODEL})",
+            usbInfo = info
+        )
+        showMessage(
+            if (info.detected) "USB Host active on ${info.interfaceName} (${info.localIp}). Tap Connect via USB on Phone 1."
+            else "USB Host listening — connect Type-C cable & enable USB Tethering on Phone 1."
+        )
+    }
+
+    fun connectPhone1ViaUsb(manualFallbackIp: String = "", tokenOverride: String = "") {
+        val info = usbWatcher.refresh()
+        dualEngine.connectPhone1ViaUsb(
+            usbInfo = info,
+            manualFallbackIp = manualFallbackIp,
+            token = tokenOverride.ifBlank { DualPhoneProtocol.DEFAULT_USB_TOKEN },
+            deviceName = "Phone 1 (${Build.MODEL})"
+        )
+        showMessage(
+            if (info.detected) "Connecting Phone 1 via USB (${info.interfaceName})…"
+            else if (manualFallbackIp.isNotBlank()) "Connecting Phone 1 to USB IP $manualFallbackIp…"
+            else "Waiting for USB cable — turn ON USB Tethering on Phone 1."
+        )
+    }
+
+    fun refreshUsbStatus() {
+        usbWatcher.refresh()
     }
 
     fun probeStunAndRefreshConnectivity() {
@@ -4085,51 +4157,50 @@ class ZroMainViewModel(
         }
     }
 
-    fun setDualRelayServerUrl(url: String) {
-        dualEngine.setRelayServerUrl(url)
-    }
-
-    fun startPhone2RelayHost(relayUrl: String) {
-        dualEngine.setRelayServerUrl(relayUrl)
-        dualEngine.startPhone2RelayHost(
-            relayUrl = relayUrl,
-            hostDeviceName = "Zro Studio (${Build.MODEL})"
-        )
-        if (DualPhoneProtocol.isValidRelayUrl(relayUrl)) {
-            showMessage("Mobile Data Relay Host connecting — share the Room Token or QR code with Phone 1.")
-        } else {
-            showMessage("Enter a valid secure wss:// WebSocket relay URL.")
-        }
-    }
-
-    fun connectPhone1ViaRelay(relayUrl: String, token: String) {
-        dualEngine.setRelayServerUrl(relayUrl)
-        dualEngine.connectPhone1ViaRelay(
-            relayUrl = relayUrl,
-            token = token,
-            deviceName = "Phone 1 (${Build.MODEL})"
-        )
-        if (DualPhoneProtocol.isValidRelayUrl(relayUrl) && token.trim().length >= 4) {
-            showMessage("Connecting Phone 1 over Mobile Data / Internet Relay…")
-        }
-    }
-
     fun connectPhone1ByQrUri(rawUri: String): Boolean {
         val payload = DualPhoneProtocol.parsePairingUri(rawUri)
         if (payload == null) {
             showMessage("Invalid Zro Live QR code. Scan the QR code displayed on Phone 2.")
             return false
         }
-        if (payload.relayUrl.isNotBlank()) {
-            dualEngine.setRelayServerUrl(payload.relayUrl)
-        }
-        if (payload.ip.isBlank() && DualPhoneProtocol.isValidRelayUrl(payload.relayUrl)) {
-            dualEngine.connectPhone1ViaRelay(
-                relayUrl = payload.relayUrl,
+        if (payload.mode == DualPhoneProtocol.MODE_USB) {
+            dualEngine.connectPhone1ViaUsb(
+                manualFallbackIp = payload.ip,
                 token = payload.token,
                 deviceName = "Phone 1 (${Build.MODEL})"
             )
-            showMessage("Connecting Phone 1 to ${payload.hostName} via Secure Relay…")
+            showMessage("Connecting Phone 1 to ${payload.hostName} via USB Cable…")
+            return true
+        }
+        if (payload.ssid.isNotBlank() && payload.password.isNotBlank()) {
+            showMessage("Joining ${payload.ssid} (No Wi-Fi Router)…")
+            wifiDirectHelper.connectToPeerWifiNetwork(
+                ssid = payload.ssid,
+                password = payload.password,
+                onConnected = { boundNet ->
+                    dualEngine.connectPhone1ToStudio(
+                        ip = payload.ip,
+                        controlPort = payload.controlPort,
+                        videoPort = payload.videoPort,
+                        token = payload.token,
+                        deviceName = "Phone 1 (${Build.MODEL})",
+                        method = DualConnectionMethod.QR_PAIRING,
+                        boundNetwork = boundNet
+                    )
+                    showMessage("Connected to ${payload.ssid} — mirroring 1080p 60fps to Phone 2…")
+                },
+                onFailed = { reason ->
+                    showMessage(reason)
+                    dualEngine.connectPhone1ToStudio(
+                        ip = payload.ip,
+                        controlPort = payload.controlPort,
+                        videoPort = payload.videoPort,
+                        token = payload.token,
+                        deviceName = "Phone 1 (${Build.MODEL})",
+                        method = DualConnectionMethod.QR_PAIRING
+                    )
+                }
+            )
             return true
         }
         dualEngine.connectPhone1ToStudio(
@@ -4140,10 +4211,7 @@ class ZroMainViewModel(
             deviceName = "Phone 1 (${Build.MODEL})",
             method = DualConnectionMethod.QR_PAIRING
         )
-        showMessage(
-            if (payload.relayUrl.isNotBlank()) "Connecting Phone 1 to ${payload.hostName} (LAN with automatic Relay fallback)…"
-            else "Connecting Phone 1 to ${payload.hostName} (${payload.ip})…"
-        )
+        showMessage("Connecting Phone 1 to ${payload.hostName} (${payload.ip})…")
         return true
     }
 
@@ -4155,11 +4223,12 @@ class ZroMainViewModel(
             videoPort = port + 1,
             token = token.trim().uppercase(),
             deviceName = "Phone 1 (${Build.MODEL})",
-            method = DualConnectionMethod.MANUAL_IP
+            method = DualConnectionMethod.QR_PAIRING
         )
     }
 
     fun disconnectDualPhone() {
+        wifiDirectHelper.disconnectPeerWifiNetwork()
         dualEngine.disconnect(clearRole = false)
         showMessage("Dual-phone link disconnected.")
     }
@@ -4438,6 +4507,8 @@ class ZroMainViewModel(
         debouncedStudioPersistJob?.cancel()
         chatPollJob?.cancel()
         connectivityMonitor.stopMonitoring()
+        usbWatcher.stop()
+        wifiDirectHelper.disconnectPeerWifiNetwork()
     }
 }
 

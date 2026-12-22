@@ -48,7 +48,9 @@ import com.example.data.model.PerformanceProfile
 import com.example.data.model.StreamHealth
 import com.example.data.model.StreamLifecycleState
 import com.example.data.model.StreamOrientation
+import com.example.dualphone.DualMirrorCodecConfig
 import com.example.dualphone.DualPhoneEngine
+import com.example.studio.DualConnectionMethod
 import com.example.studio.DualLinkState
 import com.example.studio.DualPhoneRole
 import com.example.studio.SceneSlot
@@ -263,6 +265,12 @@ class StreamingForegroundService : Service() {
     private var localCaptureHandlerThread: HandlerThread? = null
     private var mirrorImageReader: ImageReader? = null
     private var mirrorHandlerThread: HandlerThread? = null
+    private var mirrorVideoEncoder: MediaCodec? = null
+    private var mirrorVideoInputSurface: Surface? = null
+    private var mirrorVideoDrainJob: Job? = null
+    private var mirrorAudioEncoder: MediaCodec? = null
+    private var mirrorAudioDrainJob: Job? = null
+    private var mirrorKeyframeObserverJob: Job? = null
     private var videoEncoder: MediaCodec? = null
     private var videoInputSurface: Surface? = null
     private var audioEncoder: MediaCodec? = null
@@ -554,6 +562,7 @@ class StreamingForegroundService : Service() {
             return
         }
         activeCaptureMode = ZroStreamCoordinator.pendingCaptureMode
+        notifyFloatingOverlayRefresh()
 
         if (!ZroStreamCoordinator.tryAcquireCaptureLock()) {
             // Already locked; proceed after previous cleanup
@@ -575,13 +584,34 @@ class StreamingForegroundService : Service() {
             registerProjectionCallback(projection)
 
             val settings = ZroStreamCoordinator.currentStreamSettings
-            val (width, height) = resolveDimensions(settings.resolution.width, settings.resolution.height, settings.effectiveOrientation())
-            // Single VirtualDisplay rule (Android 10-15+): bind preview Surface OR ImageReader reader.surface, NEVER both as separate VirtualDisplays!
-            val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()?.takeIf { it.isValid }
-            if (previewSurface != null) {
-                createOrUpdateVirtualDisplay(projection, width, height, previewSurface)
+            val dtNow = DualPhoneEngine.shared.telemetry.value
+            val isPhone1Mirroring = dtNow.role == DualPhoneRole.PHONE1_GAMEPLAY
+            val (width, height) = if (isPhone1Mirroring) {
+                // Full crisp 1080p native resolution (1:1 mapping, no 720p downscale unless explicitly selected)
+                val isPortrait = settings.effectiveOrientation() == StreamOrientation.PORTRAIT
+                if (isPortrait) 1080 to 1920 else 1920 to 1080
             } else {
-                startLocalScreenFrameCapture(projection, width, height)
+                resolveDimensions(settings.resolution.width, settings.resolution.height, settings.effectiveOrientation())
+            }
+            if (isPhone1Mirroring) {
+                val mirrorFps = settings.fps.coerceIn(30, 60)
+                val isUsb = dtNow.connectionMethod == DualConnectionMethod.USB_CABLE
+                val mirrorBitrateKbps = DualMirrorCodecConfig.recommendedMirrorBitrateKbps(isUsbCable = isUsb)
+                startPhone1HardwareMirrorPipeline(
+                    projection = projection,
+                    width = width,
+                    height = height,
+                    fps = mirrorFps,
+                    bitrateKbps = mirrorBitrateKbps
+                )
+            } else {
+                // Single VirtualDisplay rule (Android 10-15+): bind preview Surface OR ImageReader reader.surface, NEVER both as separate VirtualDisplays!
+                val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()?.takeIf { it.isValid }
+                if (previewSurface != null) {
+                    createOrUpdateVirtualDisplay(projection, width, height, previewSurface)
+                } else {
+                    startLocalScreenFrameCapture(projection, width, height)
+                }
             }
 
             val sourceLabel = if (activeCaptureMode == CaptureMode.GAME_APP_ONLY) {
@@ -750,6 +780,7 @@ class StreamingForegroundService : Service() {
         if (existingProjection == null) {
             activeCaptureMode = ZroStreamCoordinator.pendingCaptureMode
         }
+        notifyFloatingOverlayRefresh()
         activeVideoSource = if (secondPhoneAlreadyConnected) {
             LiveVideoSource.REMOTE_SECOND_PHONE
         } else {
@@ -1340,6 +1371,10 @@ class StreamingForegroundService : Service() {
                             }
                         }
                     }
+                } else if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE && vdSurface != null && vdSurface.isValid) {
+                    // Phone 2 Studio Host: decode Phone 1's H.264 feed straight into GL OES SurfaceTexture (zero CPU copy!)
+                    DualPhoneEngine.shared.setCompositorDecoderSurface(vdSurface)
+                    DualPhoneEngine.shared.sendKeyframeRequest()
                 } else if (activeVideoSource != LiveVideoSource.REMOTE_SECOND_PHONE) {
                     Log.e(TAG, "GL compositor started without valid MediaProjection (proj=${projection != null}, stopped=${projectionStopped.get()}, vdValid=${vdSurface?.isValid})")
                     stopAllCaptureAndBroadcast(
@@ -1501,6 +1536,7 @@ class StreamingForegroundService : Service() {
 
     private fun stopStudioCompositorLoop() {
         glLoopRunning = false
+        DualPhoneEngine.shared.setCompositorDecoderSurface(null)
         compositorPumpJob?.cancel()
         compositorPumpJob = null
         val thread = glRenderThread
@@ -2650,7 +2686,190 @@ class StreamingForegroundService : Service() {
         mainLooperHandler.postDelayed(r, 250L)
     }
 
+    /**
+     * Phone 1 Ultra-Low-Latency Mirror Sender:
+     * - Single 1:1 `VirtualDisplay` (1920x1080 @ 60fps default) -> Hardware H.264 `MediaCodec` (`AVCProfileHigh`, CBR, GOP=1s, KEY_LATENCY=0)
+     * - 16 Mbps default over USB Cable (12–20 Mbps), 12 Mbps default over Wi-Fi Direct / QR (8–15 Mbps)
+     * - Monotonic `System.nanoTime()` synced 48 kHz stereo AAC audio feed (Game Audio + Mic) straight to Phone 2!
+     */
+    private fun startPhone1HardwareMirrorPipeline(
+        projection: MediaProjection,
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int
+    ) {
+        stopDualPhoneMirrorCapture()
+        val (safeW, safeH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+        val safeFps = ZroStreamingEngine.clampTargetFpsForResolution(safeW, safeH, fps)
+        val mirrorStarted = runCatching {
+            val (enc, label) = DualMirrorCodecConfig.createAvcEncoderWithFallback(
+                width = safeW,
+                height = safeH,
+                fps = safeFps,
+                bitrateKbps = bitrateKbps
+            )
+            val inputSurf = enc.createInputSurface()
+            enc.start()
+            mirrorVideoEncoder = enc
+            mirrorVideoInputSurface = inputSurf
+
+            val boundOk = createOrUpdateVirtualDisplay(projection, safeW, safeH, inputSurf)
+            if (!boundOk) {
+                throw IllegalStateException("VirtualDisplay could not bind to H.264 mirror surface.")
+            }
+            Log.i(TAG, "Phone 1 HW mirror active: ${safeW}x${safeH}@${safeFps}fps ${bitrateKbps}kbps via $label")
+
+            // Observe instant keyframe requests from Phone 2
+            mirrorKeyframeObserverJob = serviceScope.launch {
+                DualPhoneEngine.shared.keyframeRequests.collect {
+                    DualMirrorCodecConfig.requestKeyFrame(mirrorVideoEncoder)
+                }
+            }
+
+            // Drain H.264 encoded mirror video packets immediately onto tcpNoDelay socket
+            mirrorVideoDrainJob = serviceScope.launch(Dispatchers.IO) {
+                val info = MediaCodec.BufferInfo()
+                var reusableBuf = ByteArray(128 * 1024)
+                var originPtsUs = -1L
+                while (isActive && mirrorVideoEncoder === enc && !projectionStopped.get()) {
+                    try {
+                        val outIdx = enc.dequeueOutputBuffer(info, 12_000L)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val fmt = enc.outputFormat
+                                val csd0 = fmt.getByteBuffer("csd-0")?.let { duplicateToBytes(it) }
+                                val csd1 = fmt.getByteBuffer("csd-1")?.let { duplicateToBytes(it) }
+                                val spsBytes: ByteArray?
+                                val ppsBytes: ByteArray?
+                                if (csd0 != null && csd1 != null) {
+                                    spsBytes = csd0
+                                    ppsBytes = csd1
+                                } else if (csd0 != null) {
+                                    val (s, p) = RtmpPublisher.extractSpsPpsFromBuffer(csd0, csd0.size)
+                                    spsBytes = s?.let { byteArrayOf(0, 0, 0, 1) + it }
+                                    ppsBytes = p?.let { byteArrayOf(0, 0, 0, 1) + it }
+                                } else {
+                                    spsBytes = null
+                                    ppsBytes = null
+                                }
+                                if (spsBytes != null && ppsBytes != null) {
+                                    DualPhoneEngine.shared.pushMirroredVideoConfig(safeW, safeH, safeFps, spsBytes, ppsBytes)
+                                }
+                            }
+                            outIdx >= 0 -> {
+                                val buf = enc.getOutputBuffer(outIdx)
+                                val sz = info.size
+                                if (buf != null && sz > 0) {
+                                    if (reusableBuf.size < sz) reusableBuf = ByteArray(maxOf(sz, reusableBuf.size * 2))
+                                    buf.position(info.offset)
+                                    buf.limit(info.offset + sz)
+                                    buf.get(reusableBuf, 0, sz)
+                                    val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                                    if (!isConfig) {
+                                        if (originPtsUs < 0L) originPtsUs = System.nanoTime() / 1_000L
+                                        val monotonicPtsUs = (System.nanoTime() / 1_000L - originPtsUs).coerceAtLeast(0L)
+                                        val isKey = DualMirrorCodecConfig.isAnnexBKeyFrame(info.flags)
+                                        DualPhoneEngine.shared.pushMirroredVideoFrame(monotonicPtsUs, isKey, reusableBuf, sz)
+                                    }
+                                }
+                                enc.releaseOutputBuffer(outIdx, false)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        if (mirrorVideoEncoder === enc) delay(15L) else break
+                    }
+                }
+            }
+
+            // Start 48 kHz AAC mirror audio pipeline (Game Audio + Mic synced to monotonic System.nanoTime())
+            val aacCodec = streamingEngine.createAudioEncoder(
+                sampleRate = DualMirrorCodecConfig.MIRROR_AUDIO_SAMPLE_RATE,
+                stereo = true,
+                audioBitrateKbps = DualMirrorCodecConfig.MIRROR_AUDIO_BITRATE_KBPS
+            )
+            mirrorAudioEncoder = aacCodec
+            ZroAudioEngine.startStreamingAudio(
+                context = this@StreamingForegroundService,
+                mediaProjection = projection,
+                forceStereo = true
+            )
+            ZroAudioEngine.setBroadcastPcmConsumer { pcmBytes, length, ptsUs ->
+                if (mirrorAudioEncoder === aacCodec && !projectionStopped.get()) {
+                    runCatching {
+                        val inIdx = aacCodec.dequeueInputBuffer(2_000L)
+                        if (inIdx >= 0) {
+                            val inBuf = aacCodec.getInputBuffer(inIdx)
+                            inBuf?.clear()
+                            inBuf?.put(pcmBytes, 0, length.coerceAtMost(inBuf.remaining()))
+                            aacCodec.queueInputBuffer(inIdx, 0, length, ptsUs, 0)
+                        }
+                    }
+                }
+            }
+            mirrorAudioDrainJob = serviceScope.launch(Dispatchers.IO) {
+                val info = MediaCodec.BufferInfo()
+                var reusableAudio = ByteArray(8192)
+                while (isActive && mirrorAudioEncoder === aacCodec && !projectionStopped.get()) {
+                    try {
+                        val outIdx = aacCodec.dequeueOutputBuffer(info, 10_000L)
+                        when {
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val asc = aacCodec.outputFormat.getByteBuffer("csd-0")?.let { duplicateToBytes(it) }
+                                if (asc != null && asc.isNotEmpty()) {
+                                    DualPhoneEngine.shared.pushMirroredAudioConfig(
+                                        DualMirrorCodecConfig.MIRROR_AUDIO_SAMPLE_RATE,
+                                        DualMirrorCodecConfig.MIRROR_AUDIO_CHANNELS,
+                                        asc
+                                    )
+                                }
+                            }
+                            outIdx >= 0 -> {
+                                val buf = aacCodec.getOutputBuffer(outIdx)
+                                val sz = info.size
+                                if (buf != null && sz > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                                    if (reusableAudio.size < sz) reusableAudio = ByteArray(maxOf(sz, reusableAudio.size * 2))
+                                    buf.position(info.offset)
+                                    buf.limit(info.offset + sz)
+                                    buf.get(reusableAudio, 0, sz)
+                                    DualPhoneEngine.shared.pushMirroredAudioFrame(info.presentationTimeUs, reusableAudio, sz)
+                                }
+                                aacCodec.releaseOutputBuffer(outIdx, false)
+                            }
+                        }
+                    } catch (_: Exception) {
+                        if (mirrorAudioEncoder === aacCodec) delay(15L) else break
+                    }
+                }
+            }
+            true
+        }.onFailure { err ->
+            Log.w(TAG, "HW H.264 mirror init failed, falling back to ImageReader preview: ${err.message}")
+            stopDualPhoneMirrorCapture()
+        }.getOrDefault(false)
+
+        if (!mirrorStarted) {
+            startLocalScreenFrameCapture(projection, safeW, safeH)
+        }
+    }
+
     private fun stopDualPhoneMirrorCapture() {
+        mirrorKeyframeObserverJob?.cancel(); mirrorKeyframeObserverJob = null
+        mirrorVideoDrainJob?.cancel(); mirrorVideoDrainJob = null
+        mirrorAudioDrainJob?.cancel(); mirrorAudioDrainJob = null
+        if (mirrorAudioEncoder != null && !isStreaming.get()) {
+            ZroAudioEngine.setBroadcastPcmConsumer(null)
+            ZroAudioEngine.stopStreamingAudio()
+        }
+        runCatching { mirrorVideoEncoder?.stop() }
+        runCatching { mirrorVideoEncoder?.release() }
+        mirrorVideoEncoder = null
+        runCatching { mirrorVideoInputSurface?.release() }
+        mirrorVideoInputSurface = null
+        runCatching { mirrorAudioEncoder?.stop() }
+        runCatching { mirrorAudioEncoder?.release() }
+        mirrorAudioEncoder = null
+        DualPhoneEngine.shared.clearCachedMirrorCodecHeaders()
         runCatching { mirrorImageReader?.close() }; mirrorImageReader = null
         runCatching { mirrorHandlerThread?.quitSafely() }; mirrorHandlerThread = null
     }
@@ -2666,6 +2885,19 @@ class StreamingForegroundService : Service() {
         projectionStopped.set(true)
         ZroStreamCoordinator.updateLocalCapturedFrame(null)
         ZroStreamCoordinator.releaseCaptureLock()
+        notifyFloatingOverlayRefresh()
+    }
+
+    private fun notifyFloatingOverlayRefresh() {
+        if (ZroStreamCoordinator.overlayVisible.value) {
+            runCatching {
+                startService(
+                    Intent(this, com.example.overlay.FloatingOverlayService::class.java).apply {
+                        action = com.example.overlay.FloatingOverlayService.ACTION_REFRESH
+                    }
+                )
+            }
+        }
     }
 
     private fun stopAllCaptureAndBroadcast(error: String?) {

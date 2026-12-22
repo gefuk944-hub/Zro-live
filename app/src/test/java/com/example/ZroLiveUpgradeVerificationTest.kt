@@ -1614,6 +1614,35 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(0, visibleFocus and flagSecure)
         assertEquals(0, visibleFocus and flagNotFocusable)
         assertTrue((visibleFocus and flagNotTouchModal) != 0)
+
+        // Full Screen mode MUST strip FLAG_SECURE even when user preference hideFromStream = true (no black box)
+        assertFalse(
+            FloatingOverlayService.resolveEffectiveHideFromStream(
+                hideFromStreamRequested = true,
+                captureMode = com.example.data.model.CaptureMode.FULL_SCREEN
+            )
+        )
+        val fullScreenFlags = FloatingOverlayService.computeOverlayWindowFlags(
+            hideFromStream = true,
+            focusable = false,
+            captureMode = com.example.data.model.CaptureMode.FULL_SCREEN
+        )
+        assertEquals(0, fullScreenFlags and flagSecure)
+        assertTrue((fullScreenFlags and flagNotFocusable) != 0)
+
+        // Game Only mode keeps FLAG_SECURE active when requested
+        assertTrue(
+            FloatingOverlayService.resolveEffectiveHideFromStream(
+                hideFromStreamRequested = true,
+                captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY
+            )
+        )
+        val gameOnlyFlags = FloatingOverlayService.computeOverlayWindowFlags(
+            hideFromStream = true,
+            focusable = false,
+            captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY
+        )
+        assertTrue((gameOnlyFlags and flagSecure) != 0)
     }
 
     @Test
