@@ -32,7 +32,7 @@ class ZroOptimizationVerificationTest {
 
     @Test
     fun encoderLadder_supportsUpTo20Mbps_2sGop_andExcludes90FpsAt4k() {
-        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
         assertEquals(20_000, ZroStreamingEngine.MAX_VIDEO_BITRATE_KBPS)
         assertEquals(20_000, VideoResolution.P2160.defaultBitrateKbps)
         assertEquals(20_000, StreamPreset.UHD_4K.recommendedBitrateKbps)
@@ -120,7 +120,7 @@ class ZroOptimizationVerificationTest {
         assertEquals("1080p", cdn.getString("resolution"))
         assertEquals("60fps", cdn.getString("frameRate"))
 
-        assertEquals(64 * 1024, RtmpPublisher.RTMP_SEND_BUFFER_BYTES)
+        assertEquals(512 * 1024, RtmpPublisher.RTMP_SEND_BUFFER_BYTES)
     }
 
     @Test

@@ -39,15 +39,15 @@ class RtmpPublisher {
         private const val CLIENT_CHUNK_SIZE = 4096
         private const val DEFAULT_SERVER_CHUNK_SIZE = 128
         private const val HANDSHAKE_SIZE = 1536
-        private const val CONGESTION_WRITE_MS = 120L
+        private const val CONGESTION_WRITE_MS = 200L
         private const val SOCKET_CONNECT_TIMEOUT_MS = 8_000
         private const val HANDSHAKE_READ_TIMEOUT_MS = 6_000
 
-        /** Ultra-low latency & BGMI Ping Guard: 64 KB TCP send buffer prevents upload bufferbloat. */
-        const val RTMP_SEND_BUFFER_BYTES = 64 * 1024
+        /** 512 KB TCP send buffer sustains full 6–20 Mbps CBR throughput across real mobile/Wi-Fi RTT. */
+        const val RTMP_SEND_BUFFER_BYTES = 512 * 1024
 
-        /** Default bounded RTMP send queue capacity (~60 frames at 30–60 FPS). */
-        const val MAX_SEND_QUEUE_FRAMES = 60
+        /** Default bounded RTMP send queue capacity (~90 frames headroom for 30–90 FPS). */
+        const val MAX_SEND_QUEUE_FRAMES = 90
 
         /** Maximum age before stale droppable P-frames are evicted under congestion. */
         const val MAX_FRAME_QUEUE_AGE_MS = 1_500L
@@ -542,12 +542,12 @@ class RtmpPublisher {
     private val maxWriteLatencyWindowMsCounter = AtomicLong(0L)
 
     /**
-     * Scales the RTMP send queue capacity cleanly for 30 / 60 / 90 FPS (~1.35s frame headroom)
+     * Scales the RTMP send queue capacity cleanly for 30 / 60 / 90 FPS (~2s frame headroom)
      * so high-FPS gameplay never triggers premature congestion frame drops.
      */
     fun configureTargetFps(fps: Int) {
         val safeFps = fps.coerceIn(15, 90)
-        val targetCapacity = maxOf(MAX_SEND_QUEUE_FRAMES, (safeFps * 1.35f).toInt())
+        val targetCapacity = maxOf(MAX_SEND_QUEUE_FRAMES, safeFps * 2)
         sendQueue.updateMaxFrames(targetCapacity)
     }
 

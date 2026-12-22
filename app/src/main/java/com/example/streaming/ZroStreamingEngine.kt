@@ -47,10 +47,10 @@ class ZroStreamingEngine(
     companion object {
         private const val TAG = "ZroStreamingEngine"
         const val ENGINE_THREAD_NAME = "ZroLiveEngineThread"
-        const val DEFAULT_KEYFRAME_INTERVAL_SEC = 2
+        const val DEFAULT_KEYFRAME_INTERVAL_SEC = 1
         const val INSTANT_GO_LIVE_IDR_DELAY_MS = 150L
-        const val BGMI_PING_GUARD_LATENCY_MS = 120L
-        const val ABR_RECOVERY_LATENCY_MS = 80L
+        const val BGMI_PING_GUARD_LATENCY_MS = 220L
+        const val ABR_RECOVERY_LATENCY_MS = 120L
         const val MIN_ABR_FLOOR_720P_KBPS = 1800
         const val MIN_ABR_FLOOR_1080P_KBPS = 2500
 
@@ -233,10 +233,10 @@ class ZroStreamingEngine(
                 return steppedDown to (steppedDown < targetBitrateKbps)
             }
             if (writeLatencyMs <= ABR_RECOVERY_LATENCY_MS &&
-                consecutiveHealthyTicks >= 4 &&
+                consecutiveHealthyTicks >= 2 &&
                 currentBitrateKbps < targetBitrateKbps
             ) {
-                val delta = maxOf(250, (targetBitrateKbps - currentBitrateKbps) / 3)
+                val delta = maxOf(400, (targetBitrateKbps - currentBitrateKbps) / 2)
                 val restored = (currentBitrateKbps + delta).coerceAtMost(targetBitrateKbps)
                 return restored to (restored < targetBitrateKbps)
             }
@@ -611,6 +611,7 @@ class ZroStreamingEngine(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, safeBitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+            setInteger(MediaFormat.KEY_CAPTURE_RATE, safeFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, DEFAULT_KEYFRAME_INTERVAL_SEC)
             if (bitrateMode != null) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)

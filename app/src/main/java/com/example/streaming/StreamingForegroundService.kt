@@ -1428,7 +1428,7 @@ class StreamingForegroundService : Service() {
                             nextFrameDeadlineNs = nowAfterNs + frameIntervalNs
                         }
                         val remainingNs = (nextFrameDeadlineNs - nowAfterNs).coerceIn(0L, 100_000_000L)
-                        val remainingMs = remainingNs / 1_000_000L
+                        val remainingMs = (remainingNs + 500_000L) / 1_000_000L
                         if (remainingMs <= 0L) {
                             glHandler.post(this)
                         } else {
@@ -2293,11 +2293,11 @@ class StreamingForegroundService : Service() {
                             thermalStepApplied = true
                         }
                         if (perf.autoThermalFpsStepDown) {
-                            val desiredFpsCap = when {
-                                isThermalSevere && activeSessionFps > 24 -> 24
-                                activeSessionFps > 30 -> 30
-                                else -> activeSessionFps
-                            }
+                            val thermalStatusForCap = if (isThermalSevere) 3 else 2
+                            val desiredFpsCap = ZroStreamingEngine.computeThermalTargetFps(
+                                baseFps = baseSessionFps,
+                                thermalStatus = thermalStatusForCap
+                            )
                             if (desiredFpsCap < activeSessionFps) {
                                 activeSessionFps = desiredFpsCap
                                 thermalFpsThrottledFlag = true
@@ -2326,7 +2326,8 @@ class StreamingForegroundService : Service() {
                                     .coerceAtLeast(DeviceTelemetryMonitor.UNLOCKED_MAX_BITRATE_KBPS)
                             )
                             if (activeBitrateKbps < cap) {
-                                val recovered = (activeBitrateKbps + 350).coerceAtMost(cap)
+                                val recoveryStep = maxOf(500, (cap - activeBitrateKbps) / 3)
+                                val recovered = (activeBitrateKbps + recoveryStep).coerceAtMost(cap)
                                 applyDynamicVideoBitrate(recovered)
                             }
                         }

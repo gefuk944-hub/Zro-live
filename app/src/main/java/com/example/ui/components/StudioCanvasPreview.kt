@@ -110,6 +110,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.res.painterResource
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
@@ -1952,12 +1954,47 @@ private fun LiveGlCapturePreviewSurface(
     modifier: Modifier = Modifier
 ) {
     val activeSurfaceHolder = remember { arrayOfNulls<Surface>(1) }
+    val textureViewHolder = remember { arrayOfNulls<TextureView>(1) }
     val latestIncludeOverlays by rememberUpdatedState(includeOverlays)
+    val lifecycleOwner = LocalLifecycleOwner.current
 
-    DisposableEffect(Unit) {
+    fun attachIfAvailable(tv: TextureView?) {
+        val view = tv ?: return
+        val st = view.surfaceTexture
+        if (!view.isAvailable || st == null || view.width <= 0 || view.height <= 0) return
+        runCatching { st.setDefaultBufferSize(view.width, view.height) }
+        val existing = activeSurfaceHolder[0]
+        val surface = if (existing != null && existing.isValid) {
+            existing
+        } else {
+            ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(existing, releaseAfterClear = true)
+            runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }.also {
+                activeSurfaceHolder[0] = it
+            }
+        }
+        if (surface != null && surface.isValid) {
+            ZroStreamCoordinator.setLiveStudioPreviewSurface(
+                surface = surface,
+                width = view.width,
+                height = view.height,
+                includeOverlays = latestIncludeOverlays
+            )
+            ZroStreamCoordinator.requestPreviewRefresh()
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                attachIfAvailable(textureViewHolder[0])
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
             val prev = activeSurfaceHolder[0]
             activeSurfaceHolder[0] = null
+            textureViewHolder[0] = null
             ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
         }
     }
@@ -1972,9 +2009,8 @@ private fun LiveGlCapturePreviewSurface(
                     isFocusable = false
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                            if (width > 0 && height > 0) {
-                                runCatching { st.setDefaultBufferSize(width, height) }
-                            }
+                            if (width <= 0 || height <= 0) return
+                            runCatching { st.setDefaultBufferSize(width, height) }
                             val prev = activeSurfaceHolder[0]
                             ZroStreamCoordinator.clearLiveStudioPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
                             val surface = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
@@ -1985,12 +2021,12 @@ private fun LiveGlCapturePreviewSurface(
                                 height = height,
                                 includeOverlays = latestIncludeOverlays
                             )
+                            ZroStreamCoordinator.requestPreviewRefresh()
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                            if (width > 0 && height > 0) {
-                                runCatching { st.setDefaultBufferSize(width, height) }
-                            }
+                            if (width <= 0 || height <= 0) return
+                            runCatching { st.setDefaultBufferSize(width, height) }
                             val surface = activeSurfaceHolder[0]
                             if (surface != null && surface.isValid) {
                                 ZroStreamCoordinator.setLiveStudioPreviewSurface(
@@ -1999,6 +2035,9 @@ private fun LiveGlCapturePreviewSurface(
                                     height = height,
                                     includeOverlays = latestIncludeOverlays
                                 )
+                                ZroStreamCoordinator.requestPreviewRefresh()
+                            } else {
+                                attachIfAvailable(this@apply)
                             }
                         }
 
@@ -2012,6 +2051,7 @@ private fun LiveGlCapturePreviewSurface(
                         override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                     }
                 }
+                textureViewHolder[0] = tv
                 addView(
                     tv,
                     FrameLayout.LayoutParams(
@@ -2019,6 +2059,13 @@ private fun LiveGlCapturePreviewSurface(
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
                 )
+            }
+        },
+        update = { container ->
+            val tv = textureViewHolder[0] ?: (container.getChildAt(0) as? TextureView)
+            if (tv != null) {
+                textureViewHolder[0] = tv
+                attachIfAvailable(tv)
             }
         }
     )

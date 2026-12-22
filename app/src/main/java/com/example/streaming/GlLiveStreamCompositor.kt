@@ -945,8 +945,11 @@ class GlLiveStreamCompositor(
         }
 
         // Always drain SurfaceTexture on the exact GL/EGL thread where oesTextureId was created
+        val hasActivePreview = ZroStreamCoordinator.floatingPreviewActive.value ||
+            ZroStreamCoordinator.liveStudioPreviewTarget.get() != null
         val shouldPullOes = frameAvailable.getAndSet(false) ||
-            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 80L)
+            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 80L) ||
+            (hasActivePreview && (nowElapsedMs - lastOesPollElapsedMs) >= 250L)
         if (shouldPullOes && st != null) {
             lastOesPollElapsedMs = nowElapsedMs
             try {
@@ -1064,19 +1067,21 @@ class GlLiveStreamCompositor(
         nowElapsedMs: Long
     ) {
         if (ZroStreamCoordinator.uiScrollInProgress.get()) return
-        val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 66L else IN_APP_PREVIEW_MIN_INTERVAL_MS
-        if ((nowElapsedMs - previewLastSwapMs) < minIntervalMs) return
+        val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 40L else IN_APP_PREVIEW_MIN_INTERVAL_MS
         val cfg = eglConfig ?: return
 
         synchronized(ZroStreamCoordinator.previewSurfaceLock) {
             val target = ZroStreamCoordinator.liveStudioPreviewTarget.get()
-            if (target == null || !target.surface.isValid) {
+            if (target == null || !target.surface.isValid || target.width <= 0 || target.height <= 0) {
                 destroyPreviewEglSurface()
                 return
             }
+            val surfaceChanged = boundPreviewSurface !== target.surface || previewEglSurface == EGL14.EGL_NO_SURFACE
+            if (!surfaceChanged && (nowElapsedMs - previewLastSwapMs) < minIntervalMs) return
             try {
-                if (boundPreviewSurface !== target.surface || previewEglSurface == EGL14.EGL_NO_SURFACE) {
+                if (surfaceChanged) {
                     destroyPreviewEglSurface()
+                    previewLastSwapMs = 0L
                     val created = EGL14.eglCreateWindowSurface(
                         eglDisplay,
                         cfg,
@@ -1093,6 +1098,7 @@ class GlLiveStreamCompositor(
 
                 if (EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)) {
                     val (pw, ph) = querySurfaceSize(previewEglSurface, target.width, target.height)
+                    if (pw <= 0 || ph <= 0) return
                     if (target.includeOverlays && hasValidComposedFrame) {
                         blitComposedToCurrentSurface(pw, ph, fitToViewport = true)
                     } else if (target.includeOverlays) {
@@ -1159,19 +1165,21 @@ class GlLiveStreamCompositor(
     ) {
         val useCleanTex = useCleanAntiMirror && hasValidCleanFloatingFrame && cleanFloatingTexId != 0
         if (!useCleanTex && !hasValidComposedFrame) return
-        val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 66L else IN_APP_PREVIEW_MIN_INTERVAL_MS
-        if ((nowElapsedMs - floatingLastSwapMs) < minIntervalMs) return
+        val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 40L else IN_APP_PREVIEW_MIN_INTERVAL_MS
         val cfg = eglConfig ?: return
 
         synchronized(ZroStreamCoordinator.floatingPreviewSurfaceLock) {
             val target = ZroStreamCoordinator.floatingPreviewTarget.get()
-            if (target == null || !target.surface.isValid) {
+            if (target == null || !target.surface.isValid || target.width <= 0 || target.height <= 0) {
                 destroyFloatingEglSurface()
                 return
             }
+            val surfaceChanged = boundFloatingSurface !== target.surface || floatingEglSurface == EGL14.EGL_NO_SURFACE
+            if (!surfaceChanged && (nowElapsedMs - floatingLastSwapMs) < minIntervalMs) return
             try {
-                if (boundFloatingSurface !== target.surface || floatingEglSurface == EGL14.EGL_NO_SURFACE) {
+                if (surfaceChanged) {
                     destroyFloatingEglSurface()
+                    floatingLastSwapMs = 0L
                     val created = EGL14.eglCreateWindowSurface(
                         eglDisplay,
                         cfg,
@@ -1188,6 +1196,7 @@ class GlLiveStreamCompositor(
 
                 if (EGL14.eglMakeCurrent(eglDisplay, floatingEglSurface, floatingEglSurface, eglContext)) {
                     val (fw, fh) = querySurfaceSize(floatingEglSurface, target.width, target.height)
+                    if (fw <= 0 || fh <= 0) return
                     blitTextureToCurrentSurface(
                         texId = if (useCleanTex) cleanFloatingTexId else composedTexId,
                         srcW = if (useCleanTex) cleanFloatingFboW else composedFboW,

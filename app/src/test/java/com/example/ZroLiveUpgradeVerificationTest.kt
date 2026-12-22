@@ -227,7 +227,7 @@ class ZroLiveUpgradeVerificationTest {
 
     @Test
     fun instantGoLiveAndSharpNativeResolution_verifiedWithoutDownscaling() {
-        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
         assertTrue(ZroStreamingEngine.INSTANT_GO_LIVE_IDR_DELAY_MS <= 200L)
 
         // Exact native resolutions preserved without 1080->1088 blur
@@ -1068,7 +1068,7 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(1_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(1000))
         assertEquals(12_500_000, ZroStreamingEngine.resolveUserVideoBitrateBps(12500))
         assertEquals(20_000_000, ZroStreamingEngine.resolveUserVideoBitrateBps(20000))
-        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
     }
 
     // --- 29. Floating Chat Font Size Preference & Preview Frame Sequence Watchdog ---
@@ -1658,10 +1658,12 @@ class ZroLiveUpgradeVerificationTest {
         assertEquals(listOf<Short>(4, 5, 6, 7), firstRead.toList())
         assertEquals(2, ring.availableSamples)
 
-        // Request 4 when only 2 remain -> partial read of 2 (and tail zero-filled)
+        // Request 4 when only 2 remain -> partial read of 2 with smooth linear fade-out (no harsh cliff click)
         val tailRead = ShortArray(4)
         assertEquals(2, ring.read(tailRead, 4))
         assertEquals(listOf<Short>(8, 9), tailRead.take(2))
+        assertTrue("Underrun tail should fade smoothly toward zero", tailRead[2] in 1..8)
+        assertEquals(0.toShort(), tailRead[3])
         assertEquals(0, ring.availableSamples)
     }
 

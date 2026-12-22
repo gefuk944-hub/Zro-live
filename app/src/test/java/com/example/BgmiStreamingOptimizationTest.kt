@@ -96,7 +96,7 @@ class BgmiStreamingOptimizationTest {
         assertEquals(5500, ZroStreamingEngine.recommendedBitrateKbps(1280, 720, 60))
         assertEquals(7000, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 30))
         assertEquals(8000, ZroStreamingEngine.recommendedBitrateKbps(1920, 1080, 60))
-        assertEquals(2, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
+        assertEquals(1, ZroStreamingEngine.DEFAULT_KEYFRAME_INTERVAL_SEC)
 
         // Default StreamSettings & presets stay crisp at 30 FPS
         val defaults = StreamSettings()
@@ -138,9 +138,9 @@ class BgmiStreamingOptimizationTest {
 
     @Test
     fun rtmpPingGuard_boundedQueueDropsStalePFrames_andAbrStepsDownAbove120ms() {
-        // Bounded TCP send buffer strictly within 64KB..128KB
-        assertTrue(RtmpPublisher.RTMP_SEND_BUFFER_BYTES in (64 * 1024)..(128 * 1024))
-        assertEquals(60, RtmpPublisher.MAX_SEND_QUEUE_FRAMES)
+        // 512 KB TCP send buffer sustains full 6-20 Mbps CBR with 90-frame bounded queue
+        assertTrue(RtmpPublisher.RTMP_SEND_BUFFER_BYTES in (256 * 1024)..(1024 * 1024))
+        assertEquals(90, RtmpPublisher.MAX_SEND_QUEUE_FRAMES)
         assertEquals(1_500L, RtmpPublisher.MAX_FRAME_QUEUE_AGE_MS)
 
         val queue = RtmpPublisher.Companion.BoundedRtmpSendQueue(maxFrames = 35, maxAgeMs = 1_500L)
@@ -197,11 +197,11 @@ class BgmiStreamingOptimizationTest {
         assertEquals(3, queue.size) // 1 keyframe + 2 audio packets survived; all 34 stale P-frames dropped!
         assertEquals(34L, queue.droppedPFramesCount)
 
-        // 1-second ABR: write latency > 120ms drops bitrate by 25%, floored at 1800 kbps for 720p
+        // 1-second ABR: write latency > 220ms drops bitrate by 25%, floored at 1800 kbps for 720p
         val (step1, abr1) = ZroStreamingEngine.computePingGuardBitrateKbps(
             currentBitrateKbps = 3800,
             targetBitrateKbps = 3800,
-            writeLatencyMs = 155L,
+            writeLatencyMs = 260L,
             width = 1280,
             height = 720,
             consecutiveHealthyTicks = 0

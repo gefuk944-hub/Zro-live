@@ -638,27 +638,27 @@ class FloatingOverlayService : Service() {
             contentDescription = "Live composited stream preview"
             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                    if (width > 0 && height > 0) {
-                        runCatching { st.setDefaultBufferSize(width, height) }
-                    }
+                    if (width <= 0 || height <= 0) return
+                    runCatching { st.setDefaultBufferSize(width, height) }
                     val prev = floatingPreviewSurfaceHolder[0]
                     ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(prev, releaseAfterClear = true)
                     val surface = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
                     floatingPreviewSurfaceHolder[0] = surface
                     if (shouldUseFloatingGlTexture()) {
                         ZroStreamCoordinator.setFloatingPreviewSurface(surface, width, height)
+                        ZroStreamCoordinator.requestPreviewRefresh()
                     } else {
                         ZroStreamCoordinator.clearFloatingPreviewSurfaceIfMatches(surface, releaseAfterClear = false)
                     }
                 }
 
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
-                    if (width > 0 && height > 0) {
-                        runCatching { st.setDefaultBufferSize(width, height) }
-                    }
+                    if (width <= 0 || height <= 0) return
+                    runCatching { st.setDefaultBufferSize(width, height) }
                     val surface = floatingPreviewSurfaceHolder[0]
                     if (surface != null && surface.isValid && shouldUseFloatingGlTexture()) {
                         ZroStreamCoordinator.setFloatingPreviewSurface(surface, width, height)
+                        ZroStreamCoordinator.requestPreviewRefresh()
                     }
                 }
 
@@ -1450,17 +1450,21 @@ class FloatingOverlayService : Service() {
         if (useGl) {
             if (tv != null) {
                 tv.visibility = View.VISIBLE
+                val w = tv.width
+                val h = tv.height
                 val surface = floatingPreviewSurfaceHolder[0]
-                if (surface != null && surface.isValid) {
-                    ZroStreamCoordinator.setFloatingPreviewSurface(surface, tv.width, tv.height)
-                } else if (tv.isAvailable && tv.surfaceTexture != null) {
-                    val st = tv.surfaceTexture!!
-                    if (tv.width > 0 && tv.height > 0) {
-                        runCatching { st.setDefaultBufferSize(tv.width, tv.height) }
+                if (w > 0 && h > 0) {
+                    if (surface != null && surface.isValid) {
+                        ZroStreamCoordinator.setFloatingPreviewSurface(surface, w, h)
+                        ZroStreamCoordinator.requestPreviewRefresh()
+                    } else if (tv.isAvailable && tv.surfaceTexture != null) {
+                        val st = tv.surfaceTexture!!
+                        runCatching { st.setDefaultBufferSize(w, h) }
+                        val created = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
+                        floatingPreviewSurfaceHolder[0] = created
+                        ZroStreamCoordinator.setFloatingPreviewSurface(created, w, h)
+                        ZroStreamCoordinator.requestPreviewRefresh()
                     }
-                    val created = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
-                    floatingPreviewSurfaceHolder[0] = created
-                    ZroStreamCoordinator.setFloatingPreviewSurface(created, tv.width, tv.height)
                 }
             }
             iv?.visibility = View.GONE

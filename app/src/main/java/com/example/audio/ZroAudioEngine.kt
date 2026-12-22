@@ -361,6 +361,7 @@ object ZroAudioEngine {
         private var readIdx = 0
         private var writeIdx = 0
         private var count = 0
+        private var lastSample: Short = 0
 
         val availableSamples: Int get() = count
 
@@ -384,14 +385,31 @@ object ZroAudioEngine {
         }
 
         fun read(dst: ShortArray, length: Int): Int {
-            val toRead = minOf(length.coerceAtMost(dst.size), count)
+            val safeLen = minOf(length.coerceAtLeast(0), dst.size)
+            val toRead = minOf(safeLen, count)
             for (i in 0 until toRead) {
-                dst[i] = data[readIdx]
+                val sample = data[readIdx]
+                dst[i] = sample
+                lastSample = sample
                 readIdx = (readIdx + 1) % capacity
             }
             count -= toRead
-            if (toRead < length) {
-                dst.fill(0, toRead, minOf(length, dst.size))
+            if (toRead < safeLen) {
+                val remaining = safeLen - toRead
+                val fadeSamples = minOf(remaining, 32)
+                val startVal = lastSample.toFloat()
+                if (startVal != 0f && fadeSamples > 0) {
+                    for (j in 0 until fadeSamples) {
+                        val gain = 1f - ((j + 1).toFloat() / fadeSamples.toFloat())
+                        dst[toRead + j] = (startVal * gain).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                    }
+                    lastSample = 0
+                } else {
+                    dst.fill(0, toRead, toRead + fadeSamples)
+                }
+                if (fadeSamples < remaining) {
+                    dst.fill(0, toRead + fadeSamples, safeLen)
+                }
             }
             return toRead
         }
@@ -400,6 +418,7 @@ object ZroAudioEngine {
             readIdx = 0
             writeIdx = 0
             count = 0
+            lastSample = 0
         }
     }
 
@@ -478,9 +497,9 @@ object ZroAudioEngine {
                 val gameBuf = ShortArray(FRAME_SAMPLES)
                 val voiceCommDrainBuf = ShortArray(FRAME_SAMPLES * 2)
                 val voiceCommBuf = ShortArray(FRAME_SAMPLES)
-                // Low-latency ring buffers (~256 ms capacity, capped at ~85 ms latency to avoid audio delay)
-                val gameRing = PcmShortRingBuffer(capacity = FRAME_SAMPLES * 12, maxLatencySamples = FRAME_SAMPLES * 4)
-                val voiceCommRing = PcmShortRingBuffer(capacity = FRAME_SAMPLES * 12, maxLatencySamples = FRAME_SAMPLES * 4)
+                // Jitter-tolerant ring buffers (~512 ms capacity, capped at ~213 ms latency) to prevent mid-waveform clipping
+                val gameRing = PcmShortRingBuffer(capacity = FRAME_SAMPLES * 24, maxLatencySamples = FRAME_SAMPLES * 10)
+                val voiceCommRing = PcmShortRingBuffer(capacity = FRAME_SAMPLES * 24, maxLatencySamples = FRAME_SAMPLES * 10)
 
                 val teamPlaybackBuf = ShortArray(FRAME_SAMPLES)
                 val teamBroadcastBuf = ShortArray(FRAME_SAMPLES)
@@ -554,7 +573,7 @@ object ZroAudioEngine {
                     var gameRead = 0
                     val gRec = gameAudioRecord
                     if (gRec != null && currentSettings.gameAudioEnabled) {
-                        repeat(3) {
+                        repeat(6) {
                             val drained = try {
                                 gRec.read(gameDrainBuf, 0, gameDrainBuf.size, AudioRecord.READ_NON_BLOCKING)
                             } catch (_: Exception) {
@@ -575,7 +594,7 @@ object ZroAudioEngine {
                     var voiceCommRead = 0
                     val vRec = voiceCommAudioRecord
                     if (vRec != null) {
-                        repeat(3) {
+                        repeat(6) {
                             val drained = try {
                                 vRec.read(voiceCommDrainBuf, 0, voiceCommDrainBuf.size, AudioRecord.READ_NON_BLOCKING)
                             } catch (_: Exception) {
