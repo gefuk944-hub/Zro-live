@@ -605,13 +605,20 @@ class StreamingForegroundService : Service() {
                     bitrateKbps = mirrorBitrateKbps
                 )
             } else {
-                // Single VirtualDisplay rule (Android 10-15+): bind preview Surface OR ImageReader reader.surface, NEVER both as separate VirtualDisplays!
-                val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()?.takeIf { it.isValid }
-                if (previewSurface != null) {
-                    createOrUpdateVirtualDisplay(projection, width, height, previewSurface)
-                } else {
-                    startLocalScreenFrameCapture(projection, width, height)
-                }
+                // Unified Test Mode + Live Mode GL pipeline (Android 10-15+):
+                // Start the exact same GL compositor + SurfaceTexture + single VirtualDisplay immediately
+                // in offline preview (pbuffer mode, no encoder yet) so Broadcast, Remote Studio, and Floating
+                // Previews always share the real live capture source without going black offline.
+                activeStreamWidth = width
+                activeStreamHeight = height
+                activeSessionFps = ZroStreamingEngine.clampTargetFpsForResolution(width, height, settings.fps)
+                startStudioCompositorLoop(
+                    projection = projection,
+                    width = width,
+                    height = height,
+                    lockLandscape16x9 = !settings.broadcastMode.isVertical,
+                    primarySurface = null
+                )
             }
 
             val sourceLabel = if (activeCaptureMode == CaptureMode.GAME_APP_ONLY) {
@@ -654,7 +661,7 @@ class StreamingForegroundService : Service() {
     }
 
     private fun attachOrDetachPreviewSurface() {
-        if (isStreaming.get()) return
+        if (isStreaming.get() || glCompositor != null) return
         val vd = virtualDisplay ?: return
         val previewSurface = ZroStreamCoordinator.previewSurfaceRef.get()?.takeIf { it.isValid }
         val fallbackReaderSurface = localCaptureImageReader?.surface?.takeIf { it.isValid }
@@ -1161,9 +1168,18 @@ class StreamingForegroundService : Service() {
     private fun startLocalScreenFrameCapture(projection: MediaProjection, targetW: Int, targetH: Int) {
         stopLocalScreenFrameCapture()
         runCatching {
-            // Keep capture buffer crisp yet memory-bounded for smooth 30-60+ fps compositing
-            val capW = targetW.coerceAtMost(1920)
-            val capH = targetH.coerceAtMost(1080)
+            // Preserve the real display orientation aspect ratio so portrait (9:16) is never squished
+            // into a square (1080x1080) or misaligned vertical strip during local Test/Preview.
+            val (physW, physH) = resolveCurrentPhysicalDisplaySize()
+            val refW = if (physW > 0 && physH > 0) physW else targetW
+            val refH = if (physW > 0 && physH > 0) physH else targetH
+            val maxLongEdge = 1280f
+            val longEdge = maxOf(refW, refH).coerceAtLeast(16).toFloat()
+            val scale = if (longEdge > maxLongEdge) maxLongEdge / longEdge else 1f
+            val capW = (((refW * scale).toInt().coerceAtLeast(16) + 1) / 2) * 2
+            val capH = (((refH * scale).toInt().coerceAtLeast(16) + 1) / 2) * 2
+            lastCaptureDisplayW = capW
+            lastCaptureDisplayH = capH
             val thread = HandlerThread("ZroLocalCapture").apply { start() }
             localCaptureHandlerThread = thread
             val handler = Handler(thread.looper)
@@ -1309,10 +1325,46 @@ class StreamingForegroundService : Service() {
         projection: MediaProjection? = mediaProjection,
         width: Int = activeStreamWidth,
         height: Int = activeStreamHeight,
-        lockLandscape16x9: Boolean = width >= height
+        lockLandscape16x9: Boolean = width >= height,
+        primarySurface: Surface? = videoInputSurface
+    ) {
+        // Fast zero-reset upgrade: when transitioning from Test Mode (pbuffer) -> Live Mode (encoder Surface),
+        // keep the exact same GL thread, oesTextureId, SurfaceTexture, and VirtualDisplay alive!
+        val existingComp = glCompositor
+        val existingThread = glRenderThread
+        val existingLooper = existingThread?.looper
+        if (glLoopRunning && existingComp != null && existingThread != null && existingThread.isAlive && existingLooper != null) {
+            val existingHandler = Handler(existingLooper)
+            val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+            val (physW, physH) = resolveCurrentPhysicalDisplaySize()
+            val (initCapW, initCapH) = computeCaptureVirtualDisplaySize(physW, physH, sharpW, sharpH)
+            existingComp.updateSourceDimensions(initCapW, initCapH)
+            existingComp.thermalMitigationActive = thermalFpsThrottledFlag || ZroStreamCoordinator.currentPerfSettings.lowRamMode
+            existingHandler.post {
+                val switched = existingComp.attachEncoderSurface(primarySurface)
+                if (!switched && primarySurface != null) {
+                    Log.w(TAG, "Hot encoder surface attach failed; rebuilding GL compositor cleanly")
+                    startStudioCompositorLoopFresh(projection, width, height, lockLandscape16x9, primarySurface)
+                } else if (primarySurface != null) {
+                    requestVideoKeyFrame()
+                }
+            }
+            if (isDualLiveActive.get() && secondaryVideoInputSurface != null) {
+                startSecondaryDualCanvasLoop()
+            }
+            return
+        }
+        startStudioCompositorLoopFresh(projection, width, height, lockLandscape16x9, primarySurface)
+    }
+
+    private fun startStudioCompositorLoopFresh(
+        projection: MediaProjection? = mediaProjection,
+        width: Int = activeStreamWidth,
+        height: Int = activeStreamHeight,
+        lockLandscape16x9: Boolean = width >= height,
+        primarySurface: Surface? = videoInputSurface
     ) {
         stopStudioCompositorLoop()
-        val primarySurface = videoInputSurface ?: return
 
         val thread = HandlerThread(
             "ZroGlCompositorThread",
@@ -1348,7 +1400,7 @@ class StreamingForegroundService : Service() {
                 val vdSurface = compositor.virtualDisplaySurface
                 if (projection != null && !projectionStopped.get() && vdSurface != null && vdSurface.isValid) {
                     streamingEngine.postOnEngineThread {
-                        if (isStreaming.get() && !projectionStopped.get()) {
+                        if (glLoopRunning && !projectionStopped.get()) {
                             // Bind the SINGLE VirtualDisplay straight to the GL SurfaceTexture surface FIRST
                             // using real display orientation ratio, then delay closing the old preview ImageReader
                             // so SurfaceFlinger finishes switching BufferQueue producers cleanly with zero black frames.
@@ -1385,25 +1437,34 @@ class StreamingForegroundService : Service() {
                 var nextFrameDeadlineNs = System.nanoTime()
                 val renderTick = object : Runnable {
                     override fun run() {
-                        if (!glLoopRunning || !isStreaming.get()) {
+                        val captureAlive = isStreaming.get() ||
+                            ZroStreamCoordinator.isCaptureActive() ||
+                            (mediaProjection != null && !projectionStopped.get())
+                        if (!glLoopRunning || !captureAlive) {
                             compositor.release()
                             if (glCompositor === compositor) glCompositor = null
                             return
                         }
+                        val liveNow = isStreaming.get()
                         val workspace = ZroStreamCoordinator.activeStudioWorkspace.value
                         val isStaticScene = isPrivacyShieldActive.get() ||
                             workspace.brbActive ||
                             workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE
-                        val targetFps = if (isStaticScene) {
-                            minOf(activeSessionFps, 15).coerceAtLeast(10)
-                        } else {
-                            activeSessionFps.coerceAtLeast(15).coerceAtMost(90)
+                        val hasAnyPreview = ZroStreamCoordinator.liveStudioPreviewTarget.get() != null ||
+                            ZroStreamCoordinator.floatingPreviewTarget.get() != null ||
+                            ZroStreamCoordinator.floatingPreviewActive.value
+                        val targetFps = when {
+                            !liveNow && (!hasAnyPreview || isStaticScene) -> 15
+                            !liveNow -> minOf(activeSessionFps, 30).coerceAtLeast(15)
+                            isStaticScene -> minOf(activeSessionFps, 15).coerceAtLeast(10)
+                            else -> activeSessionFps.coerceAtLeast(15).coerceAtMost(90)
                         }
                         val frameIntervalNs = 1_000_000_000L / targetFps
 
                         if (!isPaused.get()) {
-                            // Keep SurfaceTexture draining + in-app/floating previews alive even under RTMP congestion
-                            val congested = rtmpPublisher?.isQueueCongested == true
+                            // Keep SurfaceTexture draining + in-app/floating previews alive even offline or under RTMP congestion
+                            val congested = liveNow && rtmpPublisher?.isQueueCongested == true
+                            val submitNow = liveNow && !congested && compositor.hasEncoderSurface
                             val remoteFrame = if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
                                 DualPhoneEngine.shared.mirroredFrame.value
                             } else {
@@ -1415,9 +1476,9 @@ class StreamingForegroundService : Service() {
                                 workspace = workspace,
                                 privacyShieldActive = isPrivacyShieldActive.get(),
                                 remoteGameplayBitmap = remoteFrame,
-                                submitToEncoder = !congested
+                                submitToEncoder = submitNow
                             )
-                            if (congested) {
+                            if (liveNow && congested) {
                                 droppedVideoFrames.incrementAndGet()
                             }
                         }
@@ -1444,7 +1505,9 @@ class StreamingForegroundService : Service() {
                 if (projection != null && !projectionStopped.get() && localCaptureImageReader == null) {
                     startLocalScreenFrameCapture(projection, sharpW, sharpH)
                 }
-                startHardwareCanvasFallbackLoop(primarySurface)
+                if (primarySurface != null) {
+                    startHardwareCanvasFallbackLoop(primarySurface)
+                }
             }
         }
 
@@ -2657,6 +2720,20 @@ class StreamingForegroundService : Service() {
         if (rawWidth <= 0 || rawHeight <= 0) return
         val outW = activeStreamWidth.takeIf { it > 0 } ?: rawWidth
         val outH = activeStreamHeight.takeIf { it > 0 } ?: rawHeight
+        if (!isStreaming.get() && localCaptureImageReader != null) {
+            val proj = mediaProjection
+            if (proj != null && !projectionStopped.get()) {
+                val maxLongEdge = 1280f
+                val longEdge = maxOf(rawWidth, rawHeight).coerceAtLeast(16).toFloat()
+                val scale = if (longEdge > maxLongEdge) maxLongEdge / longEdge else 1f
+                val nextW = (((rawWidth * scale).toInt().coerceAtLeast(16) + 1) / 2) * 2
+                val nextH = (((rawHeight * scale).toInt().coerceAtLeast(16) + 1) / 2) * 2
+                if (nextW == lastCaptureDisplayW && nextH == lastCaptureDisplayH) return
+                Log.i(TAG, "Recreating local Test/Preview capture for orientation change: ${rawWidth}x${rawHeight} -> ${nextW}x${nextH}")
+                startLocalScreenFrameCapture(proj, rawWidth, rawHeight)
+                return
+            }
+        }
         val (capW, capH) = computeCaptureVirtualDisplaySize(rawWidth, rawHeight, outW, outH)
         if (capW == lastCaptureDisplayW && capH == lastCaptureDisplayH) return
         lastCaptureDisplayW = capW

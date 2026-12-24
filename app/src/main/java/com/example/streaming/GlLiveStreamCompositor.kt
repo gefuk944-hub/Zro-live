@@ -304,6 +304,10 @@ class GlLiveStreamCompositor(
     private var eglConfig: EGLConfig? = null
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var usingPbufferSurface: Boolean = false
+
+    val hasEncoderSurface: Boolean
+        get() = !usingPbufferSurface && eglSurface != EGL14.EGL_NO_SURFACE
 
     // Optional secondary zero-copy EGL window surface for in-app Live Studio Preview (30fps throttled)
     private var boundPreviewSurface: Surface? = null
@@ -433,9 +437,11 @@ class GlLiveStreamCompositor(
 
     /**
      * Initializes EGL14 on the caller's dedicated GL thread and binds to [encoderInputSurface]
-     * (from `MediaCodec.createInputSurface()`). Returns `false` cleanly if EGL is unavailable.
+     * (from `MediaCodec.createInputSurface()`), or to a 1x1 offscreen EGL pbuffer surface when
+     * [encoderInputSurface] is `null` (offline Test Mode / unified preview pipeline).
+     * Returns `false` cleanly if EGL is unavailable.
      */
-    fun initialize(encoderInputSurface: Surface, callbackHandler: Handler): Boolean {
+    fun initialize(encoderInputSurface: Surface?, callbackHandler: Handler): Boolean {
         if (initialized.get()) return true
         return try {
             val display = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
@@ -444,6 +450,16 @@ class GlLiveStreamCompositor(
             if (!EGL14.eglInitialize(display, version, 0, version, 1)) return false
             eglDisplay = display
 
+            val attribRgbaPbuffer = intArrayOf(
+                EGL14.EGL_RED_SIZE, 8,
+                EGL14.EGL_GREEN_SIZE, 8,
+                EGL14.EGL_BLUE_SIZE, 8,
+                EGL14.EGL_ALPHA_SIZE, 8,
+                EGL14.EGL_RENDERABLE_TYPE, EGL14.EGL_OPENGL_ES2_BIT,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT or EGL14.EGL_PBUFFER_BIT,
+                EGL_RECORDABLE_ANDROID, 1,
+                EGL14.EGL_NONE
+            )
             val attribRgba = intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
@@ -463,9 +479,12 @@ class GlLiveStreamCompositor(
             )
             val configs = arrayOfNulls<EGLConfig>(1)
             val numConfigs = IntArray(1)
-            val choseRgba = EGL14.eglChooseConfig(display, attribRgba, 0, configs, 0, 1, numConfigs, 0) &&
+            val choseRgbaPbuffer = EGL14.eglChooseConfig(display, attribRgbaPbuffer, 0, configs, 0, 1, numConfigs, 0) &&
                 numConfigs[0] > 0 && configs[0] != null
-            val choseConfig = choseRgba || (
+            val choseRgba = !choseRgbaPbuffer &&
+                EGL14.eglChooseConfig(display, attribRgba, 0, configs, 0, 1, numConfigs, 0) &&
+                numConfigs[0] > 0 && configs[0] != null
+            val choseConfig = choseRgbaPbuffer || choseRgba || (
                 EGL14.eglChooseConfig(display, attribRgb, 0, configs, 0, 1, numConfigs, 0) &&
                     numConfigs[0] > 0 && configs[0] != null
                 )
@@ -489,17 +508,27 @@ class GlLiveStreamCompositor(
             }
             eglContext = ctx
 
-            val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
-            val surf = EGL14.eglCreateWindowSurface(display, config, encoderInputSurface, surfaceAttribs, 0)
+            val useWindow = encoderInputSurface != null && encoderInputSurface.isValid
+            val surf = if (useWindow) {
+                EGL14.eglCreateWindowSurface(display, config, encoderInputSurface, intArrayOf(EGL14.EGL_NONE), 0)
+            } else {
+                EGL14.eglCreatePbufferSurface(
+                    display,
+                    config,
+                    intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
+                    0
+                )
+            }
             if (surf == null || surf == EGL14.EGL_NO_SURFACE) {
-                Log.e(TAG, "eglCreateWindowSurface(encoder) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+                Log.e(TAG, "eglCreateSurface(useWindow=$useWindow) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
                 release()
                 return false
             }
             eglSurface = surf
+            usingPbufferSurface = !useWindow
 
             if (!EGL14.eglMakeCurrent(display, surf, surf, ctx)) {
-                Log.e(TAG, "eglMakeCurrent(encoder) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+                Log.e(TAG, "eglMakeCurrent(primary) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
                 release()
                 return false
             }
@@ -583,6 +612,53 @@ class GlLiveStreamCompositor(
             release()
             false
         }
+    }
+
+    /**
+     * Rebinds the primary EGL surface between an offscreen 1x1 pbuffer (Test Mode) and a live
+     * MediaCodec encoder [Surface] (Live Mode) on the owning GL thread without recreating
+     * `oesTextureId`, `SurfaceTexture`, `VirtualDisplay`, or attached preview surfaces.
+     */
+    fun attachEncoderSurface(encoderInputSurface: Surface?): Boolean {
+        if (!initialized.get() || eglDisplay == EGL14.EGL_NO_DISPLAY || eglContext == EGL14.EGL_NO_CONTEXT) {
+            return false
+        }
+        val cfg = eglConfig ?: return false
+        val useWindow = encoderInputSurface != null && encoderInputSurface.isValid
+        val newSurf = if (useWindow) {
+            runCatching {
+                EGL14.eglCreateWindowSurface(eglDisplay, cfg, encoderInputSurface, intArrayOf(EGL14.EGL_NONE), 0)
+            }.getOrNull()
+        } else {
+            runCatching {
+                EGL14.eglCreatePbufferSurface(
+                    eglDisplay,
+                    cfg,
+                    intArrayOf(EGL14.EGL_WIDTH, 1, EGL14.EGL_HEIGHT, 1, EGL14.EGL_NONE),
+                    0
+                )
+            }.getOrNull()
+        }
+        if (newSurf == null || newSurf == EGL14.EGL_NO_SURFACE) {
+            Log.w(TAG, "attachEncoderSurface(useWindow=$useWindow) failed (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+            return false
+        }
+        if (!EGL14.eglMakeCurrent(eglDisplay, newSurf, newSurf, eglContext)) {
+            runCatching { EGL14.eglDestroySurface(eglDisplay, newSurf) }
+            Log.w(TAG, "eglMakeCurrent failed in attachEncoderSurface (err=0x${Integer.toHexString(EGL14.eglGetError())})")
+            return false
+        }
+        val oldSurf = eglSurface
+        eglSurface = newSurf
+        usingPbufferSurface = !useWindow
+        if (oldSurf != EGL14.EGL_NO_SURFACE && oldSurf != newSurf) {
+            runCatching { EGL14.eglDestroySurface(eglDisplay, oldSurf) }
+        }
+        // Force immediate preview push after mode transition
+        previewLastSwapMs = 0L
+        floatingLastSwapMs = 0L
+        Log.i(TAG, "Primary EGL surface switched: hasEncoderSurface=${hasEncoderSurface}")
+        return true
     }
 
     fun requestThumbnailNow() {
@@ -980,11 +1056,20 @@ class GlLiveStreamCompositor(
             }
         }
 
-        // Single authoritative scene composition into offscreen composedFboId.
-        // All 3 outputs (MediaCodec encoder, in-app Live Studio Preview, floating Preview)
-        // blit this exact same composed texture so they are guaranteed pixel-identical.
-        val fboReady = ensureComposedFbo(outputWidth, outputHeight)
-        if (fboReady) {
+        // Skip the full offscreen FBO copy during background gaming when no preview surface is active
+        // (unless we need a fresh ~2Hz clean anti-mirror snapshot while the floating panel is collapsed).
+        val panelExpanded = ZroStreamCoordinator.floatingPanelExpanded.value
+        val settledAfterCollapse = (nowElapsedMs - ZroStreamCoordinator.floatingPanelCollapsedAtMs) >= 350L
+        val previewAttached = ZroStreamCoordinator.liveStudioPreviewTarget.get() != null ||
+            ZroStreamCoordinator.floatingPreviewTarget.get() != null ||
+            ZroStreamCoordinator.floatingPreviewActive.value
+        val needCleanSnapshot = !panelExpanded && settledAfterCollapse &&
+            (nowElapsedMs - lastCleanFloatingCopyMs) >= 500L
+        val effectiveSubmit = submitToEncoder && hasEncoderSurface
+        val useComposedFbo = previewAttached || needCleanSnapshot || !effectiveSubmit
+
+        var submitted = false
+        if (useComposedFbo && ensureComposedFbo(outputWidth, outputHeight)) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, composedFboId)
             renderSceneContent(
                 targetWidth = outputWidth,
@@ -997,24 +1082,29 @@ class GlLiveStreamCompositor(
             )
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             hasValidComposedFrame = true
-        }
 
-        // Output 1: Hardware MediaCodec Encoder Surface (repeats last valid composed frame when static)
-        var submitted = false
-        if (submitToEncoder) {
-            if (hasValidComposedFrame) {
+            // Output 1: Hardware MediaCodec Encoder Surface (blits the exact composed frame)
+            if (effectiveSubmit) {
                 blitComposedToCurrentSurface(outputWidth, outputHeight, fitToViewport = false)
-            } else {
-                renderSceneContent(
-                    targetWidth = outputWidth,
-                    targetHeight = outputHeight,
-                    workspace = workspace,
-                    privacyShieldActive = privacyShieldActive,
-                    remoteGameplayBitmap = remoteGameplayBitmap,
-                    nowElapsedMs = nowElapsedMs,
-                    bypassSharpen = false
-                )
+                val glErr = GLES20.glGetError()
+                if (glErr != GLES20.GL_NO_ERROR && (nowElapsedMs - lastGlErrorLogMs) >= 3_000L) {
+                    lastGlErrorLogMs = nowElapsedMs
+                    Log.w(TAG, "GL render error (err=0x${Integer.toHexString(glErr)})")
+                }
+                submitted = submitFrame(presentationTimeNs)
             }
+        } else if (effectiveSubmit) {
+            // Fast direct-to-encoder path (zero offscreen FBO copy overhead while gaming with previews closed)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            renderSceneContent(
+                targetWidth = outputWidth,
+                targetHeight = outputHeight,
+                workspace = workspace,
+                privacyShieldActive = privacyShieldActive,
+                remoteGameplayBitmap = remoteGameplayBitmap,
+                nowElapsedMs = nowElapsedMs,
+                bypassSharpen = false
+            )
             val glErr = GLES20.glGetError()
             if (glErr != GLES20.GL_NO_ERROR && (nowElapsedMs - lastGlErrorLogMs) >= 3_000L) {
                 lastGlErrorLogMs = nowElapsedMs
@@ -1024,23 +1114,23 @@ class GlLiveStreamCompositor(
         }
 
         // Output 2: In-App Live Studio Preview TextureView (up to 30 FPS) — exact same composed frame!
-        renderToInAppPreviewSurfaceIfAttached(
-            workspace = workspace,
-            privacyShieldActive = privacyShieldActive,
-            remoteGameplayBitmap = remoteGameplayBitmap,
-            nowElapsedMs = nowElapsedMs
-        )
+        if (previewAttached) {
+            renderToInAppPreviewSurfaceIfAttached(
+                workspace = workspace,
+                privacyShieldActive = privacyShieldActive,
+                remoteGameplayBitmap = remoteGameplayBitmap,
+                nowElapsedMs = nowElapsedMs
+            )
+        }
 
-        // Maintain anti-mirror snapshot whenever panel is collapsed in Full Screen mode (~5.5 Hz GPU blit)
-        val isFullScreenCapture = ZroStreamCoordinator.effectiveCaptureMode() == com.example.data.model.CaptureMode.FULL_SCREEN
-        if (hasValidComposedFrame && isFullScreenCapture && !ZroStreamCoordinator.floatingPanelExpanded.value &&
-            (nowElapsedMs - lastCleanFloatingCopyMs) >= 180L
-        ) {
+        // Maintain anti-mirror snapshot in ALL capture modes whenever the floating panel is collapsed
+        // (waits 350ms after collapse so panel close animations never leak into the snapshot).
+        if (hasValidComposedFrame && needCleanSnapshot) {
             copyComposedToCleanFloatingFbo(nowElapsedMs)
         }
 
-        // Output 3: Floating Overlay Preview TextureView (up to 30 FPS)
-        renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs, useCleanAntiMirror = isFullScreenCapture)
+        // Output 3: Floating Overlay Preview TextureView (clean anti-mirror whenever panel is expanded)
+        renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs, useCleanAntiMirror = panelExpanded)
 
         if ((nowElapsedMs - lastHealthLogMs) >= 5_000L) {
             lastHealthLogMs = nowElapsedMs
@@ -1954,6 +2044,7 @@ class GlLiveStreamCompositor(
                 runCatching { EGL14.eglDestroySurface(eglDisplay, eglSurface) }
                 eglSurface = EGL14.EGL_NO_SURFACE
             }
+            usingPbufferSurface = false
             if (eglContext != EGL14.EGL_NO_CONTEXT) {
                 runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
                 eglContext = EGL14.EGL_NO_CONTEXT

@@ -567,7 +567,7 @@ fun SettingsScreen(
                                         }
                                         Text(
                                             text = if (isGameOnlyMode) {
-                                                "Active in Game Only mode (no black box on stream)"
+                                                "Uses native single-app isolation (black-box safe; stays visible if device would black-box)"
                                             } else {
                                                 "Auto-disabled in Full Screen mode to prevent a black box on stream"
                                             },
@@ -592,7 +592,7 @@ fun SettingsScreen(
                                         title = { Text("Hide Floating from Stream") },
                                         text = {
                                             Text(
-                                                "Hide Floating sirf Game Only capture mode mein kaam karta hai (bina black box ke). Full Screen mode mein black box se bachne ke liye ye automatically disable rehta hai."
+                                                "Android 14+ single-app Game Only mode floating icon ko naturally hide karta hai bina black box ke. Jis device/mode mein FLAG_SECURE black box banata hai, wahan black box ki jagah icon safely visible rakha jata hai."
                                             )
                                         },
                                         confirmButton = {

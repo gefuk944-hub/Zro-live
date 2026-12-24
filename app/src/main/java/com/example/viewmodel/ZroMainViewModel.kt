@@ -615,11 +615,16 @@ class ZroMainViewModel(
                 ) {
                     if (!wasSecondPhoneConnected) {
                         wasSecondPhoneConnected = true
-                        // Automatically restore 2nd Phone gameplay capture!
+                        // Automatically restore 2nd Phone gameplay capture, open Remote Control,
+                        // and turn ON Floating Control Overlay (when overlay permission is granted).
                         ZroStreamCoordinator.requestSwitchVideoSource(appContext, LiveVideoSource.REMOTE_SECOND_PHONE)
                         _autoSwitchToRemoteEvent.tryEmit(true)
+                        if (Settings.canDrawOverlays(appContext)) {
+                            ZroStreamCoordinator.setOverlayVisible(true)
+                            startOrRefreshOverlay()
+                        }
                         val peerLabel = dt.connectedDeviceName.ifBlank { "2nd Phone" }
-                        showMessage("Connected $peerLabel (${dt.transportModeLabel}) — live source restored to gameplay phone.")
+                        showMessage("Connected $peerLabel (${dt.transportModeLabel}) — Studio Remote & Floating controls active.")
                     }
                     if (dt.connectedDeviceName.isNotBlank()) {
                         val key = "${dt.connectedDeviceName}@${dt.peerIp}"
@@ -2029,7 +2034,7 @@ class ZroMainViewModel(
         showMessage("Applied Smart Settings: ${rec.resolution.shortLabel} • ${rec.fps} FPS • ${rec.bitrateKbps / 1000f} Mbps")
     }
 
-    fun updateAudioSettings(updated: AudioSettings) {
+    fun updateAudioSettings(updated: AudioSettings, persist: Boolean = true) {
         ZroStreamCoordinator.currentAudioSettings = updated
         ZroAudioEngine.updateSettings(appContext, updated)
         com.example.audio.BackgroundMusicEngine.syncWithWorkspace(
@@ -2038,14 +2043,16 @@ class ZroMainViewModel(
             musicEnabled = updated.musicEnabled,
             musicVolume = updated.musicVolume
         )
-        viewModelScope.launch(Dispatchers.IO) {
-            settingsStore.saveAudioSettings(updated)
-            val roomId = _activeRoomId.value
-            if (!isGuest && !roomId.isNullOrBlank()) {
-                repository!!.updateParticipantState(roomId = roomId, muted = !updated.micEnabled)
+        if (persist) {
+            viewModelScope.launch(Dispatchers.IO) {
+                settingsStore.saveAudioSettings(updated)
+                val roomId = _activeRoomId.value
+                if (!isGuest && !roomId.isNullOrBlank()) {
+                    repository!!.updateParticipantState(roomId = roomId, muted = !updated.micEnabled)
+                }
             }
+            scheduleAutoCloudBackup()
         }
-        scheduleAutoCloudBackup()
     }
 
     fun toggleMicTest(): Boolean {
@@ -3011,11 +3018,11 @@ class ZroMainViewModel(
         }
     }
 
-    fun toggleBackgroundMusic() {
-        val cur = settings.value.audio
+    fun toggleBackgroundMusic(persist: Boolean = true) {
+        val cur = if (persist) settings.value.audio else ZroStreamCoordinator.currentAudioSettings
         val nextEnabled = !cur.musicEnabled
         val activeScene = _studioState.value.activeScene
-        updateAudioSettings(cur.copy(musicEnabled = nextEnabled))
+        updateAudioSettings(cur.copy(musicEnabled = nextEnabled), persist = persist)
         if (nextEnabled) {
             if (activeScene.backgroundMusicUri.isNullOrBlank()) {
                 showMessage("Music ON — select a song for ${activeScene.slot.shortLabel} in Studio.")
@@ -3028,11 +3035,11 @@ class ZroMainViewModel(
         }
     }
 
-    fun setMusicVolume(volume: Float) {
+    fun setMusicVolume(volume: Float, persist: Boolean = true) {
         val clamped = volume.coerceIn(0f, 1f)
-        val cur = settings.value.audio
+        val cur = if (persist) settings.value.audio else ZroStreamCoordinator.currentAudioSettings
         com.example.audio.BackgroundMusicEngine.setVolume(clamped)
-        updateAudioSettings(cur.copy(musicVolume = clamped))
+        updateAudioSettings(cur.copy(musicVolume = clamped), persist = persist)
     }
 
     fun undoStudio() {
@@ -4172,7 +4179,8 @@ class ZroMainViewModel(
             showMessage("Connecting Phone 1 to ${payload.hostName} via USB Cable…")
             return true
         }
-        if (payload.ssid.isNotBlank() && payload.password.isNotBlank()) {
+        val alreadySameSubnet = WifiDirectHelper.isSameLocalSubnet(payload.ip)
+        if (payload.ssid.isNotBlank() && payload.password.isNotBlank() && !alreadySameSubnet) {
             showMessage("Joining ${payload.ssid} (No Wi-Fi Router)…")
             wifiDirectHelper.connectToPeerWifiNetwork(
                 ssid = payload.ssid,
@@ -4211,7 +4219,10 @@ class ZroMainViewModel(
             deviceName = "Phone 1 (${Build.MODEL})",
             method = DualConnectionMethod.QR_PAIRING
         )
-        showMessage("Connecting Phone 1 to ${payload.hostName} (${payload.ip})…")
+        showMessage(
+            if (alreadySameSubnet) "Same Wi-Fi detected — connecting directly to ${payload.ip}…"
+            else "Connecting Phone 1 to ${payload.hostName} (${payload.ip})…"
+        )
         return true
     }
 
@@ -4276,6 +4287,10 @@ class ZroMainViewModel(
 
     private fun executeRemoteCommandLocally(cmd: DualRemoteCommand, fromRemotePeer: Boolean) {
         val prefix = if (fromRemotePeer) "Remote: " else ""
+        // Per-device settings isolation: remote commands apply strictly in-memory for the active session
+        // and never overwrite this device's saved DataStore preferences.
+        val shouldPersist = !fromRemotePeer
+        val currentAudio = if (fromRemotePeer) ZroStreamCoordinator.currentAudioSettings else settings.value.audio
         when (cmd.action) {
             DualPhoneProtocol.CMD_START_LIVE -> {
                 if (!ZroStreamCoordinator.isSessionActive()) {
@@ -4294,49 +4309,44 @@ class ZroMainViewModel(
                 togglePauseStream()
             }
             DualPhoneProtocol.CMD_MUTE_MIC -> {
-                val cur = settings.value.audio
-                val nextEnabled = if (cmd.stringArg == "EXPLICIT") cmd.boolArg else !cur.micEnabled
-                updateAudioSettings(cur.copy(micEnabled = nextEnabled))
+                val nextEnabled = if (cmd.stringArg == "EXPLICIT") cmd.boolArg else !currentAudio.micEnabled
+                updateAudioSettings(currentAudio.copy(micEnabled = nextEnabled), persist = shouldPersist)
                 showMessage(if (nextEnabled) "${prefix}Microphone LIVE" else "${prefix}Microphone MUTED")
             }
             DualPhoneProtocol.CMD_SET_MIC_VOL -> {
-                val cur = settings.value.audio
                 val nextVol = cmd.floatArg.coerceIn(0f, 1.25f)
-                updateAudioSettings(cur.copy(micVolume = nextVol))
+                updateAudioSettings(currentAudio.copy(micVolume = nextVol), persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_SET_GAME_VOL -> {
-                val cur = settings.value.audio
                 val nextVol = cmd.floatArg.coerceIn(0f, 1.25f)
-                updateAudioSettings(cur.copy(gameVolume = nextVol))
+                updateAudioSettings(currentAudio.copy(gameVolume = nextVol), persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_SET_TEAM_VOL -> {
-                val cur = settings.value.audio
                 val nextVol = cmd.floatArg.coerceIn(0f, 1.25f)
-                updateAudioSettings(cur.copy(teamVolume = nextVol))
+                updateAudioSettings(currentAudio.copy(teamVolume = nextVol), persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_SET_MASTER_VOL -> {
-                val cur = settings.value.audio
                 val nextVol = cmd.floatArg.coerceIn(0f, 1.5f)
-                updateAudioSettings(cur.copy(masterVolume = nextVol))
+                updateAudioSettings(currentAudio.copy(masterVolume = nextVol), persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_SET_TEAM_VOICE_LIVE -> {
-                setTeamVoiceToLive(cmd.boolArg)
+                setTeamVoiceToLive(cmd.boolArg, persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_TOGGLE_MUSIC -> {
-                toggleBackgroundMusic()
+                toggleBackgroundMusic(persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_SET_MUSIC_VOL -> {
-                setMusicVolume(cmd.floatArg)
+                setMusicVolume(cmd.floatArg, persist = shouldPersist)
             }
             DualPhoneProtocol.CMD_SWITCH_SCENE -> {
                 val slot = SceneSlot.fromName(cmd.stringArg)
                 val next = StudioWorkspaceReducer.switchScene(_studioState.value, slot)
-                commitStudioState(next)
+                commitStudioState(next, persist = shouldPersist, recordUndo = shouldPersist)
                 showMessage("${prefix}Scene -> ${next.activeScene.name}")
             }
             DualPhoneProtocol.CMD_TOGGLE_OVERLAYS -> {
                 val nextVis = !_studioState.value.overlaysGlobalVisible
-                commitStudioState(_studioState.value.copy(overlaysGlobalVisible = nextVis))
+                commitStudioState(_studioState.value.copy(overlaysGlobalVisible = nextVis), persist = shouldPersist, recordUndo = shouldPersist)
                 showMessage(if (nextVis) "${prefix}Overlays Visible" else "${prefix}Overlays Hidden")
             }
             DualPhoneProtocol.CMD_SWITCH_CAMERA -> {
@@ -4346,23 +4356,24 @@ class ZroMainViewModel(
                         useFrontCamera = nextFront,
                         cameraSourceMode = if (nextFront) CameraSourceMode.PHONE2_FRONT else CameraSourceMode.PHONE2_REAR
                     ),
+                    persist = shouldPersist,
                     recordUndo = false
                 )
                 showMessage(if (nextFront) "${prefix}Switched to Front Camera" else "${prefix}Switched to Rear Camera")
             }
             DualPhoneProtocol.CMD_TOGGLE_CAMERA -> {
                 val nextEnabled = cmd.boolArg
-                commitStudioState(_studioState.value.copy(cameraEnabled = nextEnabled), recordUndo = false)
+                commitStudioState(_studioState.value.copy(cameraEnabled = nextEnabled), persist = shouldPersist, recordUndo = false)
                 showMessage(if (nextEnabled) "${prefix}Camera ON" else "${prefix}Camera OFF")
             }
             DualPhoneProtocol.CMD_TRIGGER_BRB -> {
                 val next = StudioWorkspaceReducer.triggerBrbPrivacy(_studioState.value)
-                commitStudioState(next)
+                commitStudioState(next, persist = shouldPersist, recordUndo = shouldPersist)
                 showMessage("${prefix}BRB / Privacy Active")
             }
             DualPhoneProtocol.CMD_RESUME_FROM_BRB -> {
                 val next = StudioWorkspaceReducer.resumeFromBrbPrivacy(_studioState.value)
-                commitStudioState(next)
+                commitStudioState(next, persist = shouldPersist, recordUndo = shouldPersist)
                 showMessage("${prefix}Resumed ${next.activeScene.name}")
             }
             DualPhoneProtocol.CMD_SCREENSHOT -> {
@@ -4397,9 +4408,9 @@ class ZroMainViewModel(
 
     // --- AUDIO ROUTING (TEAM VOICE TO LIVE) & CLOSE VOICE FOCUS ---
 
-    fun setTeamVoiceToLive(enabled: Boolean) {
-        val cur = settings.value.audio
-        updateAudioSettings(cur.copy(teamVoiceToLive = enabled, teamVoiceEnabled = enabled))
+    fun setTeamVoiceToLive(enabled: Boolean, persist: Boolean = true) {
+        val cur = if (persist) settings.value.audio else ZroStreamCoordinator.currentAudioSettings
+        updateAudioSettings(cur.copy(teamVoiceToLive = enabled, teamVoiceEnabled = enabled), persist = persist)
         showMessage(
             if (enabled) "Team Unmute — Consented squad voice now mixed into broadcast."
             else "Team Mute — Squad voice muted from stream."

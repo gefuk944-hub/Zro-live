@@ -913,23 +913,32 @@ private fun BroadcastTabContent(
                         shape = RoundedCornerShape(10.dp),
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                         modifier = Modifier
-                            .height(34.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("rename_screen_capture_btn")
                     ) {
                         Icon(Icons.Rounded.Edit, contentDescription = "Rename screen capture", modifier = Modifier.size(14.dp))
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Rename", style = MaterialTheme.typography.labelSmall)
+                        Text("Rename", style = MaterialTheme.typography.labelSmall, maxLines = 1)
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
 
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
                     CaptureMode.entries.forEach { mode ->
                         FilterChip(
                             selected = streamSettings.captureMode == mode,
                             enabled = !isRunning,
                             onClick = { onSelectCaptureMode(mode) },
-                            label = { Text(mode.shortLabel) },
+                            label = {
+                                Text(
+                                    mode.shortLabel,
+                                    maxLines = 1,
+                                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                                )
+                            },
                             modifier = Modifier.testTag("capture_mode_${mode.name.lowercase()}")
                         )
                     }
@@ -953,14 +962,16 @@ private fun BroadcastTabContent(
                         border = BorderStroke(1.dp, ZroCobalt),
                         modifier = Modifier
                             .weight(1f)
-                            .height(48.dp)
+                            .heightIn(min = 48.dp)
                             .testTag("studio_select_game_button")
                     ) {
                         Icon(Icons.Rounded.VideogameAsset, contentDescription = null, tint = ZroCobalt, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (streamTelemetry.captureActive) "Change Game" else "Select Game",
-                            color = Color.White
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                         )
                     }
 
@@ -971,12 +982,17 @@ private fun BroadcastTabContent(
                             border = BorderStroke(1.dp, ZroLiveRed),
                             modifier = Modifier
                                 .weight(1f)
-                                .height(48.dp)
+                                .heightIn(min = 48.dp)
                                 .testTag("studio_stop_capture_button")
                         ) {
                             Icon(Icons.Rounded.Stop, contentDescription = null, tint = ZroLiveRed, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Stop Capture", color = Color(0xFFFCA5A5))
+                            Text(
+                                "Stop Capture",
+                                color = Color(0xFFFCA5A5),
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
                         }
                     }
                 }

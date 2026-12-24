@@ -396,13 +396,13 @@ class DualPhoneEngine {
             ServerSocket().apply {
                 reuseAddress = true
                 receiveBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
-                bind(InetSocketAddress(preferredPort))
+                bind(InetSocketAddress("0.0.0.0", preferredPort))
             }
         } catch (_: Exception) {
             ServerSocket().apply {
                 reuseAddress = true
                 receiveBufferSize = DualMirrorCodecConfig.SOCKET_BUFFER_BYTES
-                bind(InetSocketAddress(0))
+                bind(InetSocketAddress("0.0.0.0", 0))
             }
         }
     }
@@ -788,10 +788,25 @@ class DualPhoneEngine {
         startPhone1CandidateConnectionAttempt(listOf(cleanIp), attempt = 1)
     }
 
+    fun clearPeerWifiNetwork() {
+        peerWifiNetwork = null
+    }
+
     private fun openClientSocket(host: String, port: Int, timeoutMs: Int): Socket {
         val net = peerWifiNetwork
-        val sock = if (net != null && lastConnectMethod != DualConnectionMethod.USB_CABLE) {
-            runCatching { net.socketFactory.createSocket() }.getOrElse { Socket() }
+        val usePeerNetwork = net != null && lastConnectMethod != DualConnectionMethod.USB_CABLE
+        val sock = if (usePeerNetwork) {
+            val raw = Socket()
+            val bound = runCatching {
+                net!!.bindSocket(raw)
+                true
+            }.getOrDefault(false)
+            if (bound) {
+                raw
+            } else {
+                runCatching { raw.close() }
+                runCatching { net!!.socketFactory.createSocket() }.getOrElse { Socket() }
+            }
         } else {
             Socket()
         }

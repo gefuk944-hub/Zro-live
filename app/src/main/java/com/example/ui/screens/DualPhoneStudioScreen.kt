@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -332,7 +333,9 @@ fun DualPhoneStudioScreen(
         val isCompactHeight = maxHeight < 460.dp
         val remotePreviewMaxHeight = if (isCompactHeight) 52.dp else (maxHeight * 0.24f).coerceIn(110.dp, 158.dp)
     Column(
-        modifier = Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .imePadding()
     ) {
         if (onBack != null) {
             ProSubpageTopBar(
@@ -365,7 +368,9 @@ fun DualPhoneStudioScreen(
                         text = "Remote Control",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.SemiBold,
-                        color = Color.White
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     if (!isCompactHeight) {
                         Text(
@@ -1597,8 +1602,8 @@ fun DualPhoneStudioScreen(
                                     OutlinedTextField(
                                         value = manualHostIp,
                                         onValueChange = { manualHostIp = it.trim() },
-                                        label = { Text("Phone 2 IP", maxLines = 1) },
-                                        placeholder = { Text("192.168.49.1", fontSize = 11.sp) },
+                                        label = { Text("Phone 2 IP", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        placeholder = { Text("192.168.49.1", fontSize = 11.sp, maxLines = 1) },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                                         modifier = Modifier
@@ -1610,8 +1615,8 @@ fun DualPhoneStudioScreen(
                                         onValueChange = { input ->
                                             manualHostPort = input.filter { it.isDigit() }.take(5)
                                         },
-                                        label = { Text("Port", maxLines = 1) },
-                                        placeholder = { Text("47920", fontSize = 11.sp) },
+                                        label = { Text("Port", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                        placeholder = { Text("47920", fontSize = 11.sp, maxLines = 1) },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                         modifier = Modifier
@@ -1623,8 +1628,8 @@ fun DualPhoneStudioScreen(
                                 OutlinedTextField(
                                     value = manualPairingToken,
                                     onValueChange = { manualPairingToken = it.trim().uppercase() },
-                                    label = { Text("Secure Pairing Token") },
-                                    placeholder = { Text("e.g. AB12CD34", fontSize = 11.sp) },
+                                    label = { Text("Secure Pairing Token", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    placeholder = { Text("e.g. AB12CD34", fontSize = 11.sp, maxLines = 1) },
                                     singleLine = true,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1651,11 +1656,14 @@ fun DualPhoneStudioScreen(
                                     ),
                                     modifier = Modifier
                                         .fillMaxWidth()
+                                        .heightIn(min = 48.dp)
                                         .testTag("connect_via_manual_address_btn")
                                 ) {
                                     Text(
                                         text = "Connect via Manual Address",
                                         style = MaterialTheme.typography.labelLarge,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                         color = if (manualHostIp.isNotBlank() && manualPairingToken.trim().length >= 4) {
                                             Color.White
                                         } else {
@@ -1852,12 +1860,12 @@ private fun RemoteDeckButton(
                 scaleX = pressScale
                 scaleY = pressScale
             }
-            .height(if (editMode) 82.dp else 64.dp)
+            .heightIn(min = if (editMode) 86.dp else 64.dp)
             .testTag("remote_tile_${tileId.name.lowercase()}")
     ) {
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .fillMaxWidth()
                 .padding(horizontal = 6.dp, vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
@@ -1872,6 +1880,7 @@ private fun RemoteDeckButton(
             Text(
                 text = displayLabel,
                 fontSize = 10.sp,
+                lineHeight = 12.sp,
                 fontFamily = JetBrainsMonoFontFamily,
                 fontWeight = FontWeight.SemiBold,
                 color = Color.White,

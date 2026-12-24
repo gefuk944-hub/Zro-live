@@ -110,28 +110,35 @@ class FloatingOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
         /**
-         * `Hide Floating Icon from Stream` (`FLAG_SECURE`) is strictly restricted to
-         * [CaptureMode.GAME_APP_ONLY] so single-app capture excludes the floating overlay cleanly.
-         * In [CaptureMode.FULL_SCREEN] mode it is automatically disabled to prevent Android
-         * from drawing a black box over the live stream.
+         * Prevents black boxes over the floating icon and panel on Android 10–15+:
+         * - `FLAG_SECURE` causes SurfaceFlinger to paint a solid black rectangle over
+         *   `TYPE_APPLICATION_OVERLAY` windows whenever full-screen capture, self-preview,
+         *   or OEM ROM display capture is active.
+         * - On Android 14+ true single-app capture, the OS already isolates the game task
+         *   and excludes floating overlays natively WITHOUT needing `FLAG_SECURE`.
+         * - Therefore `FLAG_SECURE` is only enabled when [verifiedSingleAppIsolation] is
+         *   explicitly confirmed; otherwise it falls back to leaving the icon visible cleanly
+         *   instead of ever drawing a black box.
          */
         fun resolveEffectiveHideFromStream(
             hideFromStreamRequested: Boolean,
-            captureMode: CaptureMode
-        ): Boolean = hideFromStreamRequested && captureMode == CaptureMode.GAME_APP_ONLY
+            captureMode: CaptureMode,
+            verifiedSingleAppIsolation: Boolean = false
+        ): Boolean = hideFromStreamRequested && captureMode == CaptureMode.GAME_APP_ONLY && verifiedSingleAppIsolation
 
         /**
          * Builds WindowManager flags for the floating `Z` bubble & expanded panel:
          * - Preserves multi-touch gaming safety (`FLAG_NOT_FOCUSABLE`, `FLAG_NOT_TOUCH_MODAL`, `FLAG_LAYOUT_IN_SCREEN`).
-         * - Applies `FLAG_SECURE` only when [hideFromStream] is enabled AND [captureMode] is [CaptureMode.GAME_APP_ONLY].
+         * - Never applies `FLAG_SECURE` unless [verifiedSingleAppIsolation] guarantees zero black box.
          */
         fun computeOverlayWindowFlags(
             hideFromStream: Boolean,
             focusable: Boolean = false,
-            captureMode: CaptureMode = CaptureMode.GAME_APP_ONLY
+            captureMode: CaptureMode = CaptureMode.GAME_APP_ONLY,
+            verifiedSingleAppIsolation: Boolean = false
         ): Int {
             var flags = OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-            if (resolveEffectiveHideFromStream(hideFromStream, captureMode)) {
+            if (resolveEffectiveHideFromStream(hideFromStream, captureMode, verifiedSingleAppIsolation)) {
                 flags = flags or WindowManager.LayoutParams.FLAG_SECURE
             }
             if (focusable) {
@@ -1440,7 +1447,8 @@ class FloatingOverlayService : Service() {
     private fun shouldUseFloatingGlTexture(): Boolean {
         if (!isExpanded || isEdgeHidden || activeTab != PanelTab.PREVIEW) return false
         val tel = ZroStreamCoordinator.telemetry.value
-        return ZroStreamCoordinator.isSessionActive() && tel.activeVideoSource != LiveVideoSource.REMOTE_SECOND_PHONE
+        val hasGlPipeline = ZroStreamCoordinator.isSessionActive() || ZroStreamCoordinator.isCaptureActive()
+        return hasGlPipeline && tel.activeVideoSource != LiveVideoSource.REMOTE_SECOND_PHONE
     }
 
     private fun syncPreviewSurfaceVisibility() {
@@ -1477,8 +1485,7 @@ class FloatingOverlayService : Service() {
             val hasBmp = (iv?.drawable != null)
             previewHintText?.visibility = if (hasBmp) View.GONE else View.VISIBLE
         }
-        val isFullScreen = ZroStreamCoordinator.effectiveCaptureMode() == CaptureMode.FULL_SCREEN
-        antiMirrorBadge?.visibility = if (isExpanded && activeTab == PanelTab.PREVIEW && isFullScreen && (ZroStreamCoordinator.isSessionActive() || ZroStreamCoordinator.isCaptureActive())) {
+        antiMirrorBadge?.visibility = if (isExpanded && activeTab == PanelTab.PREVIEW && (ZroStreamCoordinator.isSessionActive() || ZroStreamCoordinator.isCaptureActive())) {
             View.VISIBLE
         } else {
             View.GONE
@@ -1487,15 +1494,15 @@ class FloatingOverlayService : Service() {
 
     private fun updateLivePreviewBitmap(bmp: Bitmap?) {
         val iv = previewImageView ?: return
-        val isFullScreen = ZroStreamCoordinator.effectiveCaptureMode() == CaptureMode.FULL_SCREEN
-        if (bmp != null && !bmp.isRecycled && (!isFullScreen || !isExpanded)) {
+        val settledAfterCollapse = (SystemClock.elapsedRealtime() - ZroStreamCoordinator.floatingPanelCollapsedAtMs) >= 350L
+        if (bmp != null && !bmp.isRecycled && !isExpanded && settledAfterCollapse) {
             lastCleanPreviewBitmap = bmp
         }
         if (shouldUseFloatingGlTexture()) {
             previewHintText?.visibility = View.GONE
             return
         }
-        val displayBmp = if (isFullScreen && isExpanded) {
+        val displayBmp = if (isExpanded) {
             lastCleanPreviewBitmap?.takeIf { !it.isRecycled } ?: bmp
         } else {
             bmp

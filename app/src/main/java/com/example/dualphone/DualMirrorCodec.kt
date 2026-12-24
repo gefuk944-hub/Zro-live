@@ -45,7 +45,7 @@ object DualMirrorCodecConfig {
     const val MIRROR_KEYFRAME_INTERVAL_SEC = 1
     const val MAX_VIDEO_PACKET_BYTES = 4 * 1024 * 1024
     const val MAX_AUDIO_PACKET_BYTES = 128 * 1024
-    const val SOCKET_BUFFER_BYTES = 256 * 1024
+    const val SOCKET_BUFFER_BYTES = 512 * 1024
 
     fun recommendedMirrorBitrateKbps(isUsbCable: Boolean, requestedKbps: Int = 0): Int {
         return if (isUsbCable) {
@@ -65,7 +65,8 @@ object DualMirrorCodecConfig {
         height: Int,
         fps: Int,
         bitrateKbps: Int,
-        profile: Int = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        profile: Int = MediaCodecInfo.CodecProfileLevel.AVCProfileHigh,
+        bitrateMode: Int = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
     ): MediaFormat {
         val (safeW, safeH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
         val safeFps = ZroStreamingEngine.clampTargetFpsForResolution(safeW, safeH, fps)
@@ -73,8 +74,9 @@ object DualMirrorCodecConfig {
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bps)
-            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
             setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+            setInteger(MediaFormat.KEY_CAPTURE_RATE, safeFps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, MIRROR_KEYFRAME_INTERVAL_SEC)
             setInteger(MediaFormat.KEY_PROFILE, profile)
             if (profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh) {
@@ -192,23 +194,29 @@ object DualMirrorCodecConfig {
             MediaCodecInfo.CodecProfileLevel.AVCProfileMain to "Main",
             MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline to "Baseline"
         )
+        val bitrateModes = listOf(
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR to "CBR",
+            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR to "VBR"
+        )
         val preferredName = selectHardwareAvcEncoderName()
         var lastError: Throwable? = null
         for ((profile, label) in profiles) {
-            val fmt = buildLowLatencyEncoderFormat(width, height, fps, bitrateKbps, profile)
-            val codec = runCatching {
-                val c = if (preferredName != null) {
-                    MediaCodec.createByCodecName(preferredName)
-                } else {
-                    MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            for ((brMode, brLabel) in bitrateModes) {
+                val fmt = buildLowLatencyEncoderFormat(width, height, fps, bitrateKbps, profile, brMode)
+                val codec = runCatching {
+                    val c = if (preferredName != null) {
+                        MediaCodec.createByCodecName(preferredName)
+                    } else {
+                        MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                    }
+                    c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    c
+                }.onFailure { err ->
+                    lastError = err
+                }.getOrNull()
+                if (codec != null) {
+                    return codec to "${preferredName ?: "H.264"} ($label $brLabel)"
                 }
-                c.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                c
-            }.onFailure { err ->
-                lastError = err
-            }.getOrNull()
-            if (codec != null) {
-                return codec to "${preferredName ?: "H.264"} ($label)"
             }
         }
         // Final generic fallback without explicit profile constraint
@@ -353,10 +361,15 @@ class DualMirrorH264Decoder(
                         val inIdx = dec.dequeueInputBuffer(8_000L)
                         if (inIdx >= 0) {
                             val inBuf = dec.getInputBuffer(inIdx)
-                            inBuf?.clear()
-                            inBuf?.put(frame.data)
-                            val flags = if (frame.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                            dec.queueInputBuffer(inIdx, 0, frame.data.size, frame.ptsUs, flags)
+                            if (inBuf != null && inBuf.capacity() >= frame.data.size) {
+                                inBuf.clear()
+                                inBuf.put(frame.data)
+                                val flags = if (frame.isKeyFrame) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                dec.queueInputBuffer(inIdx, 0, frame.data.size, frame.ptsUs, flags)
+                            } else {
+                                dec.queueInputBuffer(inIdx, 0, 0, frame.ptsUs, 0)
+                                frameQueue.droppedCount.incrementAndGet()
+                            }
                         } else {
                             // Input buffers full -> drop & request fresh IDR if stalled
                             frameQueue.droppedCount.incrementAndGet()

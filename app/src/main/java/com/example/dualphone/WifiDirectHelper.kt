@@ -171,11 +171,28 @@ class WifiDirectHelper(private val appContext: Context) {
                         val ssid = group.networkName.orEmpty()
                         val pwd = group.passphrase.orEmpty()
                         tryDeliver(resolvedIp, ssid, pwd)
-                    } else if (fallbackReason != null && allowHotspotFallback) {
+                    } else if (fallbackReason == null) {
+                        // Some OEM ROMs populate group info slightly after createGroup.onSuccess()
+                        mainHandler.postDelayed({
+                            runCatching {
+                                mgr.requestConnectionInfo(ch) { retryInfo ->
+                                    val retryOwnerIp = retryInfo?.groupOwnerAddress?.hostAddress.orEmpty()
+                                    if (retryOwnerIp.isNotBlank()) {
+                                        resolvedIp = retryOwnerIp
+                                    }
+                                    mgr.requestGroupInfo(ch) { retryGroup ->
+                                        val rSsid = retryGroup?.networkName.orEmpty()
+                                        val rPwd = retryGroup?.passphrase.orEmpty()
+                                        tryDeliver(resolvedIp, rSsid, rPwd)
+                                    }
+                                }
+                            }.onFailure {
+                                tryDeliver(resolvedIp, "", "")
+                            }
+                        }, 400L)
+                    } else if (allowHotspotFallback) {
                         // P2P group failed -> fall back cleanly to LocalOnlyHotspot!
                         startLocalOnlyHotspotFallback(onGroupReady)
-                    } else if (fallbackReason == null) {
-                        tryDeliver(resolvedIp, "", "")
                     } else {
                         val msg = when (fallbackReason) {
                             WifiP2pManager.P2P_UNSUPPORTED -> "Wi-Fi Direct unsupported on this device."
@@ -223,19 +240,27 @@ class WifiDirectHelper(private val appContext: Context) {
                         @Suppress("DEPRECATION")
                         reservation?.wifiConfiguration?.preSharedKey.orEmpty().trim('"')
                     }
-                    val ip = discoverHotspotIp().ifBlank { "192.168.43.1" }
-                    _state.update {
-                        it.copy(
-                            groupActive = true,
-                            groupOwnerAddress = ip,
-                            networkName = ssid,
-                            passphrase = pwd,
-                            mode = DualPhoneProtocol.MODE_HOTSPOT,
-                            isHotspotFallback = true,
-                            statusText = if (ssid.isNotBlank()) "Hotspot ready: $ssid ($ip)" else "Local Hotspot ready ($ip)"
-                        )
+                    fun deliverHotspotReady(attempt: Int) {
+                        val discovered = discoverHotspotIp()
+                        if (discovered.isNotBlank() || attempt >= 3) {
+                            val ip = discovered.ifBlank { "192.168.43.1" }
+                            _state.update {
+                                it.copy(
+                                    groupActive = true,
+                                    groupOwnerAddress = ip,
+                                    networkName = ssid,
+                                    passphrase = pwd,
+                                    mode = DualPhoneProtocol.MODE_HOTSPOT,
+                                    isHotspotFallback = true,
+                                    statusText = if (ssid.isNotBlank()) "Hotspot ready: $ssid ($ip)" else "Local Hotspot ready ($ip)"
+                                )
+                            }
+                            onGroupReady(ip, ssid, pwd, DualPhoneProtocol.MODE_HOTSPOT)
+                        } else {
+                            mainHandler.postDelayed({ deliverHotspotReady(attempt + 1) }, 250L)
+                        }
                     }
-                    onGroupReady(ip, ssid, pwd, DualPhoneProtocol.MODE_HOTSPOT)
+                    deliverHotspotReady(0)
                 }
 
                 override fun onFailed(reason: Int) {
@@ -321,6 +346,7 @@ class WifiDirectHelper(private val appContext: Context) {
                 override fun onLost(network: Network) {
                     if (boundPeerNetwork == network) {
                         boundPeerNetwork = null
+                        DualPhoneEngine.shared.clearPeerWifiNetwork()
                         _state.update {
                             it.copy(
                                 isClientConnected = false,
@@ -455,6 +481,34 @@ class WifiDirectHelper(private val appContext: Context) {
                     Manifest.permission.ACCESS_FINE_LOCATION
                 ) == PackageManager.PERMISSION_GRANTED
             }
+        }
+
+        /**
+         * Returns true if this phone already holds an active IPv4 address sharing the exact same
+         * /24 subnet prefix as [targetIp] (e.g., both on 192.168.1.x or 192.168.43.x), allowing
+         * immediate direct LAN TCP/UDP pairing without forcing WifiNetworkSpecifier.
+         */
+        fun isSameLocalSubnet(targetIp: String): Boolean {
+            val clean = targetIp.trim()
+            val parts = clean.split('.')
+            if (parts.size != 4 || parts.any { it.toIntOrNull() !in 0..255 }) return false
+            val targetPrefix = "${parts[0]}.${parts[1]}.${parts[2]}."
+            // Never bypass WifiNetworkSpecifier for Wi-Fi Direct group owner subnet unless already assigned locally
+            return runCatching {
+                val interfaces = NetworkInterface.getNetworkInterfaces() ?: return false
+                for (ni in interfaces) {
+                    if (!ni.isUp || ni.isLoopback) continue
+                    for (addr in ni.inetAddresses) {
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val localIp = addr.hostAddress.orEmpty()
+                            if (localIp.startsWith(targetPrefix) && localIp != clean) {
+                                return true
+                            }
+                        }
+                    }
+                }
+                false
+            }.getOrDefault(false)
         }
     }
 }

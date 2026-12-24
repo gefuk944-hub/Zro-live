@@ -1350,11 +1350,24 @@ class ZroLiveUpgradeVerificationTest {
         assertFalse("Duplicate localCaptureVirtualDisplay must not exist", svcSrc.contains("localCaptureVirtualDisplay"))
         assertFalse("Duplicate mirrorVirtualDisplay must not exist", svcSrc.contains("mirrorVirtualDisplay"))
         assertTrue("Service must track projectionStopped state", svcSrc.contains("projectionStopped"))
-        assertTrue("Service must keep GL preview/drain running when congested", svcSrc.contains("submitToEncoder = !congested"))
+        assertTrue("Service must keep GL preview/drain running when congested or offline", svcSrc.contains("submitNow = liveNow && !congested && compositor.hasEncoderSurface") && svcSrc.contains("submitToEncoder = submitNow"))
 
         val glSrc = File(srcRoot, "streaming/GlLiveStreamCompositor.kt").readText()
         assertTrue("Compositor must unify rendering via renderSceneContent", glSrc.contains("private fun renderSceneContent("))
         assertTrue("Compositor must expose oesFramesReceived counter", glSrc.contains("val oesFramesReceived: Long"))
+        assertTrue("Compositor must support hot encoder attach for Test+Live unification", glSrc.contains("fun attachEncoderSurface(") && glSrc.contains("val hasEncoderSurface: Boolean"))
+
+        val manifestCandidates = listOf(File("src/main/AndroidManifest.xml"), File("app/src/main/AndroidManifest.xml"))
+        val manifestFile = manifestCandidates.firstOrNull { it.exists() }
+        if (manifestFile != null) {
+            val manifestSrc = manifestFile.readText()
+            assertTrue("Manifest must declare CHANGE_NETWORK_STATE for P2P routing", manifestSrc.contains("android.permission.CHANGE_NETWORK_STATE"))
+        }
+
+        val dualEngineSrc = File(srcRoot, "dualphone/DualPhoneEngine.kt").readText()
+        assertTrue("DualPhoneEngine must bind listener explicitly to 0.0.0.0", dualEngineSrc.contains("InetSocketAddress(\"0.0.0.0\", preferredPort)"))
+        assertTrue("DualPhoneEngine must bind client socket via Network.bindSocket", dualEngineSrc.contains(".bindSocket("))
+        assertEquals(512 * 1024, com.example.dualphone.DualMirrorCodecConfig.SOCKET_BUFFER_BYTES)
 
         val settingsSrc = File(srcRoot, "ui/screens/SettingsScreen.kt").readText()
         assertFalse("Web Client ID UI card must be removed from Settings -> Streaming", settingsSrc.contains("settings_streaming_oauth_client"))
@@ -1605,10 +1618,11 @@ class ZroLiveUpgradeVerificationTest {
         val flagNotFocusable = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         val flagNotTouchModal = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
 
-        val hiddenNonFocus = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = true, focusable = false)
-        assertTrue((hiddenNonFocus and flagSecure) != 0)
-        assertTrue((hiddenNonFocus and flagNotFocusable) != 0)
-        assertTrue((hiddenNonFocus and flagNotTouchModal) != 0)
+        // Unverified isolation MUST never apply FLAG_SECURE (prevents black boxes on OEM ROMs & self-preview)
+        val hiddenDefault = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = true, focusable = false)
+        assertEquals(0, hiddenDefault and flagSecure)
+        assertTrue((hiddenDefault and flagNotFocusable) != 0)
+        assertTrue((hiddenDefault and flagNotTouchModal) != 0)
 
         val visibleFocus = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = false, focusable = true)
         assertEquals(0, visibleFocus and flagSecure)
@@ -1619,30 +1633,41 @@ class ZroLiveUpgradeVerificationTest {
         assertFalse(
             FloatingOverlayService.resolveEffectiveHideFromStream(
                 hideFromStreamRequested = true,
-                captureMode = com.example.data.model.CaptureMode.FULL_SCREEN
+                captureMode = com.example.data.model.CaptureMode.FULL_SCREEN,
+                verifiedSingleAppIsolation = true
             )
         )
         val fullScreenFlags = FloatingOverlayService.computeOverlayWindowFlags(
             hideFromStream = true,
             focusable = false,
-            captureMode = com.example.data.model.CaptureMode.FULL_SCREEN
+            captureMode = com.example.data.model.CaptureMode.FULL_SCREEN,
+            verifiedSingleAppIsolation = true
         )
         assertEquals(0, fullScreenFlags and flagSecure)
         assertTrue((fullScreenFlags and flagNotFocusable) != 0)
 
-        // Game Only mode keeps FLAG_SECURE active when requested
+        // Game Only mode only applies FLAG_SECURE when single-app isolation is explicitly verified
+        assertFalse(
+            FloatingOverlayService.resolveEffectiveHideFromStream(
+                hideFromStreamRequested = true,
+                captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY,
+                verifiedSingleAppIsolation = false
+            )
+        )
         assertTrue(
             FloatingOverlayService.resolveEffectiveHideFromStream(
                 hideFromStreamRequested = true,
-                captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY
+                captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY,
+                verifiedSingleAppIsolation = true
             )
         )
-        val gameOnlyFlags = FloatingOverlayService.computeOverlayWindowFlags(
+        val verifiedGameOnlyFlags = FloatingOverlayService.computeOverlayWindowFlags(
             hideFromStream = true,
             focusable = false,
-            captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY
+            captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY,
+            verifiedSingleAppIsolation = true
         )
-        assertTrue((gameOnlyFlags and flagSecure) != 0)
+        assertTrue((verifiedGameOnlyFlags and flagSecure) != 0)
     }
 
     @Test

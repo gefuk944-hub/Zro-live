@@ -244,8 +244,15 @@ object ZroStreamCoordinator {
         }
     }
 
+    @Volatile
+    var floatingPanelCollapsedAtMs: Long = 0L
+
     fun setFloatingPanelExpanded(expanded: Boolean) {
+        val wasExpanded = _floatingPanelExpanded.value
         _floatingPanelExpanded.value = expanded
+        if (wasExpanded && !expanded) {
+            floatingPanelCollapsedAtMs = android.os.SystemClock.elapsedRealtime()
+        }
     }
 
     fun effectiveCaptureMode(): CaptureMode {

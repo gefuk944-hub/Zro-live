@@ -463,6 +463,7 @@ class RtmpPublisher {
     private val videoFramesConfirmedCounter = AtomicLong(0L)
     private val audioFramesConfirmedCounter = AtomicLong(0L)
     private val sendLock = Any()
+    private val enqueueLock = Any()
 
     private var serverChunkSize = DEFAULT_SERVER_CHUNK_SIZE
     private var publishedStreamId = 1
@@ -500,6 +501,7 @@ class RtmpPublisher {
     private val reusableVideoNalus = ArrayList<NalSlice>(8)
     private val reusableStartPos = IntArray(16)
     private val reusableStartLen = IntArray(16)
+    @Volatile
     private var congestedUntilNextKey = false
 
     // Bounded ByteArray pool (leaf lock: never acquires sendQueue or sendLock) for zero per-frame allocs
@@ -897,7 +899,7 @@ class RtmpPublisher {
      */
     fun sendVideoFrame(nalData: ByteArray, nalLength: Int, isKeyFrame: Boolean, timestampMs: Int): Boolean {
         if (!connected.get() || nalLength <= 0) return false
-        synchronized(sendLock) {
+        synchronized(enqueueLock) {
             splitAnnexBNalusInto(nalData, nalLength, reusableAllNalus, reusableStartPos, reusableStartLen)
             if (reusableAllNalus.isEmpty()) return false
 
@@ -1022,7 +1024,7 @@ class RtmpPublisher {
 
     fun sendAudioFrame(aacData: ByteArray, aacLength: Int, timestampMs: Int): Boolean {
         if (!connected.get() || aacLength <= 0) return false
-        synchronized(sendLock) {
+        synchronized(enqueueLock) {
             if (!aacHeaderSent) return false
             // Strip 7-byte ADTS header if hardware encoder prepended one (sync word 0xFFF)
             val adtsOffset = if (

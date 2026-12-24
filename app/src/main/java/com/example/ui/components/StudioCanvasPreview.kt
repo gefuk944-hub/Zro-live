@@ -244,9 +244,11 @@ fun StudioCanvasPreview(
 
                 val isPhone2Preview = dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
                 val isDualConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
-                val isAutoSoloLocal = liveStreamTelemetry.activeVideoSource == LiveVideoSource.LOCAL_FULL_SCREEN && liveStreamTelemetry.state.isActive
+                val isCaptureOrLive = liveStreamTelemetry.state.isActive ||
+                    (liveStreamTelemetry.captureActive && ZroStreamCoordinator.isCaptureActive())
+                val isAutoSoloLocal = liveStreamTelemetry.activeVideoSource == LiveVideoSource.LOCAL_FULL_SCREEN && isCaptureOrLive
                 val showUnifiedGlCompositedPreview = !interactive &&
-                    liveStreamTelemetry.state.isActive &&
+                    isCaptureOrLive &&
                     (!isPhone2Preview || (!isDualConnected && isAutoSoloLocal)) &&
                     mirroredFrame == null &&
                     !workspace.brbActive &&
@@ -981,7 +983,7 @@ private fun LayerContentVisual(
     val mediaContentScale = if (layer.scaleMode == LayerScaleMode.FIT) {
         ContentScale.Fit
     } else {
-        ContentScale.FillBounds
+        ContentScale.Crop
     }
 
     when (layer.type) {
@@ -999,10 +1001,11 @@ private fun LayerContentVisual(
                 val liveLocalCapturedFrame by ZroStreamCoordinator.localCapturedFrame.collectAsStateWithLifecycle()
                 val effectiveMirrored = mirroredFrame ?: liveMirroredFrame
                 val effectiveLocal = localCapturedFrame ?: liveLocalCapturedFrame
-                val isLiveStreamingNow = liveTelemetry.state.isActive
+                val isLiveStreamingNow = liveTelemetry.state.isActive ||
+                    (liveTelemetry.captureActive && ZroStreamCoordinator.isCaptureActive())
                 // Real gameplay frame priority:
                 // 1) Connected 2nd Phone mirrored feed
-                // 2) Active zero-copy OpenGL ES live capture TextureView (immediate on Go Live, 30fps throttled, zero Bitmap churn)
+                // 2) Active zero-copy OpenGL ES live capture TextureView (immediate in Test Mode & Live Mode, zero Bitmap churn)
                 // 3) Pre-stream MediaProjection Bitmap preview (or fallback)
                 val activeGameplayBitmap: Bitmap? = when {
                     isPhone2 && isConnected -> effectiveMirrored
