@@ -1447,10 +1447,30 @@ fun DualPhoneStudioScreen(
                             // Zero-copy live hardware Surface preview when Phone 1 is connected & idle (not yet composited on stream)
                             if (connected && !isActiveStream) {
                                 Spacer(modifier = Modifier.height(12.dp))
-                                SectionHeader(
-                                    title = "Zero-Copy H.264 Mirror Preview",
-                                    subtitle = "${dualTelemetry.mirroredResolution} • ${dualTelemetry.mirroredFps} FPS • ${dualTelemetry.latencyMs} ms"
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Box(modifier = Modifier.weight(1f)) {
+                                        SectionHeader(
+                                            title = "Zero-Copy H.264 Mirror Preview",
+                                            subtitle = "${dualTelemetry.mirroredResolution} • ${dualTelemetry.mirroredFps} FPS • ${dualTelemetry.latencyMs} ms"
+                                        )
+                                    }
+                                    FilterChip(
+                                        selected = dualTelemetry.mirrorFillMode,
+                                        onClick = { DualPhoneEngine.shared.setMirrorFillMode(!dualTelemetry.mirrorFillMode) },
+                                        label = {
+                                            Text(
+                                                text = if (dualTelemetry.mirrorFillMode) "Fill" else "Fit",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1
+                                            )
+                                        },
+                                        modifier = Modifier.testTag("mirror_scale_mode_chip")
+                                    )
+                                }
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Box(
                                     modifier = Modifier
@@ -1460,7 +1480,13 @@ fun DualPhoneStudioScreen(
                                         .background(Color(0xFF0A0E17))
                                         .border(1.dp, ZroEmerald.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
                                 ) {
-                                    ZeroCopyMirrorSurfacePreview(modifier = Modifier.fillMaxSize())
+                                    ZeroCopyMirrorSurfacePreview(
+                                        videoWidth = dualTelemetry.mirroredWidth,
+                                        videoHeight = dualTelemetry.mirroredHeight,
+                                        rotationDeg = dualTelemetry.mirroredRotation,
+                                        fillCrop = dualTelemetry.mirrorFillMode,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
                                     if (dualTelemetry.lastFrameEpochMs == 0L) {
                                         Box(
                                             modifier = Modifier
@@ -2073,13 +2099,32 @@ private fun UsbCableStepGuideCard(
 }
 
 @Composable
-private fun ZeroCopyMirrorSurfacePreview(modifier: Modifier = Modifier) {
+private fun ZeroCopyMirrorSurfacePreview(
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
+    rotationDeg: Int = 0,
+    fillCrop: Boolean = false,
+    modifier: Modifier = Modifier
+) {
     var activeSurface by remember { mutableStateOf<Surface?>(null) }
+
+    fun applyTransform(tv: TextureView) {
+        if (tv.width <= 0 || tv.height <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+        val matrix = com.example.dualphone.DualMirrorCodecConfig.computeTextureViewTransformMatrix(
+            viewW = tv.width,
+            viewH = tv.height,
+            videoW = videoWidth,
+            videoH = videoHeight,
+            rotationDeg = rotationDeg,
+            fillCrop = fillCrop
+        )
+        runCatching { tv.setTransform(matrix) }
+    }
 
     DisposableEffect(Unit) {
         onDispose {
             DualPhoneEngine.shared.setPreviewDecoderSurface(null)
-            activeSurface?.release()
+            runCatching { activeSurface?.release() }
             activeSurface = null
         }
     }
@@ -2095,21 +2140,24 @@ private fun ZeroCopyMirrorSurfacePreview(modifier: Modifier = Modifier) {
                         width: Int,
                         height: Int
                     ) {
-                        activeSurface?.release()
-                        val surface = Surface(surfaceTexture)
+                        runCatching { activeSurface?.release() }
+                        val surface = runCatching { Surface(surfaceTexture) }.getOrNull()?.takeIf { it.isValid }
                         activeSurface = surface
                         DualPhoneEngine.shared.setPreviewDecoderSurface(surface)
+                        applyTransform(this@apply)
                     }
 
                     override fun onSurfaceTextureSizeChanged(
                         surfaceTexture: SurfaceTexture,
                         width: Int,
                         height: Int
-                    ) = Unit
+                    ) {
+                        applyTransform(this@apply)
+                    }
 
                     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
                         DualPhoneEngine.shared.setPreviewDecoderSurface(null)
-                        activeSurface?.release()
+                        runCatching { activeSurface?.release() }
                         activeSurface = null
                         return true
                     }
@@ -2118,6 +2166,7 @@ private fun ZeroCopyMirrorSurfacePreview(modifier: Modifier = Modifier) {
                 }
             }
         },
+        update = { tv -> applyTransform(tv) },
         modifier = modifier.testTag("zero_copy_mirror_surface_preview")
     )
 }

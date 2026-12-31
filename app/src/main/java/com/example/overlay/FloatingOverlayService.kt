@@ -55,9 +55,13 @@ import com.example.data.model.OverlayIconShape
 import com.example.data.model.StreamLifecycleState
 import com.example.data.model.YouTubeChatMessage
 import com.example.dualphone.DualPhoneEngine
+import com.example.dualphone.DualPhoneProtocol
+import com.example.dualphone.DualRemoteCommand
 import com.example.streaming.StreamNotificationManager
 import com.example.streaming.StreamStateManager
 import com.example.streaming.ZroStreamCoordinator
+import com.example.studio.DualLinkState
+import com.example.studio.DualPhoneRole
 import com.example.studio.SceneSlot
 import com.example.studio.StudioWorkspaceReducer
 import com.example.telemetry.DeviceTelemetryMonitor
@@ -110,37 +114,14 @@ class FloatingOverlayService : Service() {
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
         /**
-         * Prevents black boxes over the floating icon and panel on Android 10–15+:
-         * - `FLAG_SECURE` causes SurfaceFlinger to paint a solid black rectangle over
-         *   `TYPE_APPLICATION_OVERLAY` windows whenever full-screen capture, self-preview,
-         *   or OEM ROM display capture is active.
-         * - On Android 14+ true single-app capture, the OS already isolates the game task
-         *   and excludes floating overlays natively WITHOUT needing `FLAG_SECURE`.
-         * - Therefore `FLAG_SECURE` is only enabled when [verifiedSingleAppIsolation] is
-         *   explicitly confirmed; otherwise it falls back to leaving the icon visible cleanly
-         *   instead of ever drawing a black box.
-         */
-        fun resolveEffectiveHideFromStream(
-            hideFromStreamRequested: Boolean,
-            captureMode: CaptureMode,
-            verifiedSingleAppIsolation: Boolean = false
-        ): Boolean = hideFromStreamRequested && captureMode == CaptureMode.GAME_APP_ONLY && verifiedSingleAppIsolation
-
-        /**
          * Builds WindowManager flags for the floating `Z` bubble & expanded panel:
          * - Preserves multi-touch gaming safety (`FLAG_NOT_FOCUSABLE`, `FLAG_NOT_TOUCH_MODAL`, `FLAG_LAYOUT_IN_SCREEN`).
-         * - Never applies `FLAG_SECURE` unless [verifiedSingleAppIsolation] guarantees zero black box.
+         * - Never applies `FLAG_SECURE`, preventing solid black rectangles over the floating icon or panel.
          */
         fun computeOverlayWindowFlags(
-            hideFromStream: Boolean,
-            focusable: Boolean = false,
-            captureMode: CaptureMode = CaptureMode.GAME_APP_ONLY,
-            verifiedSingleAppIsolation: Boolean = false
+            focusable: Boolean = false
         ): Int {
             var flags = OVERLAY_WINDOW_FLAGS or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
-            if (resolveEffectiveHideFromStream(hideFromStream, captureMode, verifiedSingleAppIsolation)) {
-                flags = flags or WindowManager.LayoutParams.FLAG_SECURE
-            }
             if (focusable) {
                 flags = flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE.inv()
             }
@@ -1056,6 +1037,10 @@ class FloatingOverlayService : Service() {
         }
         val micBtn = createCompactTile("Mic ON", "#14171D") {
             ZroStreamCoordinator.emitAudioQuickAction(ZroStreamCoordinator.AudioQuickAction.TOGGLE_MIC)
+            val dual = DualPhoneEngine.shared.telemetry.value
+            if (dual.role == DualPhoneRole.PHONE1_GAMEPLAY && dual.linkState == DualLinkState.CONNECTED) {
+                DualPhoneEngine.shared.sendRemoteCommand(DualRemoteCommand(DualPhoneProtocol.CMD_MUTE_MIC))
+            }
             refreshControlsText()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4) }
@@ -1064,8 +1049,16 @@ class FloatingOverlayService : Service() {
 
         val streamBtn = createCompactTile("Start Live", "#2563EB") {
             val state = ZroStreamCoordinator.telemetry.value.state
+            val dual = DualPhoneEngine.shared.telemetry.value
+            val isPairedPhone1 = dual.role == DualPhoneRole.PHONE1_GAMEPLAY && dual.linkState == DualLinkState.CONNECTED
             if (state.isActive) {
+                if (isPairedPhone1) {
+                    DualPhoneEngine.shared.sendRemoteCommand(DualRemoteCommand(DualPhoneProtocol.CMD_END_LIVE))
+                }
                 ZroStreamCoordinator.stopLiveStream(this)
+            } else if (isPairedPhone1) {
+                // Lightweight runtime command to Phone 2 Studio; never pulls Phone 2 assets/settings onto Phone 1
+                DualPhoneEngine.shared.sendRemoteCommand(DualRemoteCommand(DualPhoneProtocol.CMD_START_LIVE))
             } else {
                 ZroStreamCoordinator.requestStartLiveFromOverlay()
                 openAppDestination(ZroStreamCoordinator.DeepLinkTarget.LIVE_CONTROLS)
@@ -1097,11 +1090,7 @@ class FloatingOverlayService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             typeFlag,
-            computeOverlayWindowFlags(
-                hideFromStream = overlaySettings.hideFloatingFromStream,
-                focusable = false,
-                captureMode = ZroStreamCoordinator.effectiveCaptureMode()
-            ),
+            computeOverlayWindowFlags(focusable = false),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = grav
@@ -1546,11 +1535,7 @@ class FloatingOverlayService : Service() {
         val wm = windowManager ?: return
         val root = rootContainer ?: return
         val lp = layoutParams ?: return
-        val desiredFlags = computeOverlayWindowFlags(
-            hideFromStream = ZroStreamCoordinator.currentOverlaySettings.hideFloatingFromStream,
-            focusable = focusable,
-            captureMode = ZroStreamCoordinator.effectiveCaptureMode()
-        )
+        val desiredFlags = computeOverlayWindowFlags(focusable = focusable)
         if (lp.flags != desiredFlags) {
             lp.flags = desiredFlags
             runCatching { wm.updateViewLayout(root, lp) }
@@ -1771,10 +1756,18 @@ class FloatingOverlayService : Service() {
         marginEndDp: Int = 0
     ): TextView {
         val tv = createCompactTile(label, "#14171D") {
-            // Update active studio workspace immediately AND notify ForegroundService GL compositor
-            val nextWs = StudioWorkspaceReducer.switchScene(ZroStreamCoordinator.activeStudioWorkspace.value, slot)
-            ZroStreamCoordinator.updateStudioWorkspace(nextWs)
-            ZroStreamCoordinator.requestSwitchScene(this, slot)
+            val dual = DualPhoneEngine.shared.telemetry.value
+            if (dual.role == DualPhoneRole.PHONE1_GAMEPLAY && dual.linkState == DualLinkState.CONNECTED) {
+                // Dispatch lightweight runtime scene switch to Phone 2 Studio without syncing Phone 2 assets/settings
+                DualPhoneEngine.shared.sendRemoteCommand(
+                    DualRemoteCommand(DualPhoneProtocol.CMD_SWITCH_SCENE, stringArg = slot.name)
+                )
+            } else {
+                // Update active studio workspace immediately AND notify ForegroundService GL compositor
+                val nextWs = StudioWorkspaceReducer.switchScene(ZroStreamCoordinator.activeStudioWorkspace.value, slot)
+                ZroStreamCoordinator.updateStudioWorkspace(nextWs)
+                ZroStreamCoordinator.requestSwitchScene(this, slot)
+            }
             refreshControlsText()
         }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -2020,11 +2013,7 @@ class FloatingOverlayService : Service() {
         if (lp != null && wm != null) {
             var needsUpdate = false
             val isCurrentlyFocusable = (lp.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE) == 0
-            val desiredFlags = computeOverlayWindowFlags(
-                hideFromStream = cfg.hideFloatingFromStream,
-                focusable = isCurrentlyFocusable,
-                captureMode = ZroStreamCoordinator.effectiveCaptureMode()
-            )
+            val desiredFlags = computeOverlayWindowFlags(focusable = isCurrentlyFocusable)
             if (lp.flags != desiredFlags) {
                 lp.flags = desiredFlags
                 needsUpdate = true

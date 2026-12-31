@@ -103,7 +103,8 @@ object DualMirrorCodecConfig {
         width: Int,
         height: Int,
         sps: ByteArray,
-        pps: ByteArray
+        pps: ByteArray,
+        includeOperatingRate: Boolean = true
     ): MediaFormat {
         val (safeW, safeH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
         return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, safeW, safeH).apply {
@@ -111,12 +112,80 @@ object DualMirrorCodecConfig {
             setByteBuffer("csd-1", ByteBuffer.wrap(pps))
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 setInteger(MediaFormat.KEY_PRIORITY, 0)
+                if (includeOperatingRate) {
+                    setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+                }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 setInteger(MediaFormat.KEY_LATENCY, 0)
             }
         }
+    }
+
+    /**
+     * Computes a [android.graphics.Matrix] mapping decoded mirrored video ([videoW]x[videoH] with
+     * [rotationDeg]) onto a [viewW]x[viewH] `TextureView` using either aspect-fit (`FIT_CENTER`,
+     * [fillCrop] = false) or fill/crop (`CENTER_CROP`, [fillCrop] = true) with zero stretching.
+     */
+    fun computeTextureViewTransformMatrix(
+        viewW: Int,
+        viewH: Int,
+        videoW: Int,
+        videoH: Int,
+        rotationDeg: Int = 0,
+        fillCrop: Boolean = false
+    ): android.graphics.Matrix {
+        val matrix = android.graphics.Matrix()
+        if (viewW <= 0 || viewH <= 0 || videoW <= 0 || videoH <= 0) return matrix
+        val normRot = ((rotationDeg % 360) + 360) % 360
+        val rotated = normRot == 90 || normRot == 270
+        val effVideoW = if (rotated) videoH.toFloat() else videoW.toFloat()
+        val effVideoH = if (rotated) videoW.toFloat() else videoH.toFloat()
+        val viewAspect = viewW.toFloat() / viewH.toFloat()
+        val videoAspect = effVideoW / effVideoH
+        val scaleX: Float
+        val scaleY: Float
+        if (fillCrop) {
+            if (videoAspect > viewAspect) {
+                scaleX = videoAspect / viewAspect
+                scaleY = 1f
+            } else {
+                scaleX = 1f
+                scaleY = viewAspect / videoAspect
+            }
+        } else {
+            if (videoAspect > viewAspect) {
+                scaleX = 1f
+                scaleY = viewAspect / videoAspect
+            } else {
+                scaleX = videoAspect / viewAspect
+                scaleY = 1f
+            }
+        }
+        val cx = viewW * 0.5f
+        val cy = viewH * 0.5f
+        if (normRot != 0) {
+            matrix.postRotate(normRot.toFloat(), cx, cy)
+        }
+        matrix.postScale(scaleX, scaleY, cx, cy)
+        return matrix
+    }
+
+    /** Extracts displayable (width, height, rotation) respecting MediaFormat crop rect and KEY_ROTATION. */
+    fun extractEffectiveVideoGeometry(fmt: MediaFormat): Triple<Int, Int, Int> {
+        val rawW = runCatching { fmt.getInteger(MediaFormat.KEY_WIDTH) }.getOrDefault(0)
+        val rawH = runCatching { fmt.getInteger(MediaFormat.KEY_HEIGHT) }.getOrDefault(0)
+        val cropW = if (fmt.containsKey("crop-left") && fmt.containsKey("crop-right")) {
+            runCatching { fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1 }.getOrDefault(rawW)
+        } else rawW
+        val cropH = if (fmt.containsKey("crop-top") && fmt.containsKey("crop-bottom")) {
+            runCatching { fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1 }.getOrDefault(rawH)
+        } else rawH
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && fmt.containsKey(MediaFormat.KEY_ROTATION)) {
+            runCatching { fmt.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
+        } else 0
+        return Triple(cropW.coerceAtLeast(rawW).coerceAtLeast(0), cropH.coerceAtLeast(rawH).coerceAtLeast(0), rot)
     }
 
     fun selectHardwareAvcEncoderName(): String? {
@@ -283,7 +352,7 @@ class DropOldestFrameQueue<T>(
  * Hardware H.264 Surface Decoder (ZERO CPU Bitmap copies) for Phone 2 Studio Preview & GL Compositor.
  */
 class DualMirrorH264Decoder(
-    private val onDecodedSizeChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
+    private val onDecodedSizeChanged: (width: Int, height: Int, rotationDeg: Int) -> Unit = { _, _, _ -> },
     private val onRequestKeyframe: () -> Unit = {}
 ) {
     companion object {
@@ -291,7 +360,7 @@ class DualMirrorH264Decoder(
     }
 
     private val running = AtomicBoolean(false)
-    private val frameQueue = DropOldestFrameQueue<EncodedVideoPacket>(maxQueuedFrames = 3)
+    private val frameQueue = DropOldestFrameQueue<EncodedVideoPacket>(maxQueuedFrames = 2)
     private var workerThread: Thread? = null
 
     @Volatile private var targetSurface: Surface? = null
@@ -307,13 +376,27 @@ class DualMirrorH264Decoder(
 
     fun setOutputSurface(surface: Surface?) {
         val valid = surface?.takeIf { it.isValid }
-        if (targetSurface !== valid) {
-            targetSurface = valid
-            surfaceDirty.set(true)
-            waitingForKeyFrame = true
-            if (valid != null && lastSps != null && lastPps != null) {
-                onRequestKeyframe()
+        if (targetSurface === valid) return
+        targetSurface = valid
+        if (valid == null) {
+            // Keep warm decoder alive briefly if surface detaches during layout/tab churn
+            return
+        }
+        val activeCodec = codec
+        if (activeCodec != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val swappedInPlace = runCatching {
+                activeCodec.setOutputSurface(valid)
+                true
+            }.getOrDefault(false)
+            if (swappedInPlace) {
+                Log.i(TAG, "HW H.264 decoder surface swapped in-place (zero flash)")
+                return
             }
+        }
+        surfaceDirty.set(true)
+        waitingForKeyFrame = true
+        if (lastSps != null && lastPps != null) {
+            onRequestKeyframe()
         }
     }
 
@@ -326,7 +409,7 @@ class DualMirrorH264Decoder(
         waitingForKeyFrame = true
         frameQueue.clear()
         startWorkerIfNeeded()
-        onDecodedSizeChanged(width, height)
+        onDecodedSizeChanged(width, height, 0)
     }
 
     fun enqueueFrame(ptsUs: Long, isKeyFrame: Boolean, data: ByteArray) {
@@ -351,14 +434,14 @@ class DualMirrorH264Decoder(
                 }
                 val dec = codec
                 if (dec == null) {
-                    Thread.sleep(8L)
+                    runCatching { Thread.sleep(6L) }
                     continue
                 }
-                val pkt = frameQueue.poll(12L)
+                val pkt = runCatching { frameQueue.poll(4L) }.getOrNull()
                 if (pkt != null) {
                     val (_, frame) = pkt
                     try {
-                        val inIdx = dec.dequeueInputBuffer(8_000L)
+                        val inIdx = dec.dequeueInputBuffer(6_000L)
                         if (inIdx >= 0) {
                             val inBuf = dec.getInputBuffer(inIdx)
                             if (inBuf != null && inBuf.capacity() >= frame.data.size) {
@@ -382,17 +465,16 @@ class DualMirrorH264Decoder(
                     }
                 }
                 try {
+                    val hasValidSurface = targetSurface?.isValid == true
                     var outIdx = dec.dequeueOutputBuffer(info, 0L)
                     while (outIdx >= 0) {
                         // Render immediately to Surface with zero presentation delay!
-                        dec.releaseOutputBuffer(outIdx, true)
+                        dec.releaseOutputBuffer(outIdx, hasValidSurface)
                         outIdx = dec.dequeueOutputBuffer(info, 0L)
                     }
                     if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                        val fmt = dec.outputFormat
-                        val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                        val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                        if (w > 0 && h > 0) onDecodedSizeChanged(w, h)
+                        val (w, h, rot) = DualMirrorCodecConfig.extractEffectiveVideoGeometry(dec.outputFormat)
+                        if (w > 0 && h > 0) onDecodedSizeChanged(w, h, rot)
                     }
                 } catch (_: Exception) {
                     surfaceDirty.set(true)
@@ -411,16 +493,23 @@ class DualMirrorH264Decoder(
         val pps = lastPps ?: return
         val surf = targetSurface?.takeIf { it.isValid } ?: return
         if (configuredWidth <= 0 || configuredHeight <= 0) return
-        runCatching {
-            val fmt = DualMirrorCodecConfig.buildLowLatencyDecoderFormat(configuredWidth, configuredHeight, sps, pps)
-            val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            dec.configure(fmt, surf, null, 0)
-            dec.start()
-            codec = dec
+        val startedCodec = listOf(true, false).firstNotNullOfOrNull { withOpRate ->
+            runCatching {
+                val fmt = DualMirrorCodecConfig.buildLowLatencyDecoderFormat(
+                    configuredWidth, configuredHeight, sps, pps, includeOperatingRate = withOpRate
+                )
+                val dec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                dec.configure(fmt, surf, null, 0)
+                dec.start()
+                dec
+            }.onFailure { err ->
+                Log.w(TAG, "H.264 decoder start attempt (opRate=$withOpRate) failed: ${err.message}")
+            }.getOrNull()
+        }
+        if (startedCodec != null) {
+            codec = startedCodec
             waitingForKeyFrame = true
             Log.i(TAG, "HW H.264 mirror decoder active: ${configuredWidth}x${configuredHeight} -> zero-copy Surface")
-        }.onFailure { err ->
-            Log.w(TAG, "Failed to start H.264 decoder: ${err.message}")
         }
     }
 
@@ -483,19 +572,23 @@ class DualMirrorAacDecoder {
                 val dec = codec
                 val track = audioTrack
                 if (dec == null || track == null) {
-                    Thread.sleep(10L)
+                    runCatching { Thread.sleep(10L) }
                     continue
                 }
-                val item = audioQueue.poll(10L)
+                val item = runCatching { audioQueue.poll(10L) }.getOrNull()
                 if (item != null) {
                     val (ptsUs, bytes) = item.second
                     runCatching {
                         val inIdx = dec.dequeueInputBuffer(5_000L)
                         if (inIdx >= 0) {
                             val inBuf = dec.getInputBuffer(inIdx)
-                            inBuf?.clear()
-                            inBuf?.put(bytes)
-                            dec.queueInputBuffer(inIdx, 0, bytes.size, ptsUs, 0)
+                            if (inBuf != null && inBuf.capacity() >= bytes.size) {
+                                inBuf.clear()
+                                inBuf.put(bytes)
+                                dec.queueInputBuffer(inIdx, 0, bytes.size, ptsUs, 0)
+                            } else {
+                                dec.queueInputBuffer(inIdx, 0, 0, ptsUs, 0)
+                            }
                         }
                     }
                 }

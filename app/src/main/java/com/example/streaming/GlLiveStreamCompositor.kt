@@ -266,9 +266,7 @@ class GlLiveStreamCompositor(
             val srcPortrait = srcHeight > srcWidth
             val dstPortrait = dstHeight > dstWidth
             if (srcPortrait != dstPortrait) return true
-            val srcAspect = srcWidth.toFloat() / srcHeight.toFloat()
-            val dstAspect = dstWidth.toFloat() / dstHeight.toFloat()
-            return kotlin.math.abs(srcAspect - dstAspect) > 0.15f
+            return false
         }
 
         /**
@@ -719,7 +717,14 @@ class GlLiveStreamCompositor(
         var bmp = sceneCanvasBitmap
         if (bmp == null || bmp.isRecycled || bmp.width != targetW || bmp.height != targetH) {
             runCatching { bmp?.recycle() }
-            bmp = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            bmp = try {
+                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
+            } catch (_: OutOfMemoryError) {
+                Log.w(TAG, "OOM allocating scene canvas ${targetW}x${targetH}; retrying half-res")
+                runCatching {
+                    Bitmap.createBitmap((targetW / 2).coerceAtLeast(16), (targetH / 2).coerceAtLeast(16), Bitmap.Config.ARGB_8888)
+                }.getOrNull()
+            } ?: return null
             sceneCanvasBitmap = bmp
             sceneCanvas = Canvas(bmp)
             lastSceneCanvasSignature = 0
@@ -1588,17 +1593,35 @@ class GlLiveStreamCompositor(
         dstHeight: Int = outputHeight,
         forceBypassSharpen: Boolean = false
     ) {
-        val srcW = if (remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled) {
-            remoteGameplayBitmap.width
-        } else {
-            sourceWidth.get()
+        val dualSnap = com.example.dualphone.DualPhoneEngine.shared.telemetry.value
+        val isPhone2Mirror = dualSnap.role == com.example.studio.DualPhoneRole.PHONE2_STUDIO &&
+            dualSnap.linkState == com.example.studio.DualLinkState.CONNECTED
+        val srcW = when {
+            remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled -> remoteGameplayBitmap.width
+            isPhone2Mirror && dualSnap.mirroredWidth > 0 -> {
+                val rot = ((dualSnap.mirroredRotation % 360) + 360) % 360
+                if (rot == 90 || rot == 270) dualSnap.mirroredHeight.coerceAtLeast(1) else dualSnap.mirroredWidth
+            }
+            else -> sourceWidth.get()
         }
-        val srcH = if (remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled) {
-            remoteGameplayBitmap.height
-        } else {
-            sourceHeight.get()
+        val srcH = when {
+            remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled -> remoteGameplayBitmap.height
+            isPhone2Mirror && dualSnap.mirroredHeight > 0 -> {
+                val rot = ((dualSnap.mirroredRotation % 360) + 360) % 360
+                if (rot == 90 || rot == 270) dualSnap.mirroredWidth.coerceAtLeast(1) else dualSnap.mirroredHeight
+            }
+            else -> sourceHeight.get()
         }
-        val fillMode = !shouldUseAspectFitForGameplay(srcW, srcH, dstWidth, dstHeight, layer.scaleMode)
+        val effectiveScaleMode = if (isPhone2Mirror) {
+            if (dualSnap.mirrorFillMode) LayerScaleMode.STRETCH else LayerScaleMode.FIT
+        } else {
+            layer.scaleMode
+        }
+        val fillMode = if (isPhone2Mirror && dualSnap.mirrorFillMode) {
+            true
+        } else {
+            !shouldUseAspectFitForGameplay(srcW, srcH, dstWidth, dstHeight, effectiveScaleMode)
+        }
         val cropL = layer.cropLeft.coerceIn(0f, 0.9f)
         val cropT = layer.cropTop.coerceIn(0f, 0.9f)
         val cropR = layer.cropRight.coerceIn(0f, 0.9f)
@@ -1924,8 +1947,14 @@ class GlLiveStreamCompositor(
     }
 
     private fun submitFrame(presentationTimeNs: Long): Boolean {
-        EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, presentationTimeNs)
-        return EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        if (eglDisplay == EGL14.EGL_NO_DISPLAY || eglSurface == EGL14.EGL_NO_SURFACE) return false
+        return runCatching {
+            EGLExt.eglPresentationTimeANDROID(eglDisplay, eglSurface, presentationTimeNs)
+            EGL14.eglSwapBuffers(eglDisplay, eglSurface)
+        }.getOrElse { err ->
+            Log.w(TAG, "submitFrame EGL error: ${err.message}")
+            false
+        }
     }
 
     private fun configure2DTexture(textureId: Int) {

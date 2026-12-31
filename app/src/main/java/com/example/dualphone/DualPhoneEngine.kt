@@ -122,12 +122,23 @@ class DualPhoneEngine {
 
     // Hardware H.264 + AAC decoders for Phone 2 (zero-copy Surface rendering!)
     private val h264Decoder = DualMirrorH264Decoder(
-        onDecodedSizeChanged = { w, h ->
-            _telemetry.update { it.copy(mirroredResolution = "${w}x${h}") }
+        onDecodedSizeChanged = { w, h, rot ->
+            _telemetry.update {
+                it.copy(
+                    mirroredResolution = "${w}x${h}",
+                    mirroredWidth = w,
+                    mirroredHeight = h,
+                    mirroredRotation = rot
+                )
+            }
         },
         onRequestKeyframe = { sendKeyframeRequest() }
     )
     private val aacDecoder = DualMirrorAacDecoder()
+
+    fun setMirrorFillMode(fillCrop: Boolean) {
+        _telemetry.update { it.copy(mirrorFillMode = fillCrop) }
+    }
 
     @Volatile private var previewSurface: Surface? = null
     @Volatile private var compositorSurface: Surface? = null
@@ -613,6 +624,8 @@ class DualPhoneEngine {
                             _telemetry.update {
                                 it.copy(
                                     mirroredResolution = "${w}x${h}",
+                                    mirroredWidth = w,
+                                    mirroredHeight = h,
                                     mirrorCodecLabel = "H.264 HW @ ${fps}fps"
                                 )
                             }
@@ -1223,6 +1236,9 @@ class DualPhoneEngine {
                 signalQualityLabel = if (prev.connectionMethod == DualConnectionMethod.USB_CABLE) "Waiting for USB..." else "Offline",
                 latencyMs = 0,
                 mirroredFps = 0,
+                mirroredWidth = 0,
+                mirroredHeight = 0,
+                mirroredRotation = 0,
                 uploadKbps = 0,
                 lastFrameEpochMs = 0L,
                 screenPermissionState = ScreenMirrorPermissionState.WAITING,

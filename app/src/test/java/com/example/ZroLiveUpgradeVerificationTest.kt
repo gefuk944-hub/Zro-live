@@ -1618,56 +1618,16 @@ class ZroLiveUpgradeVerificationTest {
         val flagNotFocusable = android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
         val flagNotTouchModal = android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
 
-        // Unverified isolation MUST never apply FLAG_SECURE (prevents black boxes on OEM ROMs & self-preview)
-        val hiddenDefault = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = true, focusable = false)
-        assertEquals(0, hiddenDefault and flagSecure)
-        assertTrue((hiddenDefault and flagNotFocusable) != 0)
-        assertTrue((hiddenDefault and flagNotTouchModal) != 0)
+        // FLAG_SECURE must NEVER be applied so floating icon/panel never produce black boxes
+        val nonFocusable = FloatingOverlayService.computeOverlayWindowFlags(focusable = false)
+        assertEquals(0, nonFocusable and flagSecure)
+        assertTrue((nonFocusable and flagNotFocusable) != 0)
+        assertTrue((nonFocusable and flagNotTouchModal) != 0)
 
-        val visibleFocus = FloatingOverlayService.computeOverlayWindowFlags(hideFromStream = false, focusable = true)
-        assertEquals(0, visibleFocus and flagSecure)
-        assertEquals(0, visibleFocus and flagNotFocusable)
-        assertTrue((visibleFocus and flagNotTouchModal) != 0)
-
-        // Full Screen mode MUST strip FLAG_SECURE even when user preference hideFromStream = true (no black box)
-        assertFalse(
-            FloatingOverlayService.resolveEffectiveHideFromStream(
-                hideFromStreamRequested = true,
-                captureMode = com.example.data.model.CaptureMode.FULL_SCREEN,
-                verifiedSingleAppIsolation = true
-            )
-        )
-        val fullScreenFlags = FloatingOverlayService.computeOverlayWindowFlags(
-            hideFromStream = true,
-            focusable = false,
-            captureMode = com.example.data.model.CaptureMode.FULL_SCREEN,
-            verifiedSingleAppIsolation = true
-        )
-        assertEquals(0, fullScreenFlags and flagSecure)
-        assertTrue((fullScreenFlags and flagNotFocusable) != 0)
-
-        // Game Only mode only applies FLAG_SECURE when single-app isolation is explicitly verified
-        assertFalse(
-            FloatingOverlayService.resolveEffectiveHideFromStream(
-                hideFromStreamRequested = true,
-                captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY,
-                verifiedSingleAppIsolation = false
-            )
-        )
-        assertTrue(
-            FloatingOverlayService.resolveEffectiveHideFromStream(
-                hideFromStreamRequested = true,
-                captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY,
-                verifiedSingleAppIsolation = true
-            )
-        )
-        val verifiedGameOnlyFlags = FloatingOverlayService.computeOverlayWindowFlags(
-            hideFromStream = true,
-            focusable = false,
-            captureMode = com.example.data.model.CaptureMode.GAME_APP_ONLY,
-            verifiedSingleAppIsolation = true
-        )
-        assertTrue((verifiedGameOnlyFlags and flagSecure) != 0)
+        val focusable = FloatingOverlayService.computeOverlayWindowFlags(focusable = true)
+        assertEquals(0, focusable and flagSecure)
+        assertEquals(0, focusable and flagNotFocusable)
+        assertTrue((focusable and flagNotTouchModal) != 0)
     }
 
     @Test

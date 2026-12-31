@@ -12,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -470,6 +471,24 @@ private fun ZroMainShell(
 
     BackHandler(enabled = subpageStack.isNotEmpty() || tabBackStack.isNotEmpty() || currentTab != ZroNavTab.HOME) {
         popBack()
+    }
+
+    val keepScreenOnActive = currentTab == ZroNavTab.LIVE ||
+        currentTab == ZroNavTab.DUAL ||
+        subpageStack.lastOrNull() == AppSubpage.DUAL_PAIRING ||
+        dualTelemetry.linkState == DualLinkState.CONNECTED ||
+        streamTelemetry.state.isActive ||
+        streamTelemetry.captureActive
+    DisposableEffect(context, keepScreenOnActive) {
+        val win = context.findActivity()?.window
+        if (keepScreenOnActive) {
+            win?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            win?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
 
     LaunchedEffect(Unit) {

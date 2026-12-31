@@ -255,6 +255,134 @@ fun StudioCanvasPreview(
                     !scene.layers.any { it.visible && it.type == LayerSourceType.GAMEPLAY_SCREEN && it.graphicAdjustment.chromaKey.enabled }
 
                 val sortedLayers = scene.layers.sortedBy { it.zIndex }
+                val keepPersistentPhone2Mirror = isPhone2Preview && isDualConnected && mirroredFrame == null && !isCaptureOrLive
+                val sceneShowsGameplay = !workspace.brbActive && scene.layers.any {
+                    it.visible && it.type == LayerSourceType.GAMEPLAY_SCREEN
+                }
+                val backgroundLayers = if (keepPersistentPhone2Mirror) {
+                    sortedLayers.filter { it.type == LayerSourceType.BACKGROUND }
+                } else {
+                    emptyList()
+                }
+                val foregroundLayers = if (keepPersistentPhone2Mirror) {
+                    sortedLayers.filter { it.type != LayerSourceType.BACKGROUND }
+                } else {
+                    sortedLayers
+                }
+                if (!showUnifiedGlCompositedPreview && backgroundLayers.isNotEmpty()) {
+                    backgroundLayers.forEach { layer ->
+                        if (layer.visible) {
+                            StudioLayerNode(
+                                layer = layer,
+                                selected = interactive && workspace.selectedLayerId == layer.id,
+                                sceneLocked = scene.sceneLocked,
+                                interactive = interactive,
+                                canvasWidthPx = canvasWidthPx,
+                                canvasHeightPx = canvasHeightPx,
+                                mirroredFrame = mirroredFrame,
+                                localCapturedFrame = resolvedLocalFrame,
+                                isAutoSoloFallback = liveStreamTelemetry.activeVideoSource == LiveVideoSource.LOCAL_FULL_SCREEN && liveStreamTelemetry.state.isActive,
+                                dualTelemetry = dualTelemetry,
+                                cameraSourceMode = workspace.cameraSourceMode,
+                                useFrontCamera = workspace.useFrontCamera,
+                                cameraPermissionGranted = cameraPermissionGranted,
+                                enableLiveCameraPreview = enableLiveCameraPreview,
+                                audioMeters = audioMeters,
+                                chatMessages = chatMessages,
+                                pinnedChatAuthor = workspace.pinnedChatAuthor,
+                                pinnedChatText = workspace.pinnedChatText,
+                                chatTextSizeSp = workspace.chatTextSizeSp,
+                                reducedMotion = reducedMotion,
+                                onSelect = { onSelectLayer(layer.id) },
+                                onMoveBy = { dx, dy ->
+                                    isActivelyDraggingLayer = true
+                                    onMoveLayerBy(layer.id, dx, dy)
+                                },
+                                onMoveTo = onMoveLayerTo?.let { cb ->
+                                    { rx, ry ->
+                                        isActivelyDraggingLayer = true
+                                        cb(layer.id, rx, ry)
+                                    }
+                                },
+                                onResizeCorner = { corner, dx, dy ->
+                                    val isCorner = corner == ResizeCorner.TOP_LEFT ||
+                                        corner == ResizeCorner.TOP_RIGHT ||
+                                        corner == ResizeCorner.BOTTOM_LEFT ||
+                                        corner == ResizeCorner.BOTTOM_RIGHT
+                                    onResizeLayerCorner(layer.id, corner, dx, dy, if (isCorner) layer.lockAspectRatio else false)
+                                },
+                                onDragFinished = {
+                                    isActivelyDraggingLayer = false
+                                    onDragFinished()
+                                },
+                                onReconnectPeer = onReconnectPeer,
+                                bypassGraphicAdjustment = beforePreviewLayerId == layer.id,
+                                cropModeActive = cropModeActive && workspace.selectedLayerId == layer.id,
+                                allowWebPageInteraction = webInteractLayerId == layer.id && layer.type == LayerSourceType.BROWSER_WEB,
+                                onWebScrollChanged = onUpdateWebScroll?.let { cb ->
+                                    { sx, sy -> cb(layer.id, sx, sy) }
+                                }
+                            )
+                        }
+                    }
+                }
+                if (keepPersistentPhone2Mirror) {
+                    // Keep the H.264 decoder Surface permanently alive across Scene 1/2/3/4 switches
+                    // so returning to Scene 1 reveals the live warm frame instantaneously with zero black flash!
+                    var keepAliveSurface by remember { mutableStateOf<Surface?>(null) }
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
+                            runCatching { keepAliveSurface?.release() }
+                            keepAliveSurface = null
+                        }
+                    }
+                    fun applyMirrorTransform(tv: TextureView) {
+                        if (tv.width <= 0 || tv.height <= 0 || dualTelemetry.mirroredWidth <= 0 || dualTelemetry.mirroredHeight <= 0) return
+                        val m = com.example.dualphone.DualMirrorCodecConfig.computeTextureViewTransformMatrix(
+                            viewW = tv.width,
+                            viewH = tv.height,
+                            videoW = dualTelemetry.mirroredWidth,
+                            videoH = dualTelemetry.mirroredHeight,
+                            rotationDeg = dualTelemetry.mirroredRotation,
+                            fillCrop = dualTelemetry.mirrorFillMode
+                        )
+                        runCatching { tv.setTransform(m) }
+                    }
+                    AndroidView(
+                        factory = { ctx ->
+                            TextureView(ctx).apply {
+                                isOpaque = true
+                                isClickable = false
+                                isFocusable = false
+                                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                    override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                        runCatching { keepAliveSurface?.release() }
+                                        val surf = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
+                                        keepAliveSurface = surf
+                                        com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(surf)
+                                        applyMirrorTransform(this@apply)
+                                    }
+                                    override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                        applyMirrorTransform(this@apply)
+                                    }
+                                    override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                        com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
+                                        runCatching { keepAliveSurface?.release() }
+                                        keepAliveSurface = null
+                                        return true
+                                    }
+                                    override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                }
+                            }
+                        },
+                        update = { tv -> applyMirrorTransform(tv) },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { alpha = if (sceneShowsGameplay) 1f else 0f }
+                            .testTag("persistent_phone2_mirror_surface")
+                    )
+                }
                 if (showUnifiedGlCompositedPreview) {
                     // Exact same composited frame (Gameplay Capture first + all GPU/widget overlays) as YouTube Live & Floating Preview
                     LiveGlCapturePreviewSurface(
@@ -263,7 +391,7 @@ fun StudioCanvasPreview(
                             .fillMaxSize()
                             .testTag("live_gl_capture_preview_surface")
                     )
-                } else sortedLayers.forEach { layer ->
+                } else foregroundLayers.forEach { layer ->
                     val isGameplayOrBg = layer.type == LayerSourceType.GAMEPLAY_SCREEN ||
                         layer.type == LayerSourceType.BACKGROUND ||
                         layer.type == LayerSourceType.BRB_BANNER ||
@@ -988,21 +1116,22 @@ private fun LayerContentVisual(
 
     when (layer.type) {
         LayerSourceType.GAMEPLAY_SCREEN -> {
+            val isPhone2 = dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
+            val isConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
+            val liveTelemetry by ZroStreamCoordinator.telemetry.collectAsStateWithLifecycle()
+            val liveMirroredFrame by com.example.dualphone.DualPhoneEngine.shared.mirroredFrame.collectAsStateWithLifecycle()
+            val liveLocalCapturedFrame by ZroStreamCoordinator.localCapturedFrame.collectAsStateWithLifecycle()
+            val effectiveMirrored = mirroredFrame ?: liveMirroredFrame
+            val effectiveLocal = localCapturedFrame ?: liveLocalCapturedFrame
+            val isLiveStreamingNow = liveTelemetry.state.isActive ||
+                (liveTelemetry.captureActive && ZroStreamCoordinator.isCaptureActive())
+            val showPersistentMirrorBehind = isPhone2 && isConnected && effectiveMirrored == null && !isLiveStreamingNow
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(if (chromaActive) Color.Transparent else Color(0xFF0A0D13)),
+                    .background(if (chromaActive || showPersistentMirrorBehind) Color.Transparent else Color(0xFF0A0D13)),
                 contentAlignment = Alignment.Center
             ) {
-                val isPhone2 = dualTelemetry.role == DualPhoneRole.PHONE2_STUDIO
-                val isConnected = dualTelemetry.linkState == DualLinkState.CONNECTED
-                val liveTelemetry by ZroStreamCoordinator.telemetry.collectAsStateWithLifecycle()
-                val liveMirroredFrame by com.example.dualphone.DualPhoneEngine.shared.mirroredFrame.collectAsStateWithLifecycle()
-                val liveLocalCapturedFrame by ZroStreamCoordinator.localCapturedFrame.collectAsStateWithLifecycle()
-                val effectiveMirrored = mirroredFrame ?: liveMirroredFrame
-                val effectiveLocal = localCapturedFrame ?: liveLocalCapturedFrame
-                val isLiveStreamingNow = liveTelemetry.state.isActive ||
-                    (liveTelemetry.captureActive && ZroStreamCoordinator.isCaptureActive())
                 // Real gameplay frame priority:
                 // 1) Connected 2nd Phone mirrored feed
                 // 2) Active zero-copy OpenGL ES live capture TextureView (immediate in Test Mode & Live Mode, zero Bitmap churn)
@@ -1127,67 +1256,36 @@ private fun LayerContentVisual(
                         }
                     }
                 } else if (isPhone2 && isConnected && effectiveMirrored == null) {
-                    var decoderSurface by remember { mutableStateOf<Surface?>(null) }
-                    DisposableEffect(Unit) {
-                        onDispose {
-                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
-                            decoderSurface?.release()
-                            decoderSurface = null
-                        }
-                    }
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        AndroidView(
-                            factory = { ctx ->
-                                TextureView(ctx).apply {
-                                    isOpaque = true
-                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
-                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
-                                            decoderSurface?.release()
-                                            val surf = Surface(st)
-                                            decoderSurface = surf
-                                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(surf)
-                                        }
-                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
-                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
-                                            decoderSurface?.release()
-                                            decoderSurface = null
-                                            return true
-                                        }
-                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
-                                    }
-                                }
-                            },
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        if (dualTelemetry.lastFrameEpochMs == 0L) {
-                            Column(
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.Center,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color(0xCC0A0E17))
-                                    .padding(10.dp)
-                            ) {
-                                Text(
-                                    text = if (dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
-                                        "Phone 1 declined screen casting."
-                                    } else {
-                                        "Waiting for Phone 1 screen permission..."
-                                    },
-                                    fontSize = 10.sp,
-                                    fontFamily = JetBrainsMonoFontFamily,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = if (dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
-                                        Color(0xFFF87171)
-                                    } else {
-                                        ZroAmber
-                                    },
-                                    textAlign = TextAlign.Center,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
+                    // Persistent TextureView is mounted at the StudioCanvasPreview root so Scene 2/3/4
+                    // switches never release the H.264 decoder Surface. Here we only draw the status label
+                    // until the first live frame arrives (or when Phone 1 declines).
+                    if (dualTelemetry.lastFrameEpochMs == 0L) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color(0xCC0A0E17))
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = if (dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
+                                    "Phone 1 declined screen casting."
+                                } else {
+                                    "Waiting for Phone 1 screen permission..."
+                                },
+                                fontSize = 10.sp,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
+                                    Color(0xFFF87171)
+                                } else {
+                                    ZroAmber
+                                },
+                                textAlign = TextAlign.Center,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
                 } else {
