@@ -55,6 +55,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -432,6 +433,24 @@ private fun ZroMainShell(
     var pendingCaptureModeLaunched by remember { mutableStateOf(CaptureMode.GAME_APP_ONLY) }
     var showAndroid13CaptureLimitDialog by remember { mutableStateOf(false) }
     var showFullScreenOptInDialog by remember { mutableStateOf(false) }
+    var showRestrictedOverlayDialog by remember { mutableStateOf(false) }
+    var waitingForOverlayGrant by remember { mutableStateOf(false) }
+    var lastAutoCastPromptKey by remember { mutableStateOf("") }
+
+    // Re-check overlay permission on ON_RESUME so Floating Overlay starts automatically once granted
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val overlayResumeObserver = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && Settings.canDrawOverlays(context)) {
+                if (waitingForOverlayGrant || (settings.overlay.enabled && !ZroStreamCoordinator.overlayVisible.value)) {
+                    waitingForOverlayGrant = false
+                    showRestrictedOverlayDialog = false
+                    viewModel.startOrRefreshOverlay()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(overlayResumeObserver)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(overlayResumeObserver) }
+    }
 
     BackHandler(enabled = subpageStack.isNotEmpty() || tabBackStack.isNotEmpty() || currentTab != ZroNavTab.HOME) {
         popBack()
@@ -762,6 +781,21 @@ private fun ZroMainShell(
         launchPrivacyAwareCapture(PendingCapturePurpose.PREVIEW_ONLY, settings.stream.captureMode, true)
     }
 
+    // Auto-launch screen capture consent dialog once as soon as Phone 1 connects to Phone 2
+    LaunchedEffect(dualTelemetry.role, dualTelemetry.linkState, dualTelemetry.peerIp, streamTelemetry.captureActive) {
+        val connectedPhone1 = dualTelemetry.role == DualPhoneRole.PHONE1_GAMEPLAY &&
+            dualTelemetry.linkState == DualLinkState.CONNECTED
+        if (!connectedPhone1) {
+            lastAutoCastPromptKey = ""
+        } else if (!streamTelemetry.captureActive) {
+            val promptKey = "${dualTelemetry.peerIp}:${dualTelemetry.pairingToken}"
+            if (lastAutoCastPromptKey != promptKey) {
+                lastAutoCastPromptKey = promptKey
+                launchPrivacyAwareCapture(PendingCapturePurpose.PREVIEW_ONLY, settings.stream.captureMode, false)
+            }
+        }
+    }
+
     val requestStartBroadcast: () -> Unit = {
         val currentStreamCfg = settings.stream
         val secondPhoneConnected = dualTelemetry.linkState == DualLinkState.CONNECTED &&
@@ -884,12 +918,68 @@ private fun ZroMainShell(
         }
     }
 
-    val openOverlayPermissionSettings: () -> Unit = {
-        val intent = Intent(
+    val launchOverlaySettingsIntent: () -> Unit = {
+        waitingForOverlayGrant = true
+        val specific = Intent(
             Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
             Uri.parse("package:${context.packageName}")
         )
-        runCatching { context.startActivity(intent) }
+        val launched = runCatching { context.startActivity(specific); true }.getOrDefault(false)
+        if (!launched) {
+            val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+            runCatching { context.startActivity(fallback) }
+        }
+    }
+
+    val openOverlayPermissionSettings: () -> Unit = {
+        if (Settings.canDrawOverlays(context)) {
+            viewModel.startOrRefreshOverlay()
+        } else {
+            showRestrictedOverlayDialog = true
+        }
+    }
+
+    if (showRestrictedOverlayDialog) {
+        AlertDialog(
+            onDismissRequest = { showRestrictedOverlayDialog = false },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Enable Display Over Other Apps", color = Color.White) },
+            text = {
+                Text(
+                    "If Android 13/14/15+ shows this toggle greyed out under \"Restricted settings\":\n\n" +
+                        "1. Tap Open App Info below.\n" +
+                        "2. Tap the ⋮ (3 dots) menu at the top-right → Allow restricted settings.\n" +
+                        "3. Return and tap Enable Overlay to turn Display over other apps ON.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showRestrictedOverlayDialog = false
+                        launchOverlaySettingsIntent()
+                    },
+                    modifier = Modifier.testTag("overlay_dialog_enable_btn")
+                ) {
+                    Text("Enable Overlay", maxLines = 1)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        waitingForOverlayGrant = true
+                        val appInfoIntent = Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        runCatching { context.startActivity(appInfoIntent) }
+                    },
+                    modifier = Modifier.testTag("overlay_dialog_app_info_btn")
+                ) {
+                    Text("Open App Info", maxLines = 1)
+                }
+            }
+        )
     }
 
     if (showQrScanner) {

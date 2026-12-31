@@ -1126,27 +1126,79 @@ private fun LayerContentVisual(
                             }
                         }
                     }
+                } else if (isPhone2 && isConnected && effectiveMirrored == null) {
+                    var decoderSurface by remember { mutableStateOf<Surface?>(null) }
+                    DisposableEffect(Unit) {
+                        onDispose {
+                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
+                            decoderSurface?.release()
+                            decoderSurface = null
+                        }
+                    }
+                    Box(modifier = Modifier.fillMaxSize()) {
+                        AndroidView(
+                            factory = { ctx ->
+                                TextureView(ctx).apply {
+                                    isOpaque = true
+                                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                            decoderSurface?.release()
+                                            val surf = Surface(st)
+                                            decoderSurface = surf
+                                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(surf)
+                                        }
+                                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                            com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
+                                            decoderSurface?.release()
+                                            decoderSurface = null
+                                            return true
+                                        }
+                                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                                    }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (dualTelemetry.lastFrameEpochMs == 0L) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.Center,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color(0xCC0A0E17))
+                                    .padding(10.dp)
+                            ) {
+                                Text(
+                                    text = "Waiting for Phone 1 screen permission...",
+                                    fontSize = 10.sp,
+                                    fontFamily = JetBrainsMonoFontFamily,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = ZroAmber,
+                                    textAlign = TextAlign.Center,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
                 } else {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(10.dp)
                     ) {
                         Text(
-                            text = if (isPhone2 && isConnected) {
-                                "${layer.name.uppercase()} • LINKED"
-                            } else {
-                                layer.name.ifBlank { "GAMEPLAY SOURCE" }.uppercase()
-                            },
+                            text = layer.name.ifBlank { "GAMEPLAY SOURCE" }.uppercase(),
                             fontSize = 10.sp,
                             fontFamily = JetBrainsMonoFontFamily,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (isConnected) ZroEmerald else Color(0xFF9CA3AF),
+                            color = Color(0xFF9CA3AF),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (isPhone2) "Start game capture on Phone 1 to mirror video here" else "Select an authorized game capture in Live Setup",
+                            text = if (isPhone2) "Waiting for Phone 1 screen permission..." else "Select an authorized game capture in Live Setup",
                             fontSize = 9.sp,
                             color = Color(0xFF6B7280),
                             textAlign = TextAlign.Center

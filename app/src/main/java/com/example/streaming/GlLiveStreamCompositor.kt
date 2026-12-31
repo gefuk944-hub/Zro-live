@@ -1020,12 +1020,16 @@ class GlLiveStreamCompositor(
             }.onFailure { Log.w(TAG, "setDefaultBufferSize(${sw}x${sh}) failed: ${it.message}") }
         }
 
-        // Always drain SurfaceTexture on the exact GL/EGL thread where oesTextureId was created
+        // Always drain SurfaceTexture on the exact GL/EGL thread where oesTextureId was created.
+        // Use a lightweight 33ms (~30fps) fallback pump whenever ANY preview surface is active so
+        // Test Mode never freezes on an old frame if an OEM driver drops an onFrameAvailable callback.
         val hasActivePreview = ZroStreamCoordinator.floatingPreviewActive.value ||
+            ZroStreamCoordinator.floatingPreviewTarget.get() != null ||
             ZroStreamCoordinator.liveStudioPreviewTarget.get() != null
+        val pollFallbackMs = if (thermalMitigationActive || isLowEndDevice) 50L else 33L
         val shouldPullOes = frameAvailable.getAndSet(false) ||
-            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 80L) ||
-            (hasActivePreview && (nowElapsedMs - lastOesPollElapsedMs) >= 250L)
+            (!hasReceivedOesFrame.get() && (nowElapsedMs - lastOesPollElapsedMs) >= 50L) ||
+            (hasActivePreview && (nowElapsedMs - lastOesPollElapsedMs) >= pollFallbackMs)
         if (shouldPullOes && st != null) {
             lastOesPollElapsedMs = nowElapsedMs
             try {
@@ -1059,12 +1063,13 @@ class GlLiveStreamCompositor(
         // Skip the full offscreen FBO copy during background gaming when no preview surface is active
         // (unless we need a fresh ~2Hz clean anti-mirror snapshot while the floating panel is collapsed).
         val panelExpanded = ZroStreamCoordinator.floatingPanelExpanded.value
+        val isSingleAppIsolated = ZroStreamCoordinator.telemetry.value.captureMode == com.example.data.model.CaptureMode.GAME_APP_ONLY
         val settledAfterCollapse = (nowElapsedMs - ZroStreamCoordinator.floatingPanelCollapsedAtMs) >= 350L
         val previewAttached = ZroStreamCoordinator.liveStudioPreviewTarget.get() != null ||
             ZroStreamCoordinator.floatingPreviewTarget.get() != null ||
             ZroStreamCoordinator.floatingPreviewActive.value
-        val needCleanSnapshot = !panelExpanded && settledAfterCollapse &&
-            (nowElapsedMs - lastCleanFloatingCopyMs) >= 500L
+        val needCleanSnapshot = !isSingleAppIsolated && !panelExpanded && settledAfterCollapse &&
+            (nowElapsedMs - lastCleanFloatingCopyMs) >= 250L
         val effectiveSubmit = submitToEncoder && hasEncoderSurface
         val useComposedFbo = previewAttached || needCleanSnapshot || !effectiveSubmit
 
@@ -1129,8 +1134,13 @@ class GlLiveStreamCompositor(
             copyComposedToCleanFloatingFbo(nowElapsedMs)
         }
 
-        // Output 3: Floating Overlay Preview TextureView (clean anti-mirror whenever panel is expanded)
-        renderToFloatingPreviewSurfaceIfAttached(nowElapsedMs, useCleanAntiMirror = panelExpanded)
+        // Output 3: Floating Overlay Preview TextureView.
+        // In Game Only mode, WindowManager overlays never enter the single-app VirtualDisplay so we render live 30fps.
+        // In Full Screen mode, use the clean anti-mirror snapshot whenever the floating panel is expanded.
+        renderToFloatingPreviewSurfaceIfAttached(
+            nowElapsedMs = nowElapsedMs,
+            useCleanAntiMirror = panelExpanded && !isSingleAppIsolated
+        )
 
         if ((nowElapsedMs - lastHealthLogMs) >= 5_000L) {
             lastHealthLogMs = nowElapsedMs

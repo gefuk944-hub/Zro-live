@@ -525,7 +525,8 @@ class DualPhoneEngine {
                         connectedDeviceName = "",
                         signalQualityLabel = if (isUsb) "Waiting for USB..." else "Waiting for Phone 1",
                         mirroredFps = 0,
-                        uploadKbps = 0
+                        uploadKbps = 0,
+                        lastFrameEpochMs = 0L
                     )
                 }
             }
@@ -588,6 +589,7 @@ class DualPhoneEngine {
                             val pps = ByteArray(ppsLen)
                             dataIn.readFully(pps)
                             h264Decoder.configure(w, h, sps, pps)
+                            syncActiveDecoderSurface()
                             _telemetry.update {
                                 it.copy(
                                     mirroredResolution = "${w}x${h}",
@@ -607,6 +609,9 @@ class DualPhoneEngine {
                             framesInSec++
                             bytesInSec += len
                             val now = System.currentTimeMillis()
+                            if (_telemetry.value.lastFrameEpochMs == 0L) {
+                                _telemetry.update { it.copy(lastFrameEpochMs = now) }
+                            }
                             if (now - lastStatMs >= 1000L) {
                                 val elapsed = (now - lastStatMs).coerceAtLeast(1L)
                                 val kbps = ((bytesInSec * 8L) / elapsed).toInt()

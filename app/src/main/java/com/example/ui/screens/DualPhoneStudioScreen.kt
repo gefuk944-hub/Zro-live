@@ -1294,7 +1294,7 @@ fun DualPhoneStudioScreen(
                                 }
                             } else {
                                 BrandGradientButton(
-                                    text = "SHARE THIS PHONE'S SCREEN TO STUDIO",
+                                    text = "Allow Screen Capture",
                                     onClick = onSharePhone1Screen,
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -1451,13 +1451,35 @@ fun DualPhoneStudioScreen(
                                     subtitle = "${dualTelemetry.mirroredResolution} • ${dualTelemetry.mirroredFps} FPS • ${dualTelemetry.latencyMs} ms"
                                 )
                                 Spacer(modifier = Modifier.height(6.dp))
-                                ZeroCopyMirrorSurfacePreview(
+                                Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .aspectRatio(16f / 9f)
                                         .clip(RoundedCornerShape(8.dp))
+                                        .background(Color(0xFF0A0E17))
                                         .border(1.dp, ZroEmerald.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
-                                )
+                                ) {
+                                    ZeroCopyMirrorSurfacePreview(modifier = Modifier.fillMaxSize())
+                                    if (dualTelemetry.lastFrameEpochMs == 0L) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(Color(0xCC0A0E17)),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = "Waiting for Phone 1 screen permission...",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontFamily = JetBrainsMonoFontFamily,
+                                                color = ZroAmber,
+                                                textAlign = TextAlign.Center,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 16.dp)
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

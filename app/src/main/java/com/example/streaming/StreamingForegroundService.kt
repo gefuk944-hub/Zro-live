@@ -2796,6 +2796,7 @@ class StreamingForegroundService : Service() {
             if (!boundOk) {
                 throw IllegalStateException("VirtualDisplay could not bind to H.264 mirror surface.")
             }
+            DualMirrorCodecConfig.requestKeyFrame(enc)
             Log.i(TAG, "Phone 1 HW mirror active: ${safeW}x${safeH}@${safeFps}fps ${bitrateKbps}kbps via $label")
 
             // Observe instant keyframe requests from Phone 2
@@ -2844,7 +2845,17 @@ class StreamingForegroundService : Service() {
                                     buf.limit(info.offset + sz)
                                     buf.get(reusableBuf, 0, sz)
                                     val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                                    if (!isConfig) {
+                                    if (isConfig) {
+                                        // Some OEM encoders send SPS/PPS in-band via BUFFER_FLAG_CODEC_CONFIG
+                                        // instead of INFO_OUTPUT_FORMAT_CHANGED — extract and forward immediately!
+                                        val (s, p) = RtmpPublisher.extractSpsPpsFromBuffer(reusableBuf, sz)
+                                        if (s != null && p != null) {
+                                            val spsAnnexB = byteArrayOf(0, 0, 0, 1) + s
+                                            val ppsAnnexB = byteArrayOf(0, 0, 0, 1) + p
+                                            DualPhoneEngine.shared.pushMirroredVideoConfig(safeW, safeH, safeFps, spsAnnexB, ppsAnnexB)
+                                            DualMirrorCodecConfig.requestKeyFrame(enc)
+                                        }
+                                    } else {
                                         if (originPtsUs < 0L) originPtsUs = System.nanoTime() / 1_000L
                                         val monotonicPtsUs = (System.nanoTime() / 1_000L - originPtsUs).coerceAtLeast(0L)
                                         val isKey = DualMirrorCodecConfig.isAnnexBKeyFrame(info.flags)
