@@ -361,6 +361,9 @@ class StreamingForegroundService : Service() {
                 if (proj != null &&
                     !projectionStopped.get() &&
                     !isStreaming.get() &&
+                    !glLoopRunning &&
+                    glCompositor == null &&
+                    mirrorVideoEncoder == null &&
                     localCaptureImageReader == null &&
                     dt.role == DualPhoneRole.PHONE1_GAMEPLAY &&
                     dt.linkState == DualLinkState.CONNECTED
@@ -383,7 +386,14 @@ class StreamingForegroundService : Service() {
             ZroStreamCoordinator.previewRefreshEvents.collect {
                 glCompositor?.requestThumbnailNow()
                 val proj = mediaProjection
-                if (!isStreaming.get() && proj != null && !projectionStopped.get() && localCaptureImageReader == null) {
+                if (!isStreaming.get() &&
+                    proj != null &&
+                    !projectionStopped.get() &&
+                    !glLoopRunning &&
+                    glCompositor == null &&
+                    mirrorVideoEncoder == null &&
+                    localCaptureImageReader == null
+                ) {
                     val cfg = ZroStreamCoordinator.currentStreamSettings
                     val (w, h) = resolveDimensions(cfg.resolution.width, cfg.resolution.height, cfg.effectiveOrientation())
                     startLocalScreenFrameCapture(proj, w, h)
@@ -653,6 +663,7 @@ class StreamingForegroundService : Service() {
                     errorMessage = null
                 )
             }
+            notifyFloatingOverlayRefresh()
             refreshNotification()
         } catch (e: Exception) {
             Log.e(TAG, "Capture preview init failed: ${e.message}", e)
@@ -2720,7 +2731,7 @@ class StreamingForegroundService : Service() {
         if (rawWidth <= 0 || rawHeight <= 0) return
         val outW = activeStreamWidth.takeIf { it > 0 } ?: rawWidth
         val outH = activeStreamHeight.takeIf { it > 0 } ?: rawHeight
-        if (!isStreaming.get() && localCaptureImageReader != null) {
+        if (!isStreaming.get() && !glLoopRunning && glCompositor == null && localCaptureImageReader != null) {
             val proj = mediaProjection
             if (proj != null && !projectionStopped.get()) {
                 val maxLongEdge = 1280f
@@ -2797,6 +2808,7 @@ class StreamingForegroundService : Service() {
                 throw IllegalStateException("VirtualDisplay could not bind to H.264 mirror surface.")
             }
             DualMirrorCodecConfig.requestKeyFrame(enc)
+            DualPhoneEngine.shared.sendScreenPermissionStatus(granted = true)
             Log.i(TAG, "Phone 1 HW mirror active: ${safeW}x${safeH}@${safeFps}fps ${bitrateKbps}kbps via $label")
 
             // Observe instant keyframe requests from Phone 2

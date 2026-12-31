@@ -52,7 +52,14 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object ZroStreamCoordinator {
 
-    enum class DeepLinkTarget { LIVE_CONTROLS, LIVE_CHAT, VOICE_ROOM }
+    enum class DeepLinkTarget { LIVE_CONTROLS, LIVE_CHAT, VOICE_ROOM, SCREEN_MIRROR_PROMPT }
+
+    private val _isAppInForeground = MutableStateFlow(false)
+    val isAppInForeground: StateFlow<Boolean> = _isAppInForeground.asStateFlow()
+
+    fun setAppInForeground(inForeground: Boolean) {
+        _isAppInForeground.value = inForeground
+    }
 
     private val _telemetry = MutableStateFlow(StreamRuntimeTelemetry())
     val telemetry: StateFlow<StreamRuntimeTelemetry> = _telemetry.asStateFlow()

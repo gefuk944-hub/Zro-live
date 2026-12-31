@@ -22,7 +22,9 @@ class StreamNotificationManager(private val context: Context) {
     companion object {
         const val CHANNEL_ID_LIVE = "zro_live_stream_channel"
         const val CHANNEL_ID_ALERTS = "zro_live_alerts_channel"
+        const val CHANNEL_ID_MIRROR_PROMPT = "zro_screen_mirror_prompt_channel"
         const val NOTIFICATION_ID_STREAM = 4001
+        const val NOTIFICATION_ID_MIRROR_PROMPT = 4002
         const val EXTRA_NAV_TARGET = "zro_nav_target"
 
         private const val REQ_OPEN_CONTROLS = 101
@@ -30,6 +32,7 @@ class StreamNotificationManager(private val context: Context) {
         private const val REQ_TOGGLE_MIC = 103
         private const val REQ_END_STREAM = 104
         private const val REQ_STOP_CAPTURE = 105
+        private const val REQ_OPEN_MIRROR_PROMPT = 106
         private const val REQ_SCENE_1 = 201
         private const val REQ_SCENE_2 = 202
         private const val REQ_SCENE_3 = 203
@@ -59,8 +62,16 @@ class StreamNotificationManager(private val context: Context) {
             ).apply {
                 description = "Network reconnect notices, thermal warnings, and teammate room alerts."
             }
+            val mirrorPromptChannel = NotificationChannel(
+                CHANNEL_ID_MIRROR_PROMPT,
+                "Screen Mirroring Prompts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "High-priority alerts when Phone 2 Studio connects and waits for screen mirroring approval."
+            }
             nm.createNotificationChannel(liveChannel)
             nm.createNotificationChannel(alertChannel)
+            nm.createNotificationChannel(mirrorPromptChannel)
         }
     }
 
@@ -268,6 +279,38 @@ class StreamNotificationManager(private val context: Context) {
     ) {
         runCatching {
             nm.notify(NOTIFICATION_ID_STREAM, buildNotification(telemetry, micMuted, voiceRoomName))
+        }
+    }
+
+    fun showScreenMirrorPromptNotification() {
+        ensureChannels()
+        val openPromptIntent = PendingIntent.getActivity(
+            context,
+            REQ_OPEN_MIRROR_PROMPT,
+            Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_NEW_TASK
+                putExtra(EXTRA_NAV_TARGET, ZroStreamCoordinator.DeepLinkTarget.SCREEN_MIRROR_PROMPT.name)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notification = NotificationCompat.Builder(context, CHANNEL_ID_MIRROR_PROMPT)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Start Screen Mirroring?")
+            .setContentText("Tap to allow screen mirroring")
+            .setSubText("Connected to Phone 2 Studio")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setContentIntent(openPromptIntent)
+            .build()
+        runCatching {
+            nm.notify(NOTIFICATION_ID_MIRROR_PROMPT, notification)
+        }
+    }
+
+    fun cancelScreenMirrorPromptNotification() {
+        runCatching {
+            nm.cancel(NOTIFICATION_ID_MIRROR_PROMPT)
         }
     }
 }

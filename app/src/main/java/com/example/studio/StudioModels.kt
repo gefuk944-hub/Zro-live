@@ -40,6 +40,12 @@ enum class DualLinkState(val label: String) {
     ERROR("Connection Error")
 }
 
+enum class ScreenMirrorPermissionState {
+    WAITING,
+    GRANTED,
+    DENIED
+}
+
 data class DualPhoneTelemetry(
     val role: DualPhoneRole = DualPhoneRole.SOLO_DEVICE,
     val connectionMethod: DualConnectionMethod = DualConnectionMethod.QR_PAIRING,
@@ -67,7 +73,8 @@ data class DualPhoneTelemetry(
     val screenshotCount: Int = 0,
     val lastScreenshotPath: String? = null,
     val lastError: String? = null,
-    val lastFrameEpochMs: Long = 0L
+    val lastFrameEpochMs: Long = 0L,
+    val screenPermissionState: ScreenMirrorPermissionState = ScreenMirrorPermissionState.WAITING
 )
 
 // --- OBS-STYLE CANVAS GRID, RESIZE CORNERS, FACECAM & 4-SCENE MODELS ---

@@ -58,6 +58,7 @@ import com.example.dualphone.WifiDirectHelper
 import com.example.dualphone.WifiDirectState
 import com.example.overlay.FloatingOverlayService
 import com.example.streaming.RtmpPublisher
+import com.example.streaming.StreamNotificationManager
 import com.example.streaming.StreamingForegroundService
 import com.example.streaming.ZroStreamCoordinator
 import com.example.studio.CameraSourceMode
@@ -80,6 +81,7 @@ import com.example.studio.RemoteControlTileId
 import com.example.studio.ResizeCorner
 import com.example.studio.SceneLayer
 import com.example.studio.SceneSlot
+import com.example.studio.ScreenMirrorPermissionState
 import com.example.studio.SceneTransitionType
 import com.example.studio.StudioMediaStore
 import com.example.studio.StudioWorkspaceReducer
@@ -361,6 +363,9 @@ class ZroMainViewModel(
 
     @Volatile private var pendingReuseSessionId: String? = null
     private var wasSecondPhoneConnected: Boolean = false
+    private var lastBgMirrorPromptKey: String = ""
+    private var lastDeclinedToastKey: String = ""
+    private val mirrorPromptNotifier by lazy { StreamNotificationManager(appContext) }
     private val userEditedStudioBeforeHydrate = AtomicBoolean(false)
     private var debouncedStudioPersistJob: Job? = null
     @Volatile private var pendingPersistSnapshot: Pair<StudioWorkspaceState, LiveBroadcastMode>? = null
@@ -652,8 +657,24 @@ class ZroMainViewModel(
                             }
                         }
                     }
+                } else if (dt.role == DualPhoneRole.PHONE1_GAMEPLAY &&
+                    dt.linkState == DualLinkState.CONNECTED
+                ) {
+                    val promptKey = "${dt.peerIp}:${dt.pairingToken}"
+                    if (!ZroStreamCoordinator.isCaptureActive() &&
+                        !ZroStreamCoordinator.isAppInForeground.value &&
+                        lastBgMirrorPromptKey != promptKey
+                    ) {
+                        lastBgMirrorPromptKey = promptKey
+                        mirrorPromptNotifier.showScreenMirrorPromptNotification()
+                    } else if (ZroStreamCoordinator.isCaptureActive()) {
+                        mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+                    }
                 } else if (dt.linkState != DualLinkState.CONNECTED) {
                     lastAutoRestoredDeviceKey = null
+                    lastBgMirrorPromptKey = ""
+                    lastDeclinedToastKey = ""
+                    mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
                     if (wasSecondPhoneConnected) {
                         wasSecondPhoneConnected = false
                         ZroStreamCoordinator.requestSwitchVideoSource(appContext, LiveVideoSource.LOCAL_FULL_SCREEN)
@@ -663,6 +684,18 @@ class ZroMainViewModel(
                             showMessage("Auto Solo Mode: Gameplay phone disconnected — using this phone until it reconnects.")
                         }
                     }
+                }
+                if (dt.role == DualPhoneRole.PHONE2_STUDIO &&
+                    dt.linkState == DualLinkState.CONNECTED &&
+                    dt.screenPermissionState == ScreenMirrorPermissionState.DENIED
+                ) {
+                    val key = "${dt.peerIp}:${dt.pairingToken}:denied"
+                    if (lastDeclinedToastKey != key) {
+                        lastDeclinedToastKey = key
+                        showMessage("Phone 1 declined screen casting.")
+                    }
+                } else if (dt.screenPermissionState != ScreenMirrorPermissionState.DENIED) {
+                    lastDeclinedToastKey = ""
                 }
             }
         }

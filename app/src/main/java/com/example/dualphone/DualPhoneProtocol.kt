@@ -51,6 +51,8 @@ object DualPhoneProtocol {
     const val MSG_COMMAND = "CMD"
     const val MSG_TELEMETRY = "TELEMETRY"
     const val MSG_REQUEST_KEYFRAME = "REQ_IDR"
+    const val MSG_SCREEN_PERMISSION_GRANTED = "SCREEN_PERMISSION_GRANTED"
+    const val MSG_SCREEN_PERMISSION_DENIED = "SCREEN_PERMISSION_DENIED"
 
     // Remote command actions
     const val CMD_START_LIVE = "START_LIVE"
@@ -188,6 +190,11 @@ object DualPhoneProtocol {
     fun encodeRequestKeyframe(): String =
         JSONObject().apply {
             put("type", MSG_REQUEST_KEYFRAME)
+        }.toString()
+
+    fun encodeScreenPermissionStatus(granted: Boolean): String =
+        JSONObject().apply {
+            put("type", if (granted) MSG_SCREEN_PERMISSION_GRANTED else MSG_SCREEN_PERMISSION_DENIED)
         }.toString()
 
     fun encodeCommand(cmd: DualRemoteCommand): String =

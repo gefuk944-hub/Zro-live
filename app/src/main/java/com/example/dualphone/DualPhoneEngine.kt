@@ -9,6 +9,7 @@ import com.example.studio.DualConnectionMethod
 import com.example.studio.DualLinkState
 import com.example.studio.DualPhoneRole
 import com.example.studio.DualPhoneTelemetry
+import com.example.studio.ScreenMirrorPermissionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -455,6 +456,8 @@ class DualPhoneEngine {
                     connectedDeviceName = peerName,
                     peerIp = peerAddress,
                     signalQualityLabel = if (isUsb) "USB Connected" else "Wi-Fi Direct Connected",
+                    screenPermissionState = ScreenMirrorPermissionState.WAITING,
+                    lastFrameEpochMs = 0L,
                     lastError = null
                 )
             }
@@ -505,6 +508,22 @@ class DualPhoneEngine {
                     DualPhoneProtocol.MSG_REQUEST_KEYFRAME -> {
                         _keyframeRequests.tryEmit(Unit)
                     }
+                    DualPhoneProtocol.MSG_SCREEN_PERMISSION_GRANTED -> {
+                        _telemetry.update {
+                            it.copy(
+                                screenPermissionState = ScreenMirrorPermissionState.GRANTED,
+                                signalQualityLabel = "Screen Casting Allowed"
+                            )
+                        }
+                    }
+                    DualPhoneProtocol.MSG_SCREEN_PERMISSION_DENIED -> {
+                        _telemetry.update {
+                            it.copy(
+                                screenPermissionState = ScreenMirrorPermissionState.DENIED,
+                                signalQualityLabel = "Phone 1 declined screen casting"
+                            )
+                        }
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -526,7 +545,8 @@ class DualPhoneEngine {
                         signalQualityLabel = if (isUsb) "Waiting for USB..." else "Waiting for Phone 1",
                         mirroredFps = 0,
                         uploadKbps = 0,
-                        lastFrameEpochMs = 0L
+                        lastFrameEpochMs = 0L,
+                        screenPermissionState = ScreenMirrorPermissionState.WAITING
                     )
                 }
             }
@@ -610,7 +630,12 @@ class DualPhoneEngine {
                             bytesInSec += len
                             val now = System.currentTimeMillis()
                             if (_telemetry.value.lastFrameEpochMs == 0L) {
-                                _telemetry.update { it.copy(lastFrameEpochMs = now) }
+                                _telemetry.update {
+                                    it.copy(
+                                        lastFrameEpochMs = now,
+                                        screenPermissionState = ScreenMirrorPermissionState.GRANTED
+                                    )
+                                }
                             }
                             if (now - lastStatMs >= 1000L) {
                                 val elapsed = (now - lastStatMs).coerceAtLeast(1L)
@@ -894,6 +919,7 @@ class DualPhoneEngine {
                         peerIp = connectedIp,
                         videoPort = negotiatedVideoPort,
                         signalQualityLabel = if (isUsb) "USB Connected" else "Connected to Studio",
+                        screenPermissionState = ScreenMirrorPermissionState.WAITING,
                         lastError = null
                     )
                 }
@@ -1115,6 +1141,14 @@ class DualPhoneEngine {
         scope.launch { writeLineSafe(writer, DualPhoneProtocol.encodeRequestKeyframe()) }
     }
 
+    fun sendScreenPermissionStatus(granted: Boolean) {
+        val status = if (granted) ScreenMirrorPermissionState.GRANTED else ScreenMirrorPermissionState.DENIED
+        _telemetry.update { it.copy(screenPermissionState = status) }
+        val writer = controlWriter ?: return
+        val encoded = DualPhoneProtocol.encodeScreenPermissionStatus(granted)
+        scope.launch { writeLineSafe(writer, encoded) }
+    }
+
     fun sendRemoteCommand(cmd: DualRemoteCommand): Boolean {
         val encoded = DualPhoneProtocol.encodeCommand(cmd)
         val writer = controlWriter ?: return false
@@ -1190,6 +1224,8 @@ class DualPhoneEngine {
                 latencyMs = 0,
                 mirroredFps = 0,
                 uploadKbps = 0,
+                lastFrameEpochMs = 0L,
+                screenPermissionState = ScreenMirrorPermissionState.WAITING,
                 lastError = null
             )
         }

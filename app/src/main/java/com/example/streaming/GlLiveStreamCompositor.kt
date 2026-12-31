@@ -662,7 +662,10 @@ class GlLiveStreamCompositor(
     }
 
     fun requestThumbnailNow() {
+        previewLastSwapMs = 0L
         floatingLastSwapMs = 0L
+        lastOesPollElapsedMs = 0L
+        frameAvailable.set(true)
     }
 
     /**
@@ -1166,7 +1169,6 @@ class GlLiveStreamCompositor(
         remoteGameplayBitmap: Bitmap?,
         nowElapsedMs: Long
     ) {
-        if (ZroStreamCoordinator.uiScrollInProgress.get()) return
         val minIntervalMs = if (thermalMitigationActive || isLowEndDevice) 40L else IN_APP_PREVIEW_MIN_INTERVAL_MS
         val cfg = eglConfig ?: return
 
@@ -1177,6 +1179,7 @@ class GlLiveStreamCompositor(
                 return
             }
             val surfaceChanged = boundPreviewSurface !== target.surface || previewEglSurface == EGL14.EGL_NO_SURFACE
+            if (!surfaceChanged && ZroStreamCoordinator.uiScrollInProgress.get()) return
             if (!surfaceChanged && (nowElapsedMs - previewLastSwapMs) < minIntervalMs) return
             try {
                 if (surfaceChanged) {

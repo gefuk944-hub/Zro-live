@@ -139,6 +139,7 @@ import com.example.studio.RemoteControlTileId
 import com.example.studio.ResizeCorner
 import com.example.studio.SceneLayer
 import com.example.studio.SceneSlot
+import com.example.studio.ScreenMirrorPermissionState
 import com.example.studio.StudioWorkspaceState
 import com.example.telemetry.AppConnectivitySnapshot
 import com.example.ui.components.AudioLevelMeter
@@ -1468,10 +1469,18 @@ fun DualPhoneStudioScreen(
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Text(
-                                                text = "Waiting for Phone 1 screen permission...",
+                                                text = if (dualTelemetry.screenPermissionState == ScreenMirrorPermissionState.DENIED) {
+                                                    "Phone 1 declined screen casting."
+                                                } else {
+                                                    "Waiting for Phone 1 screen permission..."
+                                                },
                                                 style = MaterialTheme.typography.labelMedium,
                                                 fontFamily = JetBrainsMonoFontFamily,
-                                                color = ZroAmber,
+                                                color = if (dualTelemetry.screenPermissionState == ScreenMirrorPermissionState.DENIED) {
+                                                    ZroLiveRed
+                                                } else {
+                                                    ZroAmber
+                                                },
                                                 textAlign = TextAlign.Center,
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,

@@ -1170,11 +1170,19 @@ private fun LayerContentVisual(
                                     .padding(10.dp)
                             ) {
                                 Text(
-                                    text = "Waiting for Phone 1 screen permission...",
+                                    text = if (dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
+                                        "Phone 1 declined screen casting."
+                                    } else {
+                                        "Waiting for Phone 1 screen permission..."
+                                    },
                                     fontSize = 10.sp,
                                     fontFamily = JetBrainsMonoFontFamily,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = ZroAmber,
+                                    color = if (dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
+                                        Color(0xFFF87171)
+                                    } else {
+                                        ZroAmber
+                                    },
                                     textAlign = TextAlign.Center,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis
@@ -1198,9 +1206,20 @@ private fun LayerContentVisual(
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = if (isPhone2) "Waiting for Phone 1 screen permission..." else "Select an authorized game capture in Live Setup",
+                            text = when {
+                                isPhone2 && dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED ->
+                                    "Phone 1 declined screen casting."
+                                isPhone2 ->
+                                    "Waiting for Phone 1 screen permission..."
+                                else ->
+                                    "Select an authorized game capture in Live Setup"
+                            },
                             fontSize = 9.sp,
-                            color = Color(0xFF6B7280),
+                            color = if (isPhone2 && dualTelemetry.screenPermissionState == com.example.studio.ScreenMirrorPermissionState.DENIED) {
+                                Color(0xFFF87171)
+                            } else {
+                                Color(0xFF6B7280)
+                            },
                             textAlign = TextAlign.Center
                         )
                     }

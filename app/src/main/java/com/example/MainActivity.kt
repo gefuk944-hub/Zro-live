@@ -79,6 +79,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -99,6 +100,7 @@ import com.example.data.model.StreamLifecycleState
 import com.example.data.model.StreamPlatform
 import com.example.data.model.YouTubeChatState
 import com.example.data.model.ZroAppSettings
+import com.example.dualphone.DualPhoneEngine
 import com.example.dualphone.DualPhoneProtocol
 import com.example.dualphone.DualRemoteCommand
 import com.example.dualphone.WifiDirectHelper
@@ -181,9 +183,20 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        ZroStreamCoordinator.setAppInForeground(true)
+    }
+
     override fun onResume() {
         super.onResume()
+        ZroStreamCoordinator.setAppInForeground(true)
         com.example.streaming.DisplayRefreshRateSync.applyHighestDisplayRefreshRate(this)
+    }
+
+    override fun onStop() {
+        ZroStreamCoordinator.setAppInForeground(false)
+        super.onStop()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -435,7 +448,10 @@ private fun ZroMainShell(
     var showFullScreenOptInDialog by remember { mutableStateOf(false) }
     var showRestrictedOverlayDialog by remember { mutableStateOf(false) }
     var waitingForOverlayGrant by remember { mutableStateOf(false) }
+    var showScreenMirrorConfirmDialog by remember { mutableStateOf(false) }
     var lastAutoCastPromptKey by remember { mutableStateOf("") }
+    val isAppInForeground by ZroStreamCoordinator.isAppInForeground.collectAsStateWithLifecycle()
+    val mirrorPromptNotifier = remember(context) { StreamNotificationManager(context.applicationContext) }
 
     // Re-check overlay permission on ON_RESUME so Floating Overlay starts automatically once granted
     DisposableEffect(lifecycleOwner, viewModel) {
@@ -470,6 +486,18 @@ private fun ZroMainShell(
                 ZroStreamCoordinator.DeepLinkTarget.VOICE_ROOM -> {
                     pushSubpage(AppSubpage.VOICE_ROOM)
                 }
+                ZroStreamCoordinator.DeepLinkTarget.SCREEN_MIRROR_PROMPT -> {
+                    mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+                    subpageStack.clear()
+                    currentTab = ZroNavTab.DUAL
+                    if (dualTelemetry.role == DualPhoneRole.PHONE1_GAMEPLAY &&
+                        dualTelemetry.linkState == DualLinkState.CONNECTED &&
+                        !streamTelemetry.captureActive
+                    ) {
+                        lastAutoCastPromptKey = "${dualTelemetry.peerIp}:${dualTelemetry.pairingToken}"
+                        showScreenMirrorConfirmDialog = true
+                    }
+                }
             }
         }
     }
@@ -498,6 +526,12 @@ private fun ZroMainShell(
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
+            if (dualTelemetry.role == DualPhoneRole.PHONE1_GAMEPLAY &&
+                dualTelemetry.linkState == DualLinkState.CONNECTED
+            ) {
+                mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+                DualPhoneEngine.shared.sendScreenPermissionStatus(granted = true)
+            }
             when (pendingCapturePurpose) {
                 PendingCapturePurpose.PREVIEW_ONLY -> {
                     viewModel.startCapturePreviewWithMediaProjection(
@@ -517,6 +551,11 @@ private fun ZroMainShell(
                 }
             }
         } else {
+            if (dualTelemetry.role == DualPhoneRole.PHONE1_GAMEPLAY &&
+                dualTelemetry.linkState == DualLinkState.CONNECTED
+            ) {
+                DualPhoneEngine.shared.sendScreenPermissionStatus(granted = false)
+            }
             viewModel.showMessage("Capture cancelled. Nothing is being recorded.")
         }
     }
@@ -748,11 +787,12 @@ private fun ZroMainShell(
         }
     }
 
-    val launchPrivacyAwareCapture: (PendingCapturePurpose, CaptureMode, Boolean) -> Unit = { purpose, mode, _ ->
+    val launchPrivacyAwareCapture: (PendingCapturePurpose, CaptureMode, Boolean) -> Unit = { purpose, mode, requestNotif ->
         pendingCapturePurpose = purpose
         val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+        if (requestNotif &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -781,17 +821,29 @@ private fun ZroMainShell(
         launchPrivacyAwareCapture(PendingCapturePurpose.PREVIEW_ONLY, settings.stream.captureMode, true)
     }
 
-    // Auto-launch screen capture consent dialog once as soon as Phone 1 connects to Phone 2
-    LaunchedEffect(dualTelemetry.role, dualTelemetry.linkState, dualTelemetry.peerIp, streamTelemetry.captureActive) {
+    // Show clean Yes / No screen-casting confirmation dialog on Phone 1 right after pairing connects
+    LaunchedEffect(
+        dualTelemetry.role,
+        dualTelemetry.linkState,
+        dualTelemetry.peerIp,
+        dualTelemetry.pairingToken,
+        streamTelemetry.captureActive,
+        isAppInForeground
+    ) {
         val connectedPhone1 = dualTelemetry.role == DualPhoneRole.PHONE1_GAMEPLAY &&
             dualTelemetry.linkState == DualLinkState.CONNECTED
         if (!connectedPhone1) {
             lastAutoCastPromptKey = ""
-        } else if (!streamTelemetry.captureActive) {
+            showScreenMirrorConfirmDialog = false
+        } else if (streamTelemetry.captureActive) {
+            showScreenMirrorConfirmDialog = false
+            mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+        } else if (isAppInForeground) {
             val promptKey = "${dualTelemetry.peerIp}:${dualTelemetry.pairingToken}"
             if (lastAutoCastPromptKey != promptKey) {
                 lastAutoCastPromptKey = promptKey
-                launchPrivacyAwareCapture(PendingCapturePurpose.PREVIEW_ONLY, settings.stream.captureMode, false)
+                mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+                showScreenMirrorConfirmDialog = true
             }
         }
     }
@@ -977,6 +1029,54 @@ private fun ZroMainShell(
                     modifier = Modifier.testTag("overlay_dialog_app_info_btn")
                 ) {
                     Text("Open App Info", maxLines = 1)
+                }
+            }
+        )
+    }
+
+    if (showScreenMirrorConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = {},
+            properties = DialogProperties(
+                dismissOnBackPress = false,
+                dismissOnClickOutside = false
+            ),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Start Screen Mirroring?", color = Color.White) },
+            text = {
+                Text(
+                    "Connected to Phone 2 Studio. Do you want to allow screen casting now?",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showScreenMirrorConfirmDialog = false
+                        mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+                        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            settings.stream.captureMode
+                        } else {
+                            CaptureMode.FULL_SCREEN
+                        }
+                        launchPrivacyAwareCapture(PendingCapturePurpose.PREVIEW_ONLY, mode, false)
+                    },
+                    modifier = Modifier.testTag("screen_mirror_yes_btn")
+                ) {
+                    Text("YES", maxLines = 1)
+                }
+            },
+            dismissButton = {
+                OutlinedButton(
+                    onClick = {
+                        showScreenMirrorConfirmDialog = false
+                        mirrorPromptNotifier.cancelScreenMirrorPromptNotification()
+                        DualPhoneEngine.shared.sendScreenPermissionStatus(granted = false)
+                        viewModel.showMessage("Screen casting declined. You can tap Allow Screen Capture anytime.")
+                    },
+                    modifier = Modifier.testTag("screen_mirror_no_btn")
+                ) {
+                    Text("NO", maxLines = 1)
                 }
             }
         )

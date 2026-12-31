@@ -1475,6 +1475,7 @@ class FloatingOverlayService : Service() {
                     }
                 }
             }
+            iv?.setImageDrawable(null)
             iv?.visibility = View.GONE
             previewHintText?.visibility = View.GONE
         } else {
