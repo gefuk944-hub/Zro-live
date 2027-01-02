@@ -70,6 +70,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,6 +97,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
@@ -187,7 +189,7 @@ fun StudioCanvasPreview(
     val resolvedLocalFrame = localCapturedFrame ?: liveLocalFrame
     val activeScene = workspace.activeScene
     val aspect = if (activeScene.isVertical) 9f / 16f else 16f / 9f
-    var isActivelyDraggingLayer by remember { mutableStateOf(false) }
+    var activeDraggingLayerId by remember { mutableStateOf<String?>(null) }
     val borderColor = when {
         workspace.brbActive -> ZroAmber.copy(alpha = 0.85f)
         activeScene.sceneLocked -> ZroAmber.copy(alpha = 0.7f)
@@ -230,6 +232,23 @@ fun StudioCanvasPreview(
             } else {
                 preferredW
             }
+            val latestScene by rememberUpdatedState(scene)
+            val latestWorkspace by rememberUpdatedState(workspace)
+            val latestInteractive by rememberUpdatedState(interactive)
+            val latestWebInteractLayerId by rememberUpdatedState(webInteractLayerId)
+            val latestCropModeActive by rememberUpdatedState(cropModeActive)
+            val latestOnSelectLayer by rememberUpdatedState(onSelectLayer)
+            val latestOnMoveLayerTo by rememberUpdatedState(onMoveLayerTo)
+            val latestOnMoveLayerBy by rememberUpdatedState(onMoveLayerBy)
+            val latestOnDragFinished by rememberUpdatedState(onDragFinished)
+            val latestActiveDraggingLayerId by rememberUpdatedState(activeDraggingLayerId)
+
+            DisposableEffect(scene.slot) {
+                onDispose {
+                    activeDraggingLayerId = null
+                }
+            }
+
             BoxWithConstraints(
                 modifier = Modifier
                     .width(fittedW)
@@ -238,8 +257,170 @@ fun StudioCanvasPreview(
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color(0xFF0B0E14))
                     .clipToBounds()
-                    .clickable(enabled = interactive && webInteractLayerId == null && !isActivelyDraggingLayer) {
-                        onSelectLayer(null)
+                    .pointerInput(scene.slot) {
+                        awaitEachGesture {
+                            if (!latestInteractive) return@awaitEachGesture
+                            val down = awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial
+                            )
+                            // If a gesture is actively dragging right now, ignore extra pointers
+                            if (latestActiveDraggingLayerId != null) return@awaitEachGesture
+
+                            val ws = latestWorkspace
+                            val activeSc = latestScene
+                            // Use exact PointerInputScope layout size to prevent stale 1f hit-test races
+                            val cw = size.width.toFloat().coerceAtLeast(1f)
+                            val ch = size.height.toFloat().coerceAtLeast(1f)
+                            val webId = latestWebInteractLayerId
+                            val isCropActive = latestCropModeActive
+
+                            // If user tapped inside an active Interact-Web layer, let WebView own the gesture
+                            if (webId != null) {
+                                val webLayer = activeSc.layers.firstOrNull { it.id == webId && it.visible }
+                                if (webLayer != null && CanvasGestureMath.hitTestRotatedLayer(down.position.x, down.position.y, webLayer, cw, ch)) {
+                                    return@awaitEachGesture
+                                }
+                            }
+
+                            // Keep resize / crop handles on the currently selected layer responsive
+                            val latestSelectedId = ws.selectedLayerId
+                            val selectedForHandles = if (latestSelectedId != null && !activeSc.sceneLocked && webId != latestSelectedId) {
+                                activeSc.layers.firstOrNull { it.id == latestSelectedId && CanvasGestureMath.isLayerInteractive(it, ws) }
+                            } else null
+                            if (selectedForHandles != null) {
+                                if (isCropActive) {
+                                    if (CanvasGestureMath.isOnCropEdgeHandle(
+                                            px = down.position.x,
+                                            py = down.position.y,
+                                            layer = selectedForHandles,
+                                            canvasWidthPx = cw,
+                                            canvasHeightPx = ch,
+                                            handleThicknessPx = 18f * density
+                                        )
+                                    ) {
+                                        return@awaitEachGesture
+                                    }
+                                } else {
+                                    val handleRadius = CanvasGestureMath.effectiveHandleRadiusPx(
+                                        layer = selectedForHandles,
+                                        canvasWidthPx = cw,
+                                        canvasHeightPx = ch,
+                                        baseRadiusPx = 10f * density
+                                    )
+                                    val isCompact = minOf(
+                                        selectedForHandles.width * cw,
+                                        selectedForHandles.height * ch
+                                    ) < 100f * density
+                                    if (CanvasGestureMath.isOnLayerHandle(
+                                            px = down.position.x,
+                                            py = down.position.y,
+                                            layer = selectedForHandles,
+                                            canvasWidthPx = cw,
+                                            canvasHeightPx = ch,
+                                            handleRadiusPx = handleRadius,
+                                            cornersOnly = isCompact
+                                        )
+                                    ) {
+                                        return@awaitEachGesture
+                                    }
+                                }
+                            }
+
+                            // Strict top-to-bottom z-order hit-testing:
+                            // Facecam -> Live Chat -> Sponsor/Overlays -> Banners -> Gameplay Capture LAST
+                            val hitLayer = if (activeSc.sceneLocked) {
+                                null
+                            } else {
+                                CanvasGestureMath.resolveHitLayer(
+                                    px = down.position.x,
+                                    py = down.position.y,
+                                    layers = activeSc.layers,
+                                    selectedLayerId = latestSelectedId,
+                                    canvasWidthPx = cw,
+                                    canvasHeightPx = ch,
+                                    isInteractive = { l -> CanvasGestureMath.isLayerInteractive(l, ws) }
+                                )
+                            }
+
+                            val pointerId = down.id
+                            val startPos = down.position
+                            val touchSlopPx = viewConfiguration.touchSlop
+
+                            if (hitLayer == null) {
+                                // Empty space: deselect ONLY on a clean short tap outside all layers
+                                var moved = false
+                                var hadActiveDrag = false
+                                while (true) {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Main)
+                                    if (latestActiveDraggingLayerId != null) {
+                                        hadActiveDrag = true
+                                    }
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if ((change.position - startPos).getDistance() > touchSlopPx) {
+                                        moved = true
+                                    }
+                                    if (!change.pressed) {
+                                        if (!moved && !hadActiveDrag && latestActiveDraggingLayerId == null && webId == null) {
+                                            latestOnSelectLayer(null)
+                                        }
+                                        break
+                                    }
+                                }
+                                return@awaitEachGesture
+                            }
+
+                            // Pointer-lock this gesture strictly to hitLayer until finger-up / cancel.
+                            // Consuming down + move on Initial pass guarantees parent LazyColumn / ScrollView
+                            // and background Gameplay Capture never steal the touch.
+                            down.consume()
+                            val activeLayerId = hitLayer.id
+                            activeDraggingLayerId = activeLayerId
+                            if (ws.selectedLayerId != activeLayerId) {
+                                latestOnSelectLayer(activeLayerId)
+                            }
+                            val startLayerX = hitLayer.x
+                            val startLayerY = hitLayer.y
+                            var lastPos = startPos
+                            var dragging = false
+                            val dragSlopPx = touchSlopPx * 0.15f
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    if (!change.pressed) {
+                                        change.consume()
+                                        break
+                                    }
+                                    // Consume every move event while locked so parents/scroll containers cannot steal it
+                                    change.consume()
+                                    val delta = change.position - lastPos
+                                    if (!dragging && (change.position - startPos).getDistance() >= dragSlopPx) {
+                                        dragging = true
+                                    }
+                                    if (dragging && (delta.x != 0f || delta.y != 0f)) {
+                                        lastPos = change.position
+                                        val moveTo = latestOnMoveLayerTo
+                                        if (moveTo != null) {
+                                            moveTo(
+                                                activeLayerId,
+                                                startLayerX + (change.position.x - startPos.x) / cw,
+                                                startLayerY + (change.position.y - startPos.y) / ch
+                                            )
+                                        } else {
+                                            latestOnMoveLayerBy(activeLayerId, delta.x / cw, delta.y / ch)
+                                        }
+                                    }
+                                }
+                            } finally {
+                                if (activeDraggingLayerId == activeLayerId) {
+                                    activeDraggingLayerId = null
+                                }
+                                if (dragging) {
+                                    latestOnDragFinished()
+                                }
+                            }
+                        }
                     }
                     .testTag("studio_canvas_surface")
             ) {
@@ -258,11 +439,15 @@ fun StudioCanvasPreview(
                     !workspace.brbActive &&
                     !scene.layers.any { it.visible && it.type == LayerSourceType.GAMEPLAY_SCREEN && it.graphicAdjustment.chromaKey.enabled }
 
-                val sortedLayers = scene.layers.sortedBy { it.zIndex }
+                val sortedLayers = scene.layers.sortedWith(
+                    compareBy<SceneLayer> { it.zIndex }
+                        .thenBy { CanvasGestureMath.layerHitPriority(it) }
+                )
                 val keepPersistentPhone2Mirror = isPhone2Preview && isDualConnected && mirroredFrame == null && !isCaptureOrLive
-                val sceneShowsGameplay = !workspace.brbActive && scene.layers.any {
+                val activeGameplayLayer = sortedLayers.firstOrNull {
                     it.visible && it.type == LayerSourceType.GAMEPLAY_SCREEN
                 }
+                val sceneShowsGameplay = !workspace.brbActive && activeGameplayLayer != null
                 val backgroundLayers = if (keepPersistentPhone2Mirror) {
                     sortedLayers.filter { it.type == LayerSourceType.BACKGROUND }
                 } else {
@@ -275,6 +460,7 @@ fun StudioCanvasPreview(
                 }
                 if (!showUnifiedGlCompositedPreview && backgroundLayers.isNotEmpty()) {
                     backgroundLayers.forEach { layer ->
+                        key(layer.id) {
                         if (layer.visible) {
                             StudioLayerNode(
                                 layer = layer,
@@ -299,12 +485,12 @@ fun StudioCanvasPreview(
                                 reducedMotion = reducedMotion,
                                 onSelect = { onSelectLayer(layer.id) },
                                 onMoveBy = { dx, dy ->
-                                    isActivelyDraggingLayer = true
+                                    activeDraggingLayerId = layer.id
                                     onMoveLayerBy(layer.id, dx, dy)
                                 },
                                 onMoveTo = onMoveLayerTo?.let { cb ->
                                     { rx, ry ->
-                                        isActivelyDraggingLayer = true
+                                        activeDraggingLayerId = layer.id
                                         cb(layer.id, rx, ry)
                                     }
                                 },
@@ -316,7 +502,7 @@ fun StudioCanvasPreview(
                                     onResizeLayerCorner(layer.id, corner, dx, dy, if (isCorner) layer.lockAspectRatio else false)
                                 },
                                 onDragFinished = {
-                                    isActivelyDraggingLayer = false
+                                    if (activeDraggingLayerId == layer.id) activeDraggingLayerId = null
                                     onDragFinished()
                                 },
                                 onReconnectPeer = onReconnectPeer,
@@ -328,12 +514,31 @@ fun StudioCanvasPreview(
                                 }
                             )
                         }
+                        }
                     }
                 }
                 if (keepPersistentPhone2Mirror) {
                     // Keep the H.264 decoder Surface permanently alive across Scene 1/2/3/4 switches
-                    // so returning to Scene 1 reveals the live warm frame instantaneously with zero black flash!
+                    // AND bind its exact position/size/rotation/opacity directly to the Capture: Gameplay layer!
                     var keepAliveSurface by remember { mutableStateOf<Surface?>(null) }
+                    val density = LocalDensity.current
+                    val gpX = activeGameplayLayer?.x ?: 0f
+                    val gpY = activeGameplayLayer?.y ?: 0f
+                    val gpW = (activeGameplayLayer?.width ?: 1f).coerceIn(0.05f, 2f)
+                    val gpH = (activeGameplayLayer?.height ?: 1f).coerceIn(0.05f, 2f)
+                    val gpRot = activeGameplayLayer?.rotationDeg ?: 0f
+                    val gpAlpha = if (sceneShowsGameplay) {
+                        (activeGameplayLayer?.opacity ?: 1f).coerceIn(0.05f, 1f)
+                    } else {
+                        0f
+                    }
+                    val gpWDp = with(density) { (gpW * canvasWidthPx).toDp() }
+                    val gpHDp = with(density) { (gpH * canvasHeightPx).toDp() }
+                    val latestMirrorW by rememberUpdatedState(dualTelemetry.mirroredWidth)
+                    val latestMirrorH by rememberUpdatedState(dualTelemetry.mirroredHeight)
+                    val latestMirrorRot by rememberUpdatedState(dualTelemetry.mirroredRotation)
+                    val latestMirrorFill by rememberUpdatedState(dualTelemetry.mirrorFillMode)
+
                     DisposableEffect(Unit) {
                         onDispose {
                             com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
@@ -342,14 +547,22 @@ fun StudioCanvasPreview(
                         }
                     }
                     fun applyMirrorTransform(tv: TextureView) {
-                        if (tv.width <= 0 || tv.height <= 0 || dualTelemetry.mirroredWidth <= 0 || dualTelemetry.mirroredHeight <= 0) return
+                        val vw = tv.width
+                        val vh = tv.height
+                        if (vw <= 0 || vh <= 0) return
+                        val mw = latestMirrorW
+                        val mh = latestMirrorH
+                        if (mw <= 0 || mh <= 0) {
+                            runCatching { tv.setTransform(android.graphics.Matrix()) }
+                            return
+                        }
                         val m = com.example.dualphone.DualMirrorCodecConfig.computeTextureViewTransformMatrix(
-                            viewW = tv.width,
-                            viewH = tv.height,
-                            videoW = dualTelemetry.mirroredWidth,
-                            videoH = dualTelemetry.mirroredHeight,
-                            rotationDeg = dualTelemetry.mirroredRotation,
-                            fillCrop = dualTelemetry.mirrorFillMode
+                            viewW = vw,
+                            viewH = vh,
+                            videoW = mw,
+                            videoH = mh,
+                            rotationDeg = latestMirrorRot,
+                            fillCrop = latestMirrorFill
                         )
                         runCatching { tv.setTransform(m) }
                     }
@@ -359,16 +572,21 @@ fun StudioCanvasPreview(
                                 isOpaque = true
                                 isClickable = false
                                 isFocusable = false
+                                isFocusableInTouchMode = false
+                                setOnTouchListener { _, _ -> false }
+                                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                                    (v as? TextureView)?.let { applyMirrorTransform(it) }
+                                }
                                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                     override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                         runCatching { keepAliveSurface?.release() }
                                         val surf = runCatching { Surface(st) }.getOrNull()?.takeIf { it.isValid }
                                         keepAliveSurface = surf
                                         com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(surf)
-                                        applyMirrorTransform(this@apply)
+                                        post { applyMirrorTransform(this@apply) }
                                     }
                                     override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                                        applyMirrorTransform(this@apply)
+                                        post { applyMirrorTransform(this@apply) }
                                     }
                                     override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                                         com.example.dualphone.DualPhoneEngine.shared.setPreviewDecoderSurface(null)
@@ -380,10 +598,19 @@ fun StudioCanvasPreview(
                                 }
                             }
                         },
-                        update = { tv -> applyMirrorTransform(tv) },
+                        update = { tv ->
+                            applyMirrorTransform(tv)
+                            tv.post { applyMirrorTransform(tv) }
+                        },
                         modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer { alpha = if (sceneShowsGameplay) 1f else 0f }
+                            .graphicsLayer {
+                                translationX = gpX * canvasWidthPx
+                                translationY = gpY * canvasHeightPx
+                                rotationZ = gpRot
+                                alpha = gpAlpha
+                            }
+                            .size(width = gpWDp, height = gpHDp)
+                            .clipToBounds()
                             .testTag("persistent_phone2_mirror_surface")
                     )
                 }
@@ -396,6 +623,7 @@ fun StudioCanvasPreview(
                             .testTag("live_gl_capture_preview_surface")
                     )
                 } else foregroundLayers.forEach { layer ->
+                    key(layer.id) {
                     val isGameplayOrBg = layer.type == LayerSourceType.GAMEPLAY_SCREEN ||
                         layer.type == LayerSourceType.BACKGROUND ||
                         layer.type == LayerSourceType.BRB_BANNER ||
@@ -437,12 +665,12 @@ fun StudioCanvasPreview(
                             reducedMotion = reducedMotion,
                             onSelect = { onSelectLayer(layer.id) },
                             onMoveBy = { dx, dy ->
-                                isActivelyDraggingLayer = true
+                                activeDraggingLayerId = layer.id
                                 onMoveLayerBy(layer.id, dx, dy)
                             },
                             onMoveTo = onMoveLayerTo?.let { cb ->
                                 { rx, ry ->
-                                    isActivelyDraggingLayer = true
+                                    activeDraggingLayerId = layer.id
                                     cb(layer.id, rx, ry)
                                 }
                             },
@@ -454,7 +682,7 @@ fun StudioCanvasPreview(
                                 onResizeLayerCorner(layer.id, corner, dx, dy, if (isCorner) layer.lockAspectRatio else false)
                             },
                             onDragFinished = {
-                                isActivelyDraggingLayer = false
+                                if (activeDraggingLayerId == layer.id) activeDraggingLayerId = null
                                 onDragFinished()
                             },
                             onReconnectPeer = onReconnectPeer,
@@ -465,6 +693,7 @@ fun StudioCanvasPreview(
                                 { sx, sy -> cb(layer.id, sx, sy) }
                             }
                         )
+                    }
                     }
                 }
 
@@ -482,16 +711,21 @@ fun StudioCanvasPreview(
                             layer = selectedLayer,
                             canvasWidthPx = canvasWidthPx,
                             canvasHeightPx = canvasHeightPx,
+                            onCropStart = { activeDraggingLayerId = selectedLayer.id },
                             onCropEdge = { edge, delta ->
                                 onCropLayerEdge(selectedLayer.id, edge, delta)
                             },
-                            onDragFinished = onDragFinished
+                            onDragFinished = {
+                                if (activeDraggingLayerId == selectedLayer.id) activeDraggingLayerId = null
+                                onDragFinished()
+                            }
                         )
                     } else {
                         SelectedLayerHandlesOverlay(
                             layer = selectedLayer,
                             canvasWidthPx = canvasWidthPx,
                             canvasHeightPx = canvasHeightPx,
+                            onDragStart = { activeDraggingLayerId = selectedLayer.id },
                             onResizeCorner = { corner, dx, dy ->
                                 val isCorner = corner == ResizeCorner.TOP_LEFT ||
                                     corner == ResizeCorner.TOP_RIGHT ||
@@ -505,8 +739,35 @@ fun StudioCanvasPreview(
                                     if (isCorner) selectedLayer.lockAspectRatio else false
                                 )
                             },
-                            onDragFinished = onDragFinished
+                            onDragFinished = {
+                                if (activeDraggingLayerId == selectedLayer.id) activeDraggingLayerId = null
+                                onDragFinished()
+                            }
                         )
+                    }
+                } else if (interactive && selectedLayer != null && (scene.sceneLocked || selectedLayer.locked)) {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .testTag("layer_locked_canvas_badge"),
+                        shape = RoundedCornerShape(4.dp),
+                        color = ZroAmber
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(Icons.Rounded.Lock, contentDescription = null, tint = Color.Black, modifier = Modifier.size(10.dp))
+                            Text(
+                                text = if (scene.sceneLocked) "SCENE LOCKED" else "${selectedLayer.name.uppercase()} LOCKED",
+                                fontSize = 8.sp,
+                                fontFamily = JetBrainsMonoFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.Black
+                            )
+                        }
                     }
                 }
 
@@ -707,68 +968,9 @@ private fun StudioLayerNode(
                 }
             }
 
-            // Transparent top-most edit gesture layer so AndroidView-backed layers (Facecam PreviewView,
-            // Browser WebView, Video) NEVER swallow drag/tap events in Edit Layout mode.
-            // Omitted when locked (strict pass-through) or when Interact Web mode is active.
-            if (canEdit) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(layer.id) {
-                            awaitEachGesture {
-                                val down = awaitFirstDown(requireUnconsumed = false)
-                                down.consume()
-                                latestOnSelect()
-                                val pointerId = down.id
-                                var lastPos = down.position
-                                var dragging = false
-                                val touchSlopPx = viewConfiguration.touchSlop
-                                dragRawX = latestLayerX
-                                dragRawY = latestLayerY
-                                try {
-                                    while (true) {
-                                        val event = awaitPointerEvent()
-                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
-                                        if (!change.pressed) {
-                                            change.consume()
-                                            break
-                                        }
-                                        val delta = change.position - lastPos
-                                        if (!dragging && delta.getDistance() >= touchSlopPx * 0.5f) {
-                                            dragging = true
-                                        }
-                                        if (dragging) {
-                                            change.consume()
-                                            lastPos = change.position
-                                            val cw = latestCanvasWidthPx.coerceAtLeast(1f)
-                                            val ch = latestCanvasHeightPx.coerceAtLeast(1f)
-                                            val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
-                                                localDx = delta.x,
-                                                localDy = delta.y,
-                                                rotationDeg = latestRotationDeg
-                                            )
-                                            val dx = canvasDxPx / cw
-                                            val dy = canvasDyPx / ch
-                                            val moveTo = latestOnMoveTo
-                                            if (moveTo != null) {
-                                                dragRawX += dx
-                                                dragRawY += dy
-                                                moveTo(dragRawX, dragRawY)
-                                            } else {
-                                                latestOnMoveBy(dx, dy)
-                                            }
-                                        }
-                                    }
-                                } finally {
-                                    if (dragging) {
-                                        latestOnDragFinished()
-                                    }
-                                }
-                            }
-                        }
-                        .testTag("canvas_layer_drag_handle_${layer.id}")
-                )
-            }
+            // Layer dragging & selection are owned by the single un-translated canvas-level pointer-locked
+            // handler on studio_canvas_surface so dragging a Facecam or layer never drifts or deselects
+            // when the finger moves fast outside the layer's box.
 
             // Crisp amber indicator along exact visible cropped border when in Crop Mode
             if (selected && cropModeActive) {
@@ -809,17 +1011,25 @@ private fun SelectedLayerHandlesOverlay(
     layer: SceneLayer,
     canvasWidthPx: Float,
     canvasHeightPx: Float,
+    onDragStart: () -> Unit = {},
     onResizeCorner: (ResizeCorner, Float, Float) -> Unit,
     onDragFinished: () -> Unit
 ) {
     val density = LocalDensity.current
-    val handleTouchDp = 32.dp
-    val handlePx = with(density) { handleTouchDp.toPx() }
+    val effectiveRadiusPx = CanvasGestureMath.effectiveHandleRadiusPx(
+        layer = layer,
+        canvasWidthPx = canvasWidthPx,
+        canvasHeightPx = canvasHeightPx,
+        baseRadiusPx = 10f * density.density
+    )
+    val handlePx = (effectiveRadiusPx * 2f).coerceAtLeast(16f)
+    val handleTouchDp = with(density) { handlePx.toDp() }
     val halfHandlePx = handlePx / 2f
     val leftPx = layer.x * canvasWidthPx
     val topPx = layer.y * canvasHeightPx
     val widthPx = (layer.width * canvasWidthPx).coerceAtLeast(1f)
     val heightPx = (layer.height * canvasHeightPx).coerceAtLeast(1f)
+    val isCompactLayer = minOf(widthPx, heightPx) < 100f * density.density
     val cx = leftPx + widthPx / 2f
     val cy = topPx + heightPx / 2f
     val rad = Math.toRadians(layer.rotationDeg.toDouble())
@@ -840,6 +1050,7 @@ private fun SelectedLayerHandlesOverlay(
 
     val halfW = widthPx / 2f
     val halfH = heightPx / 2f
+    val latestOnDragStart by rememberUpdatedState(onDragStart)
     val latestOnResizeCorner by rememberUpdatedState(onResizeCorner)
     val latestOnDragFinished by rememberUpdatedState(onDragFinished)
 
@@ -860,16 +1071,25 @@ private fun SelectedLayerHandlesOverlay(
             }
         }
 
-        val handles = listOf(
-            Triple(ResizeCorner.TOP_LEFT, "handle_tl", rotatedHandleOffset(-halfW, -halfH)),
-            Triple(ResizeCorner.TOP_RIGHT, "handle_tr", rotatedHandleOffset(halfW, -halfH)),
-            Triple(ResizeCorner.BOTTOM_LEFT, "handle_bl", rotatedHandleOffset(-halfW, halfH)),
-            Triple(ResizeCorner.BOTTOM_RIGHT, "handle_br", rotatedHandleOffset(halfW, halfH)),
-            Triple(ResizeCorner.TOP_CENTER, "handle_tc", rotatedHandleOffset(0f, -halfH)),
-            Triple(ResizeCorner.BOTTOM_CENTER, "handle_bc", rotatedHandleOffset(0f, halfH)),
-            Triple(ResizeCorner.CENTER_LEFT, "handle_cl", rotatedHandleOffset(-halfW, 0f)),
-            Triple(ResizeCorner.CENTER_RIGHT, "handle_cr", rotatedHandleOffset(halfW, 0f))
-        )
+        val handles = if (isCompactLayer) {
+            listOf(
+                Triple(ResizeCorner.TOP_LEFT, "handle_tl", rotatedHandleOffset(-halfW, -halfH)),
+                Triple(ResizeCorner.TOP_RIGHT, "handle_tr", rotatedHandleOffset(halfW, -halfH)),
+                Triple(ResizeCorner.BOTTOM_LEFT, "handle_bl", rotatedHandleOffset(-halfW, halfH)),
+                Triple(ResizeCorner.BOTTOM_RIGHT, "handle_br", rotatedHandleOffset(halfW, halfH))
+            )
+        } else {
+            listOf(
+                Triple(ResizeCorner.TOP_LEFT, "handle_tl", rotatedHandleOffset(-halfW, -halfH)),
+                Triple(ResizeCorner.TOP_RIGHT, "handle_tr", rotatedHandleOffset(halfW, -halfH)),
+                Triple(ResizeCorner.BOTTOM_LEFT, "handle_bl", rotatedHandleOffset(-halfW, halfH)),
+                Triple(ResizeCorner.BOTTOM_RIGHT, "handle_br", rotatedHandleOffset(halfW, halfH)),
+                Triple(ResizeCorner.TOP_CENTER, "handle_tc", rotatedHandleOffset(0f, -halfH)),
+                Triple(ResizeCorner.BOTTOM_CENTER, "handle_bc", rotatedHandleOffset(0f, halfH)),
+                Triple(ResizeCorner.CENTER_LEFT, "handle_cl", rotatedHandleOffset(-halfW, 0f)),
+                Triple(ResizeCorner.CENTER_RIGHT, "handle_cr", rotatedHandleOffset(halfW, 0f))
+            )
+        }
 
         handles.forEach { (corner, tag, offset) ->
             TransformBoundaryHandle(
@@ -880,6 +1100,7 @@ private fun SelectedLayerHandlesOverlay(
                 canvasWidthPx = canvasWidthPx,
                 canvasHeightPx = canvasHeightPx,
                 rotationDeg = layer.rotationDeg,
+                onStart = { latestOnDragStart() },
                 onResize = { dx, dy -> latestOnResizeCorner(corner, dx, dy) },
                 onEnd = { latestOnDragFinished() }
             )
@@ -896,9 +1117,11 @@ private fun TransformBoundaryHandle(
     canvasWidthPx: Float,
     canvasHeightPx: Float,
     rotationDeg: Float = 0f,
+    onStart: () -> Unit = {},
     onResize: (Float, Float) -> Unit,
     onEnd: () -> Unit
 ) {
+    val latestStart by rememberUpdatedState(onStart)
     val latestResize by rememberUpdatedState(onResize)
     val latestEnd by rememberUpdatedState(onEnd)
     val latestRotation by rememberUpdatedState(rotationDeg)
@@ -911,22 +1134,39 @@ private fun TransformBoundaryHandle(
         modifier = modifier
             .size(handleSizeDp)
             .pointerInput(corner, canvasWidthPx, canvasHeightPx) {
-                detectDragGestures(
-                    onDragEnd = { latestEnd() },
-                    onDragCancel = { latestEnd() },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        val (localDxPx, localDyPx) = if (kotlin.math.abs(latestRotation) > 0.5f) {
-                            val rad = Math.toRadians((-latestRotation).toDouble())
-                            val c = cos(rad).toFloat()
-                            val s = sin(rad).toFloat()
-                            (dragAmount.x * c - dragAmount.y * s) to (dragAmount.x * s + dragAmount.y * c)
-                        } else {
-                            dragAmount.x to dragAmount.y
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    var lastPos = down.position
+                    latestStart()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            val dragAmount = change.position - lastPos
+                            lastPos = change.position
+                            if (dragAmount.x != 0f || dragAmount.y != 0f) {
+                                val (localDxPx, localDyPx) = if (kotlin.math.abs(latestRotation) > 0.5f) {
+                                    val rad = Math.toRadians((-latestRotation).toDouble())
+                                    val c = cos(rad).toFloat()
+                                    val s = sin(rad).toFloat()
+                                    (dragAmount.x * c - dragAmount.y * s) to (dragAmount.x * s + dragAmount.y * c)
+                                } else {
+                                    dragAmount.x to dragAmount.y
+                                }
+                                latestResize(localDxPx / canvasWidthPx, localDyPx / canvasHeightPx)
+                            }
                         }
-                        latestResize(localDxPx / canvasWidthPx, localDyPx / canvasHeightPx)
+                    } finally {
+                        latestEnd()
                     }
-                )
+                }
             }
             .testTag(tag),
         contentAlignment = Alignment.Center
@@ -963,6 +1203,195 @@ object CanvasGestureMath {
         val s = sin(rad).toFloat()
         return (localDx * c - localDy * s) to (localDx * s + localDy * c)
     }
+
+    /**
+     * Hit-tests a pointer coordinate `(px, py)` in un-translated parent canvas pixel space
+     * against a (possibly rotated) [SceneLayer] rectangle.
+     */
+    fun hitTestRotatedLayer(
+        px: Float,
+        py: Float,
+        layer: SceneLayer,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float
+    ): Boolean {
+        val left = layer.x * canvasWidthPx
+        val top = layer.y * canvasHeightPx
+        val w = (layer.width * canvasWidthPx).coerceAtLeast(1f)
+        val h = (layer.height * canvasHeightPx).coerceAtLeast(1f)
+        val cx = left + w * 0.5f
+        val cy = top + h * 0.5f
+        val dx = px - cx
+        val dy = py - cy
+        val (localX, localY) = if (kotlin.math.abs(layer.rotationDeg) > 0.5f) {
+            val rad = Math.toRadians((-layer.rotationDeg).toDouble())
+            val c = cos(rad).toFloat()
+            val s = sin(rad).toFloat()
+            (dx * c - dy * s) to (dx * s + dy * c)
+        } else {
+            dx to dy
+        }
+        return localX >= -w * 0.5f && localX <= w * 0.5f &&
+            localY >= -h * 0.5f && localY <= h * 0.5f
+    }
+
+    /**
+     * Strict hit-test tie-break priority matching visual draw order from topmost overlay down
+     * to background Gameplay Capture so Facecam/overlays always beat Gameplay Capture.
+     */
+    fun layerHitPriority(layer: SceneLayer): Int = when (layer.type) {
+        LayerSourceType.WEBCAM -> 40
+        LayerSourceType.CHAT_OVERLAY -> 30
+        LayerSourceType.BRB_BANNER,
+        LayerSourceType.ENDING_BANNER -> 10
+        LayerSourceType.GAMEPLAY_SCREEN -> -10
+        LayerSourceType.BACKGROUND -> -20
+        else -> 20 // Sponsor/Branding Bar, Text, Images, GIFs, Logos, Web/Browser, Video Overlays
+    }
+
+    /**
+     * Single shared visibility + lock predicate so canvas hit-testing matches drawn layers exactly.
+     * Locked or hidden layers are always skipped so touches pass through cleanly.
+     */
+    fun isLayerInteractive(layer: SceneLayer, workspace: StudioWorkspaceState): Boolean {
+        val isGameplayOrBg = layer.type == LayerSourceType.GAMEPLAY_SCREEN ||
+            layer.type == LayerSourceType.BACKGROUND ||
+            layer.type == LayerSourceType.BRB_BANNER ||
+            layer.type == LayerSourceType.ENDING_BANNER
+        val hiddenByBrb = workspace.brbActive &&
+            (layer.type == LayerSourceType.GAMEPLAY_SCREEN || layer.type == LayerSourceType.WEBCAM)
+        val hiddenByCamOff = layer.type == LayerSourceType.WEBCAM && !workspace.cameraEnabled
+        return layer.visible &&
+            !layer.locked &&
+            !hiddenByBrb &&
+            !hiddenByCamOff &&
+            (isGameplayOrBg || workspace.overlaysGlobalVisible) &&
+            (layer.type != LayerSourceType.CHAT_OVERLAY || workspace.chatOverlayEnabled)
+    }
+
+    /**
+     * Resolves the winning interactive layer at `(px, py)` in canvas pixels using:
+     * 1) Locked/hidden layers skipped via [isInteractive].
+     * 2) Sticky priority for an already-selected overlay (non-background/gameplay) when touched
+     *    inside its bounds so touching Facecam keeps Facecam active instead of jumping to Gameplay.
+     * 3) Strict reverse draw order (`zIndex` desc, then [layerHitPriority] desc) so topmost
+     *    overlays (`Facecam`, `Live Chat`, `Sponsor / Branding Bar`) always win over `Gameplay Capture`.
+     */
+    fun resolveHitLayer(
+        px: Float,
+        py: Float,
+        layers: List<SceneLayer>,
+        selectedLayerId: String?,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float,
+        isInteractive: (SceneLayer) -> Boolean
+    ): SceneLayer? {
+        val interactiveLayers = layers.filter(isInteractive)
+        if (interactiveLayers.isEmpty()) return null
+
+        if (selectedLayerId != null) {
+            val selected = interactiveLayers.firstOrNull { it.id == selectedLayerId }
+            val isFullBackground = selected?.type == LayerSourceType.GAMEPLAY_SCREEN ||
+                selected?.type == LayerSourceType.BACKGROUND
+            if (selected != null && !isFullBackground &&
+                hitTestRotatedLayer(px, py, selected, canvasWidthPx, canvasHeightPx)
+            ) {
+                return selected
+            }
+        }
+
+        return interactiveLayers
+            .sortedWith(
+                compareByDescending<SceneLayer> { it.zIndex }
+                    .thenByDescending { layerHitPriority(it) }
+            )
+            .firstOrNull { l ->
+                hitTestRotatedLayer(px, py, l, canvasWidthPx, canvasHeightPx)
+            }
+    }
+
+    /**
+     * Scales transform-handle hit radius down for compact layers like Facecam so the 8 handles
+     * never swallow the entire draggable interior body.
+     */
+    fun effectiveHandleRadiusPx(
+        layer: SceneLayer,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float,
+        baseRadiusPx: Float
+    ): Float {
+        val layerWpx = (layer.width * canvasWidthPx).coerceAtLeast(1f)
+        val layerHpx = (layer.height * canvasHeightPx).coerceAtLeast(1f)
+        return minOf(baseRadiusPx, minOf(layerWpx, layerHpx) * 0.16f)
+    }
+
+    /**
+     * Returns true if `(px, py)` in canvas pixels falls within [handleRadiusPx] of the transform
+     * handles of [layer] (4 corner handles when [cornersOnly] is true on compact layers like
+     * Facecam, so side edges and interior stay freely draggable).
+     */
+    fun isOnLayerHandle(
+        px: Float,
+        py: Float,
+        layer: SceneLayer,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float,
+        handleRadiusPx: Float,
+        cornersOnly: Boolean = false
+    ): Boolean {
+        val left = layer.x * canvasWidthPx
+        val top = layer.y * canvasHeightPx
+        val w = (layer.width * canvasWidthPx).coerceAtLeast(1f)
+        val h = (layer.height * canvasHeightPx).coerceAtLeast(1f)
+        val cx = left + w * 0.5f
+        val cy = top + h * 0.5f
+        val dx = px - cx
+        val dy = py - cy
+        val (localX, localY) = if (kotlin.math.abs(layer.rotationDeg) > 0.5f) {
+            val rad = Math.toRadians((-layer.rotationDeg).toDouble())
+            val c = cos(rad).toFloat()
+            val s = sin(rad).toFloat()
+            (dx * c - dy * s) to (dx * s + dy * c)
+        } else {
+            dx to dy
+        }
+        val hw = w * 0.5f
+        val hh = h * 0.5f
+        val r2 = handleRadiusPx * handleRadiusPx
+        val hx = if (cornersOnly) floatArrayOf(-hw, hw, -hw, hw) else floatArrayOf(-hw, 0f, hw, -hw, hw, -hw, 0f, hw)
+        val hy = if (cornersOnly) floatArrayOf(-hh, -hh, hh, hh) else floatArrayOf(-hh, -hh, -hh, 0f, 0f, hh, hh, hh)
+        for (i in hx.indices) {
+            val ddx = localX - hx[i]
+            val ddy = localY - hy[i]
+            if (ddx * ddx + ddy * ddy <= r2) return true
+        }
+        return false
+    }
+
+    /**
+     * Returns true if `(px, py)` falls on any of the 4 edge crop handles when crop mode is active.
+     */
+    fun isOnCropEdgeHandle(
+        px: Float,
+        py: Float,
+        layer: SceneLayer,
+        canvasWidthPx: Float,
+        canvasHeightPx: Float,
+        handleThicknessPx: Float
+    ): Boolean {
+        val left = layer.x * canvasWidthPx
+        val top = layer.y * canvasHeightPx
+        val w = (layer.width * canvasWidthPx).coerceAtLeast(1f)
+        val h = (layer.height * canvasHeightPx).coerceAtLeast(1f)
+        val cx = left + w * 0.5f
+        val cy = top + h * 0.5f
+        val halfSpan = minOf(handleThicknessPx * 1.4f, minOf(w, h) * 0.35f)
+        val hitLeft = kotlin.math.abs(px - left) <= handleThicknessPx && kotlin.math.abs(py - cy) <= halfSpan
+        val hitRight = kotlin.math.abs(px - (left + w)) <= handleThicknessPx && kotlin.math.abs(py - cy) <= halfSpan
+        val hitTop = kotlin.math.abs(py - top) <= handleThicknessPx && kotlin.math.abs(px - cx) <= halfSpan
+        val hitBottom = kotlin.math.abs(py - (top + h)) <= handleThicknessPx && kotlin.math.abs(px - cx) <= halfSpan
+        return hitLeft || hitRight || hitTop || hitBottom
+    }
 }
 
 /**
@@ -997,6 +1426,7 @@ private fun SelectedLayerCropOverlay(
     layer: SceneLayer,
     canvasWidthPx: Float,
     canvasHeightPx: Float,
+    onCropStart: () -> Unit = {},
     onCropEdge: (CropEdge, Float) -> Unit,
     onDragFinished: () -> Unit
 ) {
@@ -1007,6 +1437,7 @@ private fun SelectedLayerCropOverlay(
     val boxTopPx = (layer.y * canvasHeightPx).roundToInt()
     val croppedWDp = with(density) { layerW.toDp() }
     val croppedHDp = with(density) { layerH.toDp() }
+    val latestOnCropStart by rememberUpdatedState(onCropStart)
     val latestOnCrop by rememberUpdatedState(onCropEdge)
     val latestEnd by rememberUpdatedState(onDragFinished)
 
@@ -1024,6 +1455,7 @@ private fun SelectedLayerCropOverlay(
             modifier = Modifier.align(Alignment.CenterStart),
             layerSpanPx = layerW,
             isHorizontal = false,
+            onStart = { latestOnCropStart() },
             onCropDelta = { d -> latestOnCrop(CropEdge.LEFT, d) },
             onEnd = { latestEnd() }
         )
@@ -1034,6 +1466,7 @@ private fun SelectedLayerCropOverlay(
             modifier = Modifier.align(Alignment.CenterEnd),
             layerSpanPx = layerW,
             isHorizontal = false,
+            onStart = { latestOnCropStart() },
             onCropDelta = { d -> latestOnCrop(CropEdge.RIGHT, d) },
             onEnd = { latestEnd() }
         )
@@ -1044,6 +1477,7 @@ private fun SelectedLayerCropOverlay(
             modifier = Modifier.align(Alignment.TopCenter),
             layerSpanPx = layerH,
             isHorizontal = true,
+            onStart = { latestOnCropStart() },
             onCropDelta = { d -> latestOnCrop(CropEdge.TOP, d) },
             onEnd = { latestEnd() }
         )
@@ -1054,6 +1488,7 @@ private fun SelectedLayerCropOverlay(
             modifier = Modifier.align(Alignment.BottomCenter),
             layerSpanPx = layerH,
             isHorizontal = true,
+            onStart = { latestOnCropStart() },
             onCropDelta = { d -> latestOnCrop(CropEdge.BOTTOM, d) },
             onEnd = { latestEnd() }
         )
@@ -1067,9 +1502,11 @@ private fun EdgeCropHandle(
     modifier: Modifier,
     layerSpanPx: Float,
     isHorizontal: Boolean,
+    onStart: () -> Unit = {},
     onCropDelta: (Float) -> Unit,
     onEnd: () -> Unit
 ) {
+    val latestStart by rememberUpdatedState(onStart)
     val latestDelta by rememberUpdatedState(onCropDelta)
     val latestEnd by rememberUpdatedState(onEnd)
     val latestSpanPx by rememberUpdatedState(layerSpanPx)
@@ -1078,15 +1515,32 @@ private fun EdgeCropHandle(
         modifier = modifier
             .size(width = if (isHorizontal) 34.dp else 22.dp, height = if (isHorizontal) 22.dp else 34.dp)
             .pointerInput(edge) {
-                detectDragGestures(
-                    onDragEnd = { latestEnd() },
-                    onDragCancel = { latestEnd() },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        val deltaPx = if (isHorizontal) dragAmount.y else dragAmount.x
-                        latestDelta(deltaPx / latestSpanPx.coerceAtLeast(1f))
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    down.consume()
+                    val pointerId = down.id
+                    var lastPos = down.position
+                    latestStart()
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                            if (!change.pressed) {
+                                change.consume()
+                                break
+                            }
+                            change.consume()
+                            val dragAmount = change.position - lastPos
+                            lastPos = change.position
+                            val deltaPx = if (isHorizontal) dragAmount.y else dragAmount.x
+                            if (deltaPx != 0f) {
+                                latestDelta(deltaPx / latestSpanPx.coerceAtLeast(1f))
+                            }
+                        }
+                    } finally {
+                        latestEnd()
                     }
-                )
+                }
             }
             .testTag(tag),
         contentAlignment = Alignment.Center

@@ -380,4 +380,150 @@ class ZroProductionUpgradesTest {
         val backupJson = store.exportBackupPayloadJson()
         assertFalse("Cloud backup must never export OAuth access tokens", backupJson.contains("ya29.local_secret_token_abc"))
     }
+
+    @Test
+    fun `canvas gesture hit-testing prioritizes Facecam over Gameplay, skips locked or hidden layers, keeps selected overlay sticky, and preserves draggable body`() {
+        val canvasW = 1000f
+        val canvasH = 562.5f
+        val gameplay = com.example.studio.SceneLayer(
+            id = "s1_gameplay",
+            name = "Gameplay Capture",
+            type = com.example.studio.LayerSourceType.GAMEPLAY_SCREEN,
+            visible = true,
+            locked = false,
+            zIndex = 0,
+            x = 0f,
+            y = 0f,
+            width = 1f,
+            height = 1f
+        )
+        val branding = com.example.studio.SceneLayer(
+            id = "s1_branding",
+            name = "Sponsor / Branding Bar",
+            type = com.example.studio.LayerSourceType.TEXT,
+            visible = true,
+            locked = false,
+            zIndex = 0, // equal zIndex tie-break test!
+            x = 0.02f,
+            y = 0.63f,
+            width = 0.50f,
+            height = 0.34f
+        )
+        val liveChat = com.example.studio.SceneLayer(
+            id = "s1_chat",
+            name = "Live Chat",
+            type = com.example.studio.LayerSourceType.CHAT_OVERLAY,
+            visible = true,
+            locked = false,
+            zIndex = 0, // equal zIndex tie-break test!
+            x = 0.02f,
+            y = 0.63f,
+            width = 0.30f,
+            height = 0.34f
+        )
+        val facecam = com.example.studio.SceneLayer(
+            id = "s1_webcam",
+            name = "Facecam",
+            type = com.example.studio.LayerSourceType.WEBCAM,
+            visible = true,
+            locked = false,
+            zIndex = 0, // even if zIndex ties with Gameplay/Chat/Branding, Facecam must win!
+            x = 0.02f,
+            y = 0.63f,
+            width = 0.21f,
+            height = 0.34f
+        )
+        val layers = listOf(gameplay, branding, liveChat, facecam)
+        val facecamCenterX = (facecam.x + facecam.width * 0.5f) * canvasW
+        val facecamCenterY = (facecam.y + facecam.height * 0.5f) * canvasH
+        val baseWorkspace = com.example.studio.StudioWorkspaceState(
+            cameraEnabled = true,
+            chatOverlayEnabled = true,
+            overlaysGlobalVisible = true,
+            brbActive = false
+        )
+
+        // 1. Strict reverse order & priority tie-break: Facecam beats Live Chat, Branding, and Gameplay Capture
+        val hit1 = com.example.ui.components.CanvasGestureMath.resolveHitLayer(
+            px = facecamCenterX,
+            py = facecamCenterY,
+            layers = layers,
+            selectedLayerId = null,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            isInteractive = { com.example.ui.components.CanvasGestureMath.isLayerInteractive(it, baseWorkspace) }
+        )
+        assertEquals("s1_webcam", hit1?.id)
+
+        // 2. When Gameplay Capture is selected, tapping Facecam selects Facecam (never trapped on background)
+        val hitOverGameplay = com.example.ui.components.CanvasGestureMath.resolveHitLayer(
+            px = facecamCenterX,
+            py = facecamCenterY,
+            layers = layers,
+            selectedLayerId = "s1_gameplay",
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            isInteractive = { com.example.ui.components.CanvasGestureMath.isLayerInteractive(it, baseWorkspace) }
+        )
+        assertEquals("s1_webcam", hitOverGameplay?.id)
+
+        // 3. When an overlay (Sponsor/Branding Bar) is already selected, touching inside its bounds keeps it sticky
+        val hitSticky = com.example.ui.components.CanvasGestureMath.resolveHitLayer(
+            px = facecamCenterX,
+            py = facecamCenterY,
+            layers = listOf(gameplay, branding, facecam.copy(zIndex = 3)),
+            selectedLayerId = "s1_branding",
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            isInteractive = { com.example.ui.components.CanvasGestureMath.isLayerInteractive(it, baseWorkspace) }
+        )
+        assertEquals("s1_branding", hitSticky?.id)
+
+        // 4. Locked Facecam is skipped so touch falls through cleanly to Live Chat
+        val hitAfterLock = com.example.ui.components.CanvasGestureMath.resolveHitLayer(
+            px = facecamCenterX,
+            py = facecamCenterY,
+            layers = listOf(gameplay, branding, liveChat, facecam.copy(locked = true)),
+            selectedLayerId = null,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            isInteractive = { com.example.ui.components.CanvasGestureMath.isLayerInteractive(it, baseWorkspace) }
+        )
+        assertEquals("s1_chat", hitAfterLock?.id)
+
+        // 5. Hidden Facecam (visible = false or camera off) is skipped cleanly
+        val hitAfterHide = com.example.ui.components.CanvasGestureMath.resolveHitLayer(
+            px = facecamCenterX,
+            py = facecamCenterY,
+            layers = listOf(gameplay, branding, liveChat.copy(visible = false), facecam),
+            selectedLayerId = null,
+            canvasWidthPx = canvasW,
+            canvasHeightPx = canvasH,
+            isInteractive = {
+                com.example.ui.components.CanvasGestureMath.isLayerInteractive(
+                    it,
+                    baseWorkspace.copy(cameraEnabled = false)
+                )
+            }
+        )
+        assertEquals("s1_branding", hitAfterHide?.id)
+
+        // 6. Compact Facecam interior is NOT swallowed by the 8 resize handles
+        val radiusPx = com.example.ui.components.CanvasGestureMath.effectiveHandleRadiusPx(
+            layer = facecam,
+            canvasWidthPx = 360f,
+            canvasHeightPx = 202.5f,
+            baseRadiusPx = 14f * 2.5f
+        )
+        val centerOnHandle = com.example.ui.components.CanvasGestureMath.isOnLayerHandle(
+            px = (facecam.x + facecam.width * 0.5f) * 360f,
+            py = (facecam.y + facecam.height * 0.5f) * 202.5f,
+            layer = facecam,
+            canvasWidthPx = 360f,
+            canvasHeightPx = 202.5f,
+            handleRadiusPx = radiusPx
+        )
+        assertFalse("Facecam center must remain freely draggable instead of captured by handles", centerOnHandle)
+    }
 }
+

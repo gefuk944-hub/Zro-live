@@ -168,6 +168,20 @@ class DualPhoneEngine {
     @Volatile private var controlWriter: BufferedWriter? = null
     @Volatile private var videoDataOut: DataOutputStream? = null
 
+    // Decoupled high-priority mirror sender queues (audio always preempts video; video drops oldest on stall)
+    private sealed class MirrorOutgoingPacket {
+        class VideoConfig(val cfg: VideoConfigPacket) : MirrorOutgoingPacket()
+        class AudioConfig(val cfg: AudioConfigPacket) : MirrorOutgoingPacket()
+        class AudioFrame(val ptsUs: Long, val data: ByteArray, val length: Int) : MirrorOutgoingPacket()
+        class VideoFrame(val ptsUs: Long, val isKey: Boolean, val data: ByteArray, val length: Int) : MirrorOutgoingPacket()
+    }
+    private val mirrorConfigQueue = java.util.concurrent.ConcurrentLinkedQueue<MirrorOutgoingPacket>()
+    private val mirrorAudioQueue = java.util.concurrent.LinkedBlockingQueue<MirrorOutgoingPacket.AudioFrame>(48)
+    private val mirrorVideoQueue = DropOldestFrameQueue<MirrorOutgoingPacket.VideoFrame>(maxQueuedFrames = 3)
+    private val mirrorSenderSignal = java.util.concurrent.Semaphore(0)
+    @Volatile private var mirrorSenderRunning = false
+    private var mirrorSenderThread: Thread? = null
+
     // Cached H.264/AAC headers on Phone 1 so reconnects immediately push SPS/PPS/ASC!
     @Volatile private var cachedVideoConfig: VideoConfigPacket? = null
     @Volatile private var cachedAudioConfig: AudioConfigPacket? = null
@@ -1030,6 +1044,7 @@ class DualPhoneEngine {
                     cachedAudioConfig?.let { ac ->
                         DualMirrorCodecConfig.writeAudioConfig(out, ac.sampleRate, ac.channels, ac.asc)
                     }
+                    startMirrorSenderThread(out, vs)
                     _keyframeRequests.tryEmit(Unit)
 
                     // Drain legacy JPEG fallback frames only when no H.264 config is active
@@ -1053,6 +1068,7 @@ class DualPhoneEngine {
                 } catch (e: Exception) {
                     Log.w(TAG, "Mirror socket warning: ${e.message}")
                 } finally {
+                    stopMirrorSenderThread()
                     videoDataOut = null
                     if (activeVideoSocket == vs) activeVideoSocket = null
                     runCatching { vs?.close() }
@@ -1095,49 +1111,112 @@ class DualPhoneEngine {
 
     // --- Phone 1 H.264 + AAC Mirror Push API ---
 
-    fun pushMirroredVideoConfig(width: Int, height: Int, fps: Int, sps: ByteArray, pps: ByteArray) {
-        val cfg = VideoConfigPacket(width, height, fps, sps.copyOf(), pps.copyOf())
-        cachedVideoConfig = cfg
-        val out = videoDataOut ?: return
-        runCatching {
-            DualMirrorCodecConfig.writeVideoConfig(out, width, height, fps, cfg.sps, cfg.pps)
-            _telemetry.update {
-                it.copy(
-                    mirroredResolution = "${width}x${height}",
-                    mirrorCodecLabel = "H.264 HW @ ${fps}fps"
-                )
+    private fun startMirrorSenderThread(out: DataOutputStream, socket: Socket) {
+        stopMirrorSenderThread()
+        mirrorSenderRunning = true
+        mirrorSenderThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO) }
+            while (mirrorSenderRunning && !intentionalStop.get() && !socket.isClosed) {
+                try {
+                    // Drain config headers FIRST
+                    var cfg = mirrorConfigQueue.poll()
+                    while (cfg != null) {
+                        when (cfg) {
+                            is MirrorOutgoingPacket.VideoConfig -> {
+                                DualMirrorCodecConfig.writeVideoConfig(out, cfg.cfg.width, cfg.cfg.height, cfg.cfg.fps, cfg.cfg.sps, cfg.cfg.pps)
+                            }
+                            is MirrorOutgoingPacket.AudioConfig -> {
+                                DualMirrorCodecConfig.writeAudioConfig(out, cfg.cfg.sampleRate, cfg.cfg.channels, cfg.cfg.asc)
+                            }
+                            else -> Unit
+                        }
+                        cfg = mirrorConfigQueue.poll()
+                    }
+                    // Drain ALL queued audio packets FIRST so audio never waits behind a video keyframe!
+                    var sentAny = false
+                    var audio = mirrorAudioQueue.poll()
+                    while (audio != null) {
+                        DualMirrorCodecConfig.writeAudioFrame(out, audio.ptsUs, audio.data, audio.length)
+                        bytesCounter.addAndGet(audio.length.toLong())
+                        sentAny = true
+                        audio = mirrorAudioQueue.poll()
+                    }
+                    // Send at most 1 video frame per loop turn, then immediately re-check audio queue!
+                    val videoPair = mirrorVideoQueue.poll(0L)
+                    if (videoPair != null) {
+                        val vf = videoPair.second
+                        DualMirrorCodecConfig.writeVideoFrame(out, vf.ptsUs, vf.isKey, vf.data, vf.length)
+                        framesCounter.incrementAndGet()
+                        bytesCounter.addAndGet(vf.length.toLong())
+                        sentAny = true
+                    }
+                    if (!sentAny) {
+                        mirrorSenderSignal.tryAcquire(6L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Mirror priority sender stopped: ${e.message}")
+                    droppedMirrorFrames.incrementAndGet()
+                    break
+                }
             }
+        }, "ZroMirrorNetSender").apply {
+            isDaemon = true
+            priority = Thread.MAX_PRIORITY
+            start()
         }
     }
 
-    fun pushMirroredVideoFrame(ptsUs: Long, isKeyFrame: Boolean, data: ByteArray, length: Int) {
-        val out = videoDataOut ?: return
-        if (length <= 0 || length > MAX_MIRROR_FRAME_BYTES) return
-        runCatching {
-            DualMirrorCodecConfig.writeVideoFrame(out, ptsUs, isKeyFrame, data, length)
-            framesCounter.incrementAndGet()
-            bytesCounter.addAndGet(length.toLong())
-        }.onFailure {
-            droppedMirrorFrames.incrementAndGet()
+    private fun stopMirrorSenderThread() {
+        mirrorSenderRunning = false
+        mirrorSenderSignal.release()
+        runCatching { mirrorSenderThread?.interrupt() }
+        mirrorSenderThread = null
+        mirrorConfigQueue.clear()
+        mirrorAudioQueue.clear()
+        mirrorVideoQueue.clear()
+    }
+
+    fun pushMirroredVideoConfig(width: Int, height: Int, fps: Int, sps: ByteArray, pps: ByteArray) {
+        val cfg = VideoConfigPacket(width, height, fps, sps.copyOf(), pps.copyOf())
+        cachedVideoConfig = cfg
+        _telemetry.update {
+            it.copy(
+                mirroredResolution = "${width}x${height}",
+                mirrorCodecLabel = "H.264 HW @ ${fps}fps"
+            )
         }
+        if (videoDataOut == null) return
+        mirrorConfigQueue.offer(MirrorOutgoingPacket.VideoConfig(cfg))
+        mirrorSenderSignal.release()
+    }
+
+    fun pushMirroredVideoFrame(ptsUs: Long, isKeyFrame: Boolean, data: ByteArray, length: Int) {
+        if (videoDataOut == null) return
+        if (length <= 0 || length > MAX_MIRROR_FRAME_BYTES) return
+        val copy = ByteArray(length)
+        System.arraycopy(data, 0, copy, 0, length)
+        mirrorVideoQueue.offer(isKeyFrame, MirrorOutgoingPacket.VideoFrame(ptsUs, isKeyFrame, copy, length))
+        mirrorSenderSignal.release()
     }
 
     fun pushMirroredAudioConfig(sampleRate: Int, channels: Int, asc: ByteArray) {
         val cfg = AudioConfigPacket(sampleRate, channels, asc.copyOf())
         cachedAudioConfig = cfg
-        val out = videoDataOut ?: return
-        runCatching {
-            DualMirrorCodecConfig.writeAudioConfig(out, sampleRate, channels, cfg.asc)
-        }
+        if (videoDataOut == null) return
+        mirrorConfigQueue.offer(MirrorOutgoingPacket.AudioConfig(cfg))
+        mirrorSenderSignal.release()
     }
 
     fun pushMirroredAudioFrame(ptsUs: Long, data: ByteArray, length: Int) {
-        val out = videoDataOut ?: return
+        if (videoDataOut == null) return
         if (length <= 0 || length > DualMirrorCodecConfig.MAX_AUDIO_PACKET_BYTES) return
-        runCatching {
-            DualMirrorCodecConfig.writeAudioFrame(out, ptsUs, data, length)
-            bytesCounter.addAndGet(length.toLong())
+        val copy = ByteArray(length)
+        System.arraycopy(data, 0, copy, 0, length)
+        while (mirrorAudioQueue.size >= 40) {
+            mirrorAudioQueue.poll()
         }
+        mirrorAudioQueue.offer(MirrorOutgoingPacket.AudioFrame(ptsUs, copy, length))
+        mirrorSenderSignal.release()
     }
 
     /** Legacy fallback JPEG frame push (used only when hardware H.264 sender isn't active). */
@@ -1268,6 +1347,7 @@ class DualPhoneEngine {
 
     private fun closeVideoChannel() {
         jpegFallbackSenderJob?.cancel(); jpegFallbackSenderJob = null
+        stopMirrorSenderThread()
         runCatching { videoDataOut?.close() }; videoDataOut = null
         runCatching { activeVideoSocket?.close() }; activeVideoSocket = null
     }

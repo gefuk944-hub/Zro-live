@@ -752,6 +752,24 @@ fun ObsSceneStudioScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
+                    if (selectedLayer.locked) {
+                        Surface(
+                            onClick = { onToggleLayerLock(selectedLayer.id) },
+                            shape = RoundedCornerShape(5.dp),
+                            color = ZroAmber.copy(alpha = 0.28f),
+                            border = BorderStroke(1.dp, ZroAmber),
+                            modifier = Modifier.testTag("studio_quick_unlock_btn")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                Icon(Icons.Rounded.LockOpen, contentDescription = "Unlock layer", tint = ZroAmber, modifier = Modifier.size(11.dp))
+                                Text("Unlock", fontSize = 9.sp, fontWeight = FontWeight.Bold, color = ZroAmber)
+                            }
+                        }
+                    }
                     // Quick Resize | Crop segmented toggle pill
                     Surface(
                         shape = RoundedCornerShape(5.dp),
@@ -1659,19 +1677,54 @@ fun ObsSceneStudioScreen(
                                 val maxY = (1f - selectedLayer.height).coerceAtLeast(0.01f)
                                 val canvasW = if (activeScene.isVertical) 1080 else 1920
                                 val canvasH = if (activeScene.isVertical) 1920 else 1080
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "Quick Position",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val pad = 0.02f
+                                    val positions = listOf(
+                                        Triple("Top-L", pad, pad),
+                                        Triple("Top-R", (1f - selectedLayer.width - pad).coerceAtLeast(0f), pad),
+                                        Triple("Center", ((1f - selectedLayer.width) * 0.5f).coerceAtLeast(0f), ((1f - selectedLayer.height) * 0.5f).coerceAtLeast(0f)),
+                                        Triple("Bot-L", pad, (1f - selectedLayer.height - pad).coerceAtLeast(0f)),
+                                        Triple("Bot-R", (1f - selectedLayer.width - pad).coerceAtLeast(0f), (1f - selectedLayer.height - pad).coerceAtLeast(0f))
+                                    )
+                                    positions.forEach { (label, px, py) ->
+                                        OutlinedButton(
+                                            onClick = {
+                                                onUpdateLayerProps(selectedLayer.id) { it.copy(x = px, y = py) }
+                                                onDragFinished()
+                                            },
+                                            shape = RoundedCornerShape(6.dp),
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                            modifier = Modifier.height(26.dp).testTag("pos_preset_${label.lowercase().replace('-', '_')}")
+                                        ) { Text(label, fontSize = 10.sp, color = Color.White) }
+                                    }
+                                }
                                 StudioSlider(
                                     label = "X Position",
                                     valueText = "${(selectedLayer.x * 100).toInt()}% (${(selectedLayer.x * canvasW).toInt()}px)",
                                     value = selectedLayer.x.coerceIn(0f, maxX),
                                     range = 0f..maxX,
-                                    onChange = { v -> onUpdateLayerProps(selectedLayer.id) { it.copy(x = v) } }
+                                    onChange = { v -> onUpdateLayerProps(selectedLayer.id) { it.copy(x = v) } },
+                                    onChangeFinished = onDragFinished
                                 )
                                 StudioSlider(
                                     label = "Y Position",
                                     valueText = "${(selectedLayer.y * 100).toInt()}% (${(selectedLayer.y * canvasH).toInt()}px)",
                                     value = selectedLayer.y.coerceIn(0f, maxY),
                                     range = 0f..maxY,
-                                    onChange = { v -> onUpdateLayerProps(selectedLayer.id) { it.copy(y = v) } }
+                                    onChange = { v -> onUpdateLayerProps(selectedLayer.id) { it.copy(y = v) } },
+                                    onChangeFinished = onDragFinished
                                 )
                                 StudioSlider(
                                     label = "Width",

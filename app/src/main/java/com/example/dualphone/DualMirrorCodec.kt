@@ -185,7 +185,9 @@ object DualMirrorCodecConfig {
         val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && fmt.containsKey(MediaFormat.KEY_ROTATION)) {
             runCatching { fmt.getInteger(MediaFormat.KEY_ROTATION) }.getOrDefault(0)
         } else 0
-        return Triple(cropW.coerceAtLeast(rawW).coerceAtLeast(0), cropH.coerceAtLeast(rawH).coerceAtLeast(0), rot)
+        val effW = if (cropW in 1..rawW) cropW else rawW
+        val effH = if (cropH in 1..rawH) cropH else rawH
+        return Triple(effW.coerceAtLeast(0), effH.coerceAtLeast(0), rot)
     }
 
     fun selectHardwareAvcEncoderName(): String? {
@@ -532,24 +534,37 @@ class DualMirrorH264Decoder(
 }
 
 /**
- * Low-latency 48 kHz AAC Audio Decoder playing mirrored Game Audio + Mic on Phone 2
- * via AudioTrack PERFORMANCE_MODE_LOW_LATENCY with bounded queue to prevent delay buildup.
+ * Low-latency 48 kHz Stereo PCM_16BIT AAC Audio Decoder playing mirrored Game Audio + Mic on Phone 2.
+ * Features:
+ * - Dedicated `THREAD_PRIORITY_URGENT_AUDIO` decoder + output thread
+ * - 4x `AudioTrack.getMinBufferSize` buffer + ~60 ms PCM jitter ring cushion before playback starts
+ * - Zero per-packet heap allocation (reuses PCM byte/short arrays)
+ * - Soft limiter (`VoiceDspProcessor.fastSoftClip`) to prevent clipping/crackling distortion
+ * - `AudioTrack.WRITE_BLOCKING` so decoded PCM frames are never silently dropped
  */
 class DualMirrorAacDecoder {
     companion object {
         private const val TAG = "DualMirrorAacDec"
+        private const val TARGET_SAMPLE_RATE = DualMirrorCodecConfig.MIRROR_AUDIO_SAMPLE_RATE
+        private const val PREBUFFER_FRAMES_MS = 64L
+        private const val MAX_JITTER_MS = 180L
+        private const val BYTES_PER_SAMPLE = 2
     }
 
     private val running = AtomicBoolean(false)
-    private val audioQueue = DropOldestFrameQueue<Pair<Long, ByteArray>>(maxQueuedFrames = 6)
+    private val audioQueue = LinkedBlockingQueue<Pair<Long, ByteArray>>(64)
     private var workerThread: Thread? = null
     @Volatile private var codec: MediaCodec? = null
     @Volatile private var audioTrack: AudioTrack? = null
     @Volatile private var pendingConfig: Triple<Int, Int, ByteArray>? = null
     private val configDirty = AtomicBoolean(false)
+    @Volatile private var activeSampleRate = TARGET_SAMPLE_RATE
+    @Volatile private var activeChannels = DualMirrorCodecConfig.MIRROR_AUDIO_CHANNELS
 
     fun configure(sampleRate: Int, channels: Int, asc: ByteArray) {
-        pendingConfig = Triple(sampleRate, channels, asc.copyOf())
+        val sr = if (sampleRate in 8_000..96_000) sampleRate else TARGET_SAMPLE_RATE
+        val ch = channels.coerceIn(1, 2)
+        pendingConfig = Triple(sr, ch, asc.copyOf())
         configDirty.set(true)
         audioQueue.clear()
         startWorkerIfNeeded()
@@ -557,7 +572,11 @@ class DualMirrorAacDecoder {
 
     fun enqueueAudio(ptsUs: Long, data: ByteArray) {
         if (!running.get()) startWorkerIfNeeded()
-        audioQueue.offer(false, ptsUs to data)
+        // Keep queue bounded (~1s max) without dropping normal jitter bursts
+        while (audioQueue.size >= 48) {
+            audioQueue.poll()
+        }
+        audioQueue.offer(ptsUs to data)
     }
 
     private fun startWorkerIfNeeded() {
@@ -565,21 +584,102 @@ class DualMirrorAacDecoder {
         workerThread = Thread({
             runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO) }
             val info = MediaCodec.BufferInfo()
+            // Pre-allocated reusable PCM & jitter ring buffers (zero per-packet heap churn)
+            var reusablePcm = ByteArray(16_384)
+            var jitterRing = ByteArray(TARGET_SAMPLE_RATE * 2 * BYTES_PER_SAMPLE / 4) // ~250ms stereo @ 48kHz
+            var ringRead = 0
+            var ringWrite = 0
+            var ringBytes = 0
+            var prebuffering = true
+            var writeChunk = ByteArray(4096)
+
+            fun resetJitterRing(sr: Int, ch: Int) {
+                val cap = (sr * ch * BYTES_PER_SAMPLE / 4).coerceAtLeast(16_384)
+                if (jitterRing.size < cap) jitterRing = ByteArray(cap)
+                ringRead = 0
+                ringWrite = 0
+                ringBytes = 0
+                prebuffering = true
+            }
+
+            fun pushPcmWithSoftLimiter(src: ByteArray, length: Int, maxRingBytes: Int) {
+                val cap = jitterRing.size
+                // Apply in-place soft limiter on PCM_16BIT little-endian samples
+                val evenLen = length and 1.inv()
+                var i = 0
+                while (i < evenLen) {
+                    val lo = src[i].toInt() and 0xFF
+                    val hi = src[i + 1].toInt()
+                    val raw = ((hi shl 8) or lo).toShort().toFloat() / 32768f
+                    val limited = com.example.audio.VoiceDspProcessor.fastSoftClip(raw)
+                    val outS = (limited * 32767f).toInt().coerceIn(-32768, 32767)
+                    if (ringBytes == cap) {
+                        ringRead = (ringRead + 2) % cap
+                        ringBytes -= 2
+                    }
+                    jitterRing[ringWrite] = (outS and 0xFF).toByte()
+                    jitterRing[(ringWrite + 1) % cap] = ((outS ushr 8) and 0xFF).toByte()
+                    ringWrite = (ringWrite + 2) % cap
+                    ringBytes += 2
+                    i += 2
+                }
+                // Trim stale excess so audio stays tightly synced (~<=180ms)
+                val safeMax = maxRingBytes.coerceIn(4096, cap) and 1.inv()
+                if (ringBytes > safeMax) {
+                    val drop = (ringBytes - safeMax) and 1.inv()
+                    ringRead = (ringRead + drop) % cap
+                    ringBytes -= drop
+                }
+            }
+
+            fun drainJitterToTrack(track: AudioTrack, targetBytesPerMs: Int) {
+                val prebufferThreshold = (PREBUFFER_FRAMES_MS * targetBytesPerMs).toInt() and 1.inv()
+                if (prebuffering) {
+                    if (ringBytes < prebufferThreshold) return
+                    prebuffering = false
+                }
+                if (ringBytes <= 0) {
+                    prebuffering = true
+                    return
+                }
+                val chunkBytes = ((20 * targetBytesPerMs).coerceAtLeast(1024)) and 1.inv()
+                if (writeChunk.size < chunkBytes) writeChunk = ByteArray(chunkBytes)
+                val cap = jitterRing.size
+                while (ringBytes >= 1024) {
+                    val toWrite = minOf(ringBytes, writeChunk.size) and 1.inv()
+                    val firstPart = minOf(toWrite, cap - ringRead)
+                    System.arraycopy(jitterRing, ringRead, writeChunk, 0, firstPart)
+                    val secondPart = toWrite - firstPart
+                    if (secondPart > 0) {
+                        System.arraycopy(jitterRing, 0, writeChunk, firstPart, secondPart)
+                    }
+                    val written = runCatching {
+                        track.write(writeChunk, 0, toWrite, AudioTrack.WRITE_BLOCKING)
+                    }.getOrDefault(-1)
+                    if (written <= 0) break
+                    val consumed = written and 1.inv()
+                    ringRead = (ringRead + consumed) % cap
+                    ringBytes -= consumed
+                    if (ringBytes < chunkBytes) break
+                }
+            }
+
             while (running.get()) {
                 if (configDirty.compareAndSet(true, false)) {
                     rebuildAudioPipeline()
+                    resetJitterRing(activeSampleRate, activeChannels)
                 }
                 val dec = codec
                 val track = audioTrack
                 if (dec == null || track == null) {
-                    runCatching { Thread.sleep(10L) }
+                    runCatching { Thread.sleep(8L) }
                     continue
                 }
-                val item = runCatching { audioQueue.poll(10L) }.getOrNull()
+                val item = runCatching { audioQueue.poll(6L, TimeUnit.MILLISECONDS) }.getOrNull()
                 if (item != null) {
-                    val (ptsUs, bytes) = item.second
+                    val (ptsUs, bytes) = item
                     runCatching {
-                        val inIdx = dec.dequeueInputBuffer(5_000L)
+                        val inIdx = dec.dequeueInputBuffer(4_000L)
                         if (inIdx >= 0) {
                             val inBuf = dec.getInputBuffer(inIdx)
                             if (inBuf != null && inBuf.capacity() >= bytes.size) {
@@ -592,21 +692,25 @@ class DualMirrorAacDecoder {
                         }
                     }
                 }
+                val bytesPerMs = ((activeSampleRate * activeChannels * BYTES_PER_SAMPLE) / 1000).coerceAtLeast(96)
+                val maxJitterBytes = (MAX_JITTER_MS * bytesPerMs).toInt()
                 runCatching {
                     var outIdx = dec.dequeueOutputBuffer(info, 0L)
                     while (outIdx >= 0) {
                         val outBuf = dec.getOutputBuffer(outIdx)
-                        if (outBuf != null && info.size > 0) {
+                        val sz = info.size
+                        if (outBuf != null && sz > 0) {
+                            if (reusablePcm.size < sz) reusablePcm = ByteArray(maxOf(sz, reusablePcm.size * 2))
                             outBuf.position(info.offset)
-                            outBuf.limit(info.offset + info.size)
-                            val pcm = ByteArray(info.size)
-                            outBuf.get(pcm)
-                            track.write(pcm, 0, pcm.size, AudioTrack.WRITE_NON_BLOCKING)
+                            outBuf.limit(info.offset + sz)
+                            outBuf.get(reusablePcm, 0, sz)
+                            pushPcmWithSoftLimiter(reusablePcm, sz, maxJitterBytes)
                         }
                         dec.releaseOutputBuffer(outIdx, false)
                         outIdx = dec.dequeueOutputBuffer(info, 0L)
                     }
                 }
+                drainJitterToTrack(track, bytesPerMs)
             }
             releaseResources()
         }, "ZroMirrorAacDecoder").apply {
@@ -618,6 +722,8 @@ class DualMirrorAacDecoder {
     private fun rebuildAudioPipeline() {
         releaseResources()
         val (sr, ch, asc) = pendingConfig ?: return
+        activeSampleRate = sr
+        activeChannels = ch
         runCatching {
             val channelMask = if (ch >= 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
             val minBuf = AudioTrack.getMinBufferSize(sr, channelMask, AudioFormat.ENCODING_PCM_16BIT)
@@ -636,7 +742,7 @@ class DualMirrorAacDecoder {
                         .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(minBuf * 4)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .apply {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

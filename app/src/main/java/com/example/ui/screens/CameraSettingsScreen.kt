@@ -3,8 +3,12 @@ package com.example.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +21,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -45,6 +50,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -52,6 +58,10 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -202,15 +212,72 @@ fun CameraSettingsScreen(
                     val borderDp = (camLayer?.borderWidthDp ?: 1.5f).dp
                     val borderCol = Color(camLayer?.borderColorHex ?: 0xFF3B82F6L)
 
-                    Box(
+                    val density = LocalDensity.current
+                    val camX = (camLayer?.x ?: 0.02f).coerceIn(0f, 1f)
+                    val camY = (camLayer?.y ?: 0.63f).coerceIn(0f, 1f)
+                    val camW = (camLayer?.width ?: 0.21f).coerceIn(0.12f, 0.55f)
+                    val camH = (camLayer?.height ?: 0.34f).coerceIn(0.12f, 0.60f)
+                    val camLocked = camLayer?.locked == true
+                    val latestCamX by rememberUpdatedState(camX)
+                    val latestCamY by rememberUpdatedState(camY)
+                    val latestCamW by rememberUpdatedState(camW)
+                    val latestCamH by rememberUpdatedState(camH)
+                    val latestCamLocked by rememberUpdatedState(camLocked)
+                    val latestOnUpdateFacecam by rememberUpdatedState(onUpdateFacecamLayer)
+
+                    BoxWithConstraints(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .aspectRatio(16f / 9f)
+                            .aspectRatio(if (activeScene.isVertical) 9f / 16f else 16f / 9f)
                             .clip(RoundedCornerShape(8.dp))
                             .background(Color(0xFF090B10))
-                            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), RoundedCornerShape(8.dp)),
-                        contentAlignment = Alignment.Center
+                            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                            .pointerInput(activeScene.slot) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(
+                                        requireUnconsumed = false,
+                                        pass = PointerEventPass.Initial
+                                    )
+                                    if (latestCamLocked) return@awaitEachGesture
+                                    down.consume()
+                                    val pointerId = down.id
+                                    val cw = size.width.toFloat().coerceAtLeast(1f)
+                                    val ch = size.height.toFloat().coerceAtLeast(1f)
+                                    val startX = latestCamX
+                                    val startY = latestCamY
+                                    val startPos = down.position
+                                    val maxX = (1f - latestCamW).coerceAtLeast(0f)
+                                    val maxY = (1f - latestCamH).coerceAtLeast(0f)
+                                    // Jump/anchor so Facecam moves directly under your finger anywhere on the pad
+                                    val tapInsideCam = down.position.x >= startX * cw &&
+                                        down.position.x <= (startX + latestCamW) * cw &&
+                                        down.position.y >= startY * ch &&
+                                        down.position.y <= (startY + latestCamH) * ch
+                                    val anchorX = if (tapInsideCam) startX else ((down.position.x / cw) - latestCamW * 0.5f).coerceIn(0f, maxX)
+                                    val anchorY = if (tapInsideCam) startY else ((down.position.y / ch) - latestCamH * 0.5f).coerceIn(0f, maxY)
+                                    if (!tapInsideCam) {
+                                        latestOnUpdateFacecam { it.copy(x = anchorX, y = anchorY) }
+                                    }
+                                    while (true) {
+                                        val event = awaitPointerEvent(pass = PointerEventPass.Initial)
+                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            break
+                                        }
+                                        change.consume()
+                                        val nx = (anchorX + (change.position.x - startPos.x) / cw).coerceIn(0f, maxX)
+                                        val ny = (anchorY + (change.position.y - startPos.y) / ch).coerceIn(0f, maxY)
+                                        latestOnUpdateFacecam { it.copy(x = nx, y = ny) }
+                                    }
+                                }
+                            }
+                            .testTag("camera_position_drag_canvas")
                     ) {
+                        val boxW = constraints.maxWidth.toFloat().coerceAtLeast(1f)
+                        val boxH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                        val camWDp = with(density) { (camW * boxW).toDp() }
+                        val camHDp = with(density) { (camH * boxH).toDp() }
                         val isLocalCam = workspace.cameraSourceMode == CameraSourceMode.PHONE2_FRONT ||
                             workspace.cameraSourceMode == CameraSourceMode.PHONE2_REAR
                         val isUvcCam = workspace.cameraSourceMode == CameraSourceMode.DJI_USB_UVC ||
@@ -218,13 +285,24 @@ fun CameraSettingsScreen(
                         val canShowCameraXPreview = workspace.cameraEnabled && cameraPermissionGranted &&
                             (isLocalCam || (isUvcCam && externalCameraInventory.hasExternalCamera2))
 
+                        Text(
+                            text = if (camLocked) "Facecam Locked — tap Unlock below" else "Drag Facecam anywhere",
+                            fontSize = 10.sp,
+                            fontFamily = JetBrainsMonoFontFamily,
+                            color = if (camLocked) ZroAmber else Color.White.copy(alpha = 0.45f),
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                        )
+
                         if (canShowCameraXPreview) {
                             Box(
                                 modifier = Modifier
-                                    .size(
-                                        width = if (camLayer?.facecamShape == FacecamShape.CIRCLE) 160.dp else 220.dp,
-                                        height = 160.dp
-                                    )
+                                    .graphicsLayer {
+                                        translationX = camX * boxW
+                                        translationY = camY * boxH
+                                    }
+                                    .size(width = camWDp, height = camHDp)
                                     .alpha(camLayer?.opacity ?: 1f)
                                     .clip(previewShape)
                                     .border(borderDp, borderCol, previewShape)
@@ -236,9 +314,38 @@ fun CameraSettingsScreen(
                                 )
                             }
                         } else {
+                            Box(
+                                modifier = Modifier
+                                    .graphicsLayer {
+                                        translationX = camX * boxW
+                                        translationY = camY * boxH
+                                    }
+                                    .size(width = camWDp, height = camHDp)
+                                    .clip(previewShape)
+                                    .background(Color(0xFF1A2233))
+                                    .border(borderDp, borderCol, previewShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Icon(
+                                        imageVector = if (workspace.cameraEnabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
+                                        contentDescription = null,
+                                        tint = if (workspace.cameraEnabled) ZroAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "FACECAM",
+                                        fontSize = 8.sp,
+                                        fontFamily = JetBrainsMonoFontFamily,
+                                        color = Color.White
+                                    )
+                                }
+                            }
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.padding(16.dp)
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .padding(16.dp)
                             ) {
                                 Icon(
                                     imageVector = if (workspace.cameraEnabled) Icons.Rounded.Videocam else Icons.Rounded.VideocamOff,
@@ -532,6 +639,53 @@ fun CameraSettingsScreen(
                     }
 
                     Spacer(modifier = Modifier.height(8.dp))
+                    val curCamW = (camLayer?.width ?: 0.21f).coerceIn(0.12f, 0.55f)
+                    val curCamH = (camLayer?.height ?: 0.34f).coerceIn(0.12f, 0.60f)
+                    val maxCamX = (1f - curCamW).coerceAtLeast(0.01f)
+                    val maxCamY = (1f - curCamH).coerceAtLeast(0.01f)
+                    Text("Facecam Position", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val pad = 0.02f
+                        val presets = listOf(
+                            Triple("Top-L", pad, pad),
+                            Triple("Top-R", (1f - curCamW - pad).coerceAtLeast(0f), pad),
+                            Triple("Center", ((1f - curCamW) * 0.5f).coerceAtLeast(0f), ((1f - curCamH) * 0.5f).coerceAtLeast(0f)),
+                            Triple("Bot-L", pad, (1f - curCamH - pad).coerceAtLeast(0f)),
+                            Triple("Bot-R", (1f - curCamW - pad).coerceAtLeast(0f), (1f - curCamH - pad).coerceAtLeast(0f))
+                        )
+                        presets.forEach { (label, px, py) ->
+                            OutlinedButton(
+                                onClick = { onUpdateFacecamLayer { it.copy(x = px, y = py) } },
+                                shape = RoundedCornerShape(6.dp),
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                modifier = Modifier
+                                    .height(28.dp)
+                                    .testTag("camera_pos_preset_${label.lowercase().replace('-', '_')}")
+                            ) {
+                                Text(label, fontSize = 10.sp, color = Color.White)
+                            }
+                        }
+                    }
+                    FacecamSliderRow(
+                        label = "X Position",
+                        valueText = "${((camLayer?.x ?: 0.02f) * 100).toInt()}%",
+                        value = (camLayer?.x ?: 0.02f).coerceIn(0f, maxCamX),
+                        range = 0f..maxCamX,
+                        onChange = { nx -> onUpdateFacecamLayer { it.copy(x = nx) } }
+                    )
+                    FacecamSliderRow(
+                        label = "Y Position",
+                        valueText = "${((camLayer?.y ?: 0.63f) * 100).toInt()}%",
+                        value = (camLayer?.y ?: 0.63f).coerceIn(0f, maxCamY),
+                        range = 0f..maxCamY,
+                        onChange = { ny -> onUpdateFacecamLayer { it.copy(y = ny) } }
+                    )
                     FacecamSliderRow(
                         label = "Width",
                         valueText = "${((camLayer?.width ?: 0.23f) * 100).toInt()}%",

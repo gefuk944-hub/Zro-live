@@ -94,6 +94,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -2107,16 +2108,28 @@ private fun ZeroCopyMirrorSurfacePreview(
     modifier: Modifier = Modifier
 ) {
     var activeSurface by remember { mutableStateOf<Surface?>(null) }
+    val latestVideoW by rememberUpdatedState(videoWidth)
+    val latestVideoH by rememberUpdatedState(videoHeight)
+    val latestRot by rememberUpdatedState(rotationDeg)
+    val latestFill by rememberUpdatedState(fillCrop)
 
     fun applyTransform(tv: TextureView) {
-        if (tv.width <= 0 || tv.height <= 0 || videoWidth <= 0 || videoHeight <= 0) return
+        val vw = tv.width
+        val vh = tv.height
+        val mw = latestVideoW
+        val mh = latestVideoH
+        if (vw <= 0 || vh <= 0) return
+        if (mw <= 0 || mh <= 0) {
+            runCatching { tv.setTransform(android.graphics.Matrix()) }
+            return
+        }
         val matrix = com.example.dualphone.DualMirrorCodecConfig.computeTextureViewTransformMatrix(
-            viewW = tv.width,
-            viewH = tv.height,
-            videoW = videoWidth,
-            videoH = videoHeight,
-            rotationDeg = rotationDeg,
-            fillCrop = fillCrop
+            viewW = vw,
+            viewH = vh,
+            videoW = mw,
+            videoH = mh,
+            rotationDeg = latestRot,
+            fillCrop = latestFill
         )
         runCatching { tv.setTransform(matrix) }
     }
@@ -2134,6 +2147,9 @@ private fun ZeroCopyMirrorSurfacePreview(
             TextureView(ctx).apply {
                 isOpaque = true
                 contentDescription = "Live mirrored gameplay preview"
+                addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                    (v as? TextureView)?.let { applyTransform(it) }
+                }
                 surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                     override fun onSurfaceTextureAvailable(
                         surfaceTexture: SurfaceTexture,
@@ -2144,7 +2160,7 @@ private fun ZeroCopyMirrorSurfacePreview(
                         val surface = runCatching { Surface(surfaceTexture) }.getOrNull()?.takeIf { it.isValid }
                         activeSurface = surface
                         DualPhoneEngine.shared.setPreviewDecoderSurface(surface)
-                        applyTransform(this@apply)
+                        post { applyTransform(this@apply) }
                     }
 
                     override fun onSurfaceTextureSizeChanged(
@@ -2152,7 +2168,7 @@ private fun ZeroCopyMirrorSurfacePreview(
                         width: Int,
                         height: Int
                     ) {
-                        applyTransform(this@apply)
+                        post { applyTransform(this@apply) }
                     }
 
                     override fun onSurfaceTextureDestroyed(surfaceTexture: SurfaceTexture): Boolean {
@@ -2166,7 +2182,10 @@ private fun ZeroCopyMirrorSurfacePreview(
                 }
             }
         },
-        update = { tv -> applyTransform(tv) },
+        update = { tv ->
+            applyTransform(tv)
+            tv.post { applyTransform(tv) }
+        },
         modifier = modifier.testTag("zero_copy_mirror_surface_preview")
     )
 }

@@ -1344,9 +1344,12 @@ class StreamingForegroundService : Service() {
         val existingComp = glCompositor
         val existingThread = glRenderThread
         val existingLooper = existingThread?.looper
-        if (glLoopRunning && existingComp != null && existingThread != null && existingThread.isAlive && existingLooper != null) {
+        val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
+        val sameOutputSize = existingComp != null &&
+            existingComp.outputWidth == sharpW &&
+            existingComp.outputHeight == sharpH
+        if (glLoopRunning && existingComp != null && sameOutputSize && existingThread != null && existingThread.isAlive && existingLooper != null) {
             val existingHandler = Handler(existingLooper)
-            val (sharpW, sharpH) = ZroStreamingEngine.resolveSharpNativeDimensions(width, height)
             val (physW, physH) = resolveCurrentPhysicalDisplaySize()
             val (initCapW, initCapH) = computeCaptureVirtualDisplaySize(physW, physH, sharpW, sharpH)
             existingComp.updateSourceDimensions(initCapW, initCapH)
@@ -2911,9 +2914,12 @@ class StreamingForegroundService : Service() {
                         val inIdx = aacCodec.dequeueInputBuffer(2_000L)
                         if (inIdx >= 0) {
                             val inBuf = aacCodec.getInputBuffer(inIdx)
-                            inBuf?.clear()
-                            inBuf?.put(pcmBytes, 0, length.coerceAtMost(inBuf.remaining()))
-                            aacCodec.queueInputBuffer(inIdx, 0, length, ptsUs, 0)
+                            if (inBuf != null) {
+                                inBuf.clear()
+                                val safeLen = length.coerceAtMost(inBuf.remaining())
+                                inBuf.put(pcmBytes, 0, safeLen)
+                                aacCodec.queueInputBuffer(inIdx, 0, safeLen, ptsUs, 0)
+                            }
                         }
                     }
                 }

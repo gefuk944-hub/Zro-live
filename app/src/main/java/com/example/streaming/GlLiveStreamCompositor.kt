@@ -249,6 +249,38 @@ class GlLiveStreamCompositor(
         }
 
         /**
+         * Builds a layer placement MVP matrix in OpenGL NDC space `[-1, 1]` including optional
+         * aspect-correct rotation around the layer center in destination pixel coordinates.
+         */
+        fun computeLayerNdcMatrix(
+            normX: Float,
+            normY: Float,
+            normW: Float,
+            normH: Float,
+            rotationDeg: Float,
+            dstWidth: Int,
+            dstHeight: Int,
+            outMatrix: FloatArray
+        ) {
+            if (kotlin.math.abs(rotationDeg) <= 0.5f || dstWidth <= 0 || dstHeight <= 0) {
+                computeLayerNdcMatrix(normX, normY, normW, normH, outMatrix)
+                return
+            }
+            require(outMatrix.size >= 16) { "outMatrix must have at least 16 elements" }
+            val safeW = normW.coerceIn(0.01f, 2f)
+            val safeH = normH.coerceIn(0.01f, 2f)
+            val centerNdcX = (normX + safeW * 0.5f) * 2f - 1f
+            val centerNdcY = 1f - (normY + safeH * 0.5f) * 2f
+            val aspect = dstWidth.toFloat() / dstHeight.toFloat()
+            // Convert quad from NDC into square pixel-aspect space, rotate clockwise (-deg in GL), then back to NDC
+            setIdentity(outMatrix)
+            Matrix.translateM(outMatrix, 0, centerNdcX, centerNdcY, 0f)
+            Matrix.scaleM(outMatrix, 0, 1f / aspect, 1f, 1f)
+            Matrix.rotateM(outMatrix, 0, -rotationDeg, 0f, 0f, 1f)
+            Matrix.scaleM(outMatrix, 0, safeW * aspect, safeH, 1f)
+        }
+
+        /**
          * Determines whether gameplay capture should use aspect-FIT (never cropping/zooming out of frame).
          * Always enforces aspect-FIT when source and destination orientations differ (e.g., 9:16 portrait
          * phone home screen inside a 16:9 landscape broadcast canvas), guaranteeing the portrait screen
@@ -1112,6 +1144,13 @@ class GlLiveStreamCompositor(
         val useComposedFbo = previewAttached || needCleanSnapshot || !effectiveSubmit
 
         var submitted = false
+        val encTargetSize = if (effectiveSubmit) {
+            querySurfaceSize(eglSurface, outputWidth, outputHeight)
+        } else {
+            outputWidth to outputHeight
+        }
+        val encW = encTargetSize.first
+        val encH = encTargetSize.second
         if (useComposedFbo && ensureComposedFbo(outputWidth, outputHeight)) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, composedFboId)
             renderSceneContent(
@@ -1126,9 +1165,9 @@ class GlLiveStreamCompositor(
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             hasValidComposedFrame = true
 
-            // Output 1: Hardware MediaCodec Encoder Surface (blits the exact composed frame)
+            // Output 1: Hardware MediaCodec Encoder Surface (blits the exact composed frame to full surface viewport)
             if (effectiveSubmit) {
-                blitComposedToCurrentSurface(outputWidth, outputHeight, fitToViewport = false)
+                blitComposedToCurrentSurface(encW, encH, fitToViewport = false)
                 val glErr = GLES20.glGetError()
                 if (glErr != GLES20.GL_NO_ERROR && (nowElapsedMs - lastGlErrorLogMs) >= 3_000L) {
                     lastGlErrorLogMs = nowElapsedMs
@@ -1140,8 +1179,8 @@ class GlLiveStreamCompositor(
             // Fast direct-to-encoder path (zero offscreen FBO copy overhead while gaming with previews closed)
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
             renderSceneContent(
-                targetWidth = outputWidth,
-                targetHeight = outputHeight,
+                targetWidth = encW,
+                targetHeight = encH,
                 workspace = workspace,
                 privacyShieldActive = privacyShieldActive,
                 remoteGameplayBitmap = remoteGameplayBitmap,
@@ -1287,7 +1326,8 @@ class GlLiveStreamCompositor(
                 // Always restore primary MediaCodec encoder EGLSurface before returning
                 runCatching {
                     EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-                    GLES20.glViewport(0, 0, outputWidth, outputHeight)
+                    val (rw, rh) = querySurfaceSize(eglSurface, outputWidth, outputHeight)
+                    GLES20.glViewport(0, 0, rw, rh)
                 }
             }
         }
@@ -1357,7 +1397,8 @@ class GlLiveStreamCompositor(
             } finally {
                 runCatching {
                     EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
-                    GLES20.glViewport(0, 0, outputWidth, outputHeight)
+                    val (rw, rh) = querySurfaceSize(eglSurface, outputWidth, outputHeight)
+                    GLES20.glViewport(0, 0, rw, rh)
                 }
             }
         }
@@ -1647,17 +1688,28 @@ class GlLiveStreamCompositor(
         } else {
             layer.scaleMode
         }
+        val layerDstW = (dstWidth * layer.width.coerceIn(0.01f, 2f)).toInt().coerceAtLeast(1)
+        val layerDstH = (dstHeight * layer.height.coerceIn(0.01f, 2f)).toInt().coerceAtLeast(1)
         val fillMode = if (isPhone2Mirror && dualSnap.mirrorFillMode) {
             true
         } else {
-            !shouldUseAspectFitForGameplay(srcW, srcH, dstWidth, dstHeight, effectiveScaleMode)
+            !shouldUseAspectFitForGameplay(srcW, srcH, layerDstW, layerDstH, effectiveScaleMode)
         }
         val cropL = layer.cropLeft.coerceIn(0f, 0.9f)
         val cropT = layer.cropTop.coerceIn(0f, 0.9f)
         val cropR = layer.cropRight.coerceIn(0f, 0.9f)
         val cropB = layer.cropBottom.coerceIn(0f, 0.9f)
 
-        computeLayerNdcMatrix(layer.x, layer.y, layer.width, layer.height, layerMvpMatrix)
+        computeLayerNdcMatrix(
+            normX = layer.x,
+            normY = layer.y,
+            normW = layer.width,
+            normH = layer.height,
+            rotationDeg = layer.rotationDeg,
+            dstWidth = dstWidth,
+            dstHeight = dstHeight,
+            outMatrix = layerMvpMatrix
+        )
         if (remoteGameplayBitmap != null && !remoteGameplayBitmap.isRecycled) {
             val slot = acquireOverlaySlot("__remote_gameplay__")
             uploadBitmapToTexture(slot.textureId, remoteGameplayBitmap, generateMipmaps = false)
@@ -1666,8 +1718,8 @@ class GlLiveStreamCompositor(
             computeAspectLockMatrix(
                 srcWidth = remoteGameplayBitmap.width,
                 srcHeight = remoteGameplayBitmap.height,
-                dstWidth = dstWidth,
-                dstHeight = dstHeight,
+                dstWidth = layerDstW,
+                dstHeight = layerDstH,
                 fillMode = fillMode,
                 outMatrix = mvpMatrix
             )
@@ -1695,8 +1747,8 @@ class GlLiveStreamCompositor(
         computeAspectLockMatrix(
             srcWidth = srcW,
             srcHeight = srcH,
-            dstWidth = dstWidth,
-            dstHeight = dstHeight,
+            dstWidth = layerDstW,
+            dstHeight = layerDstH,
             fillMode = fillMode,
             outMatrix = mvpMatrix
         )
