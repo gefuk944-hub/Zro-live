@@ -9,6 +9,7 @@ import com.example.studio.DualConnectionMethod
 import com.example.studio.DualLinkState
 import com.example.studio.DualPhoneRole
 import com.example.studio.DualPhoneTelemetry
+import com.example.studio.SceneSlot
 import com.example.studio.ScreenMirrorPermissionState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -961,6 +962,13 @@ class DualPhoneEngine {
                         DualPhoneProtocol.MSG_REQUEST_KEYFRAME -> {
                             _keyframeRequests.tryEmit(Unit)
                         }
+                        DualPhoneProtocol.MSG_STATE_SYNC -> {
+                            val slotName = DualPhoneProtocol.decodeStateSyncSceneSlotName(obj)
+                            if (!slotName.isNullOrBlank()) {
+                                val slot = SceneSlot.fromName(slotName)
+                                _telemetry.update { it.copy(remoteActiveSceneSlot = slot) }
+                            }
+                        }
                     }
                 }
             } catch (sec: SecurityException) {
@@ -1169,6 +1177,16 @@ class DualPhoneEngine {
         return true
     }
 
+    fun sendStateSync(activeScene: SceneSlot): Boolean {
+        val encoded = DualPhoneProtocol.encodeStateSync(
+            activeSceneOrdinal = activeScene.ordinal,
+            activeSceneName = activeScene.name
+        )
+        val writer = controlWriter ?: return false
+        scope.launch { writeLineSafe(writer, encoded) }
+        return true
+    }
+
     fun sendTelemetrySnapshot(resolution: String, fps: Int, uploadKbps: Int, packetLossPercent: Float) {
         val encoded = DualPhoneProtocol.encodeTelemetry(resolution, fps, uploadKbps, packetLossPercent)
         val writer = controlWriter ?: return
@@ -1242,6 +1260,7 @@ class DualPhoneEngine {
                 uploadKbps = 0,
                 lastFrameEpochMs = 0L,
                 screenPermissionState = ScreenMirrorPermissionState.WAITING,
+                remoteActiveSceneSlot = null,
                 lastError = null
             )
         }

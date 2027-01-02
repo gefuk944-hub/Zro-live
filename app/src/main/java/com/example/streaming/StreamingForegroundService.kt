@@ -1457,14 +1457,18 @@ class StreamingForegroundService : Service() {
                             return
                         }
                         val liveNow = isStreaming.get()
+                        val isMirrorEncoding = mirrorVideoEncoder != null && !projectionStopped.get()
                         val workspace = ZroStreamCoordinator.activeStudioWorkspace.value
-                        val isStaticScene = isPrivacyShieldActive.get() ||
-                            workspace.brbActive ||
-                            workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE
+                        val isStaticScene = !isMirrorEncoding && (
+                            isPrivacyShieldActive.get() ||
+                                workspace.brbActive ||
+                                workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE
+                            )
                         val hasAnyPreview = ZroStreamCoordinator.liveStudioPreviewTarget.get() != null ||
                             ZroStreamCoordinator.floatingPreviewTarget.get() != null ||
                             ZroStreamCoordinator.floatingPreviewActive.value
                         val targetFps = when {
+                            isMirrorEncoding -> activeSessionFps.coerceIn(30, 60)
                             !liveNow && (!hasAnyPreview || isStaticScene) -> 15
                             !liveNow -> minOf(activeSessionFps, 30).coerceAtLeast(15)
                             isStaticScene -> minOf(activeSessionFps, 15).coerceAtLeast(10)
@@ -1475,8 +1479,8 @@ class StreamingForegroundService : Service() {
                         if (!isPaused.get()) {
                             // Keep SurfaceTexture draining + in-app/floating previews alive even offline or under RTMP congestion
                             val congested = liveNow && rtmpPublisher?.isQueueCongested == true
-                            val submitNow = liveNow && !congested && compositor.hasEncoderSurface
-                            val remoteFrame = if (activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
+                            val submitNow = ((liveNow && !congested) || isMirrorEncoding) && compositor.hasEncoderSurface
+                            val remoteFrame = if (!isMirrorEncoding && activeVideoSource == LiveVideoSource.REMOTE_SECOND_PHONE) {
                                 DualPhoneEngine.shared.mirroredFrame.value
                             } else {
                                 null
@@ -1485,7 +1489,7 @@ class StreamingForegroundService : Service() {
                             compositor.onDrawFrame(
                                 presentationTimeNs = nowNs,
                                 workspace = workspace,
-                                privacyShieldActive = isPrivacyShieldActive.get(),
+                                privacyShieldActive = !isMirrorEncoding && isPrivacyShieldActive.get(),
                                 remoteGameplayBitmap = remoteFrame,
                                 submitToEncoder = submitNow
                             )
@@ -2803,13 +2807,19 @@ class StreamingForegroundService : Service() {
             mirrorVideoEncoder = enc
             mirrorVideoInputSurface = inputSurf
 
-            val boundOk = createOrUpdateVirtualDisplay(projection, safeW, safeH, inputSurf)
-            if (!boundOk) {
-                throw IllegalStateException("VirtualDisplay could not bind to H.264 mirror surface.")
-            }
+            activeStreamWidth = safeW
+            activeStreamHeight = safeH
+            activeSessionFps = safeFps
+            startStudioCompositorLoop(
+                projection = projection,
+                width = safeW,
+                height = safeH,
+                lockLandscape16x9 = safeW >= safeH,
+                primarySurface = inputSurf
+            )
             DualMirrorCodecConfig.requestKeyFrame(enc)
             DualPhoneEngine.shared.sendScreenPermissionStatus(granted = true)
-            Log.i(TAG, "Phone 1 HW mirror active: ${safeW}x${safeH}@${safeFps}fps ${bitrateKbps}kbps via $label")
+            Log.i(TAG, "Phone 1 HW mirror active via GL compositor: ${safeW}x${safeH}@${safeFps}fps ${bitrateKbps}kbps via $label")
 
             // Observe instant keyframe requests from Phone 2
             mirrorKeyframeObserverJob = serviceScope.launch {
@@ -2973,6 +2983,9 @@ class StreamingForegroundService : Service() {
         DualPhoneEngine.shared.clearCachedMirrorCodecHeaders()
         runCatching { mirrorImageReader?.close() }; mirrorImageReader = null
         runCatching { mirrorHandlerThread?.quitSafely() }; mirrorHandlerThread = null
+        if (!isStreaming.get() && glCompositor != null) {
+            stopStudioCompositorLoop()
+        }
     }
 
     private fun releaseCaptureOnly() {

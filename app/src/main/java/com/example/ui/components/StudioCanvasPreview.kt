@@ -33,6 +33,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -236,7 +238,9 @@ fun StudioCanvasPreview(
                     .clip(RoundedCornerShape(4.dp))
                     .background(Color(0xFF0B0E14))
                     .clipToBounds()
-                    .clickable(enabled = interactive && webInteractLayerId == null) { onSelectLayer(null) }
+                    .clickable(enabled = interactive && webInteractLayerId == null && !isActivelyDraggingLayer) {
+                        onSelectLayer(null)
+                    }
                     .testTag("studio_canvas_surface")
             ) {
                 val canvasWidthPx = constraints.maxWidth.toFloat().coerceAtLeast(1f)
@@ -575,6 +579,8 @@ private fun StudioLayerNode(
     val latestLayerY by rememberUpdatedState(layer.y)
     val latestOnResizeCorner by rememberUpdatedState(onResizeCorner)
     val latestOnDragFinished by rememberUpdatedState(onDragFinished)
+    val latestCanvasWidthPx by rememberUpdatedState(canvasWidthPx)
+    val latestCanvasHeightPx by rememberUpdatedState(canvasHeightPx)
     var dragRawX by remember(layer.id) { mutableFloatStateOf(layer.x) }
     var dragRawY by remember(layer.id) { mutableFloatStateOf(layer.y) }
 
@@ -708,35 +714,57 @@ private fun StudioLayerNode(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable { latestOnSelect() }
-                        .pointerInput(layer.id, canvasWidthPx, canvasHeightPx) {
-                            detectDragGestures(
-                                onDragStart = {
-                                    dragRawX = latestLayerX
-                                    dragRawY = latestLayerY
-                                    latestOnSelect()
-                                },
-                                onDragEnd = { latestOnDragFinished() },
-                                onDragCancel = { latestOnDragFinished() },
-                                onDrag = { change, dragAmount ->
-                                    change.consume()
-                                    val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
-                                        localDx = dragAmount.x,
-                                        localDy = dragAmount.y,
-                                        rotationDeg = latestRotationDeg
-                                    )
-                                    val dx = canvasDxPx / canvasWidthPx
-                                    val dy = canvasDyPx / canvasHeightPx
-                                    val moveTo = latestOnMoveTo
-                                    if (moveTo != null) {
-                                        dragRawX += dx
-                                        dragRawY += dy
-                                        moveTo(dragRawX, dragRawY)
-                                    } else {
-                                        latestOnMoveBy(dx, dy)
+                        .pointerInput(layer.id) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                latestOnSelect()
+                                val pointerId = down.id
+                                var lastPos = down.position
+                                var dragging = false
+                                val touchSlopPx = viewConfiguration.touchSlop
+                                dragRawX = latestLayerX
+                                dragRawY = latestLayerY
+                                try {
+                                    while (true) {
+                                        val event = awaitPointerEvent()
+                                        val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                        if (!change.pressed) {
+                                            change.consume()
+                                            break
+                                        }
+                                        val delta = change.position - lastPos
+                                        if (!dragging && delta.getDistance() >= touchSlopPx * 0.5f) {
+                                            dragging = true
+                                        }
+                                        if (dragging) {
+                                            change.consume()
+                                            lastPos = change.position
+                                            val cw = latestCanvasWidthPx.coerceAtLeast(1f)
+                                            val ch = latestCanvasHeightPx.coerceAtLeast(1f)
+                                            val (canvasDxPx, canvasDyPx) = CanvasGestureMath.rotateLocalDragToCanvas(
+                                                localDx = delta.x,
+                                                localDy = delta.y,
+                                                rotationDeg = latestRotationDeg
+                                            )
+                                            val dx = canvasDxPx / cw
+                                            val dy = canvasDyPx / ch
+                                            val moveTo = latestOnMoveTo
+                                            if (moveTo != null) {
+                                                dragRawX += dx
+                                                dragRawY += dy
+                                                moveTo(dragRawX, dragRawY)
+                                            } else {
+                                                latestOnMoveBy(dx, dy)
+                                            }
+                                        }
+                                    }
+                                } finally {
+                                    if (dragging) {
+                                        latestOnDragFinished()
                                     }
                                 }
-                            )
+                            }
                         }
                         .testTag("canvas_layer_drag_handle_${layer.id}")
                 )

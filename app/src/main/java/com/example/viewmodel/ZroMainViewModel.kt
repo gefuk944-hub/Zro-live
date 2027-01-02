@@ -505,8 +505,22 @@ class ZroMainViewModel(
                 if (dualTelemetry.value.role == DualPhoneRole.PHONE2_STUDIO &&
                     dualTelemetry.value.linkState == DualLinkState.CONNECTED
                 ) {
-                    dualEngine.sendRemoteCommand(DualRemoteCommand(DualPhoneProtocol.CMD_SWITCH_SCENE, stringArg = slot.name))
+                    dualEngine.sendStateSync(slot)
                 }
+            }
+        }
+
+        // Send initial STATE_SYNC immediately when Phone 1 connects to Phone 2 Studio
+        viewModelScope.launch {
+            var lastConnectedRole: DualLinkState? = null
+            dualEngine.telemetry.collect { dt ->
+                if (dt.role == DualPhoneRole.PHONE2_STUDIO &&
+                    dt.linkState == DualLinkState.CONNECTED &&
+                    lastConnectedRole != DualLinkState.CONNECTED
+                ) {
+                    dualEngine.sendStateSync(_studioState.value.activeSceneSlot)
+                }
+                lastConnectedRole = dt.linkState
             }
         }
 
@@ -1134,6 +1148,12 @@ class ZroMainViewModel(
                         onNeedsUserConsent(outcome.intent)
                     }
                 }
+                is YouTubeAccountManager.TokenOutcome.Cancelled -> {
+                    pendingAutoSetupAfterConsent = false
+                    pendingStartLiveOnReady = null
+                    _isYouTubeConnecting.value = false
+                    showMessage("YouTube Sign-In cancelled.")
+                }
                 is YouTubeAccountManager.TokenOutcome.Error -> {
                     pendingAutoSetupAfterConsent = false
                     pendingStartLiveOnReady = null
@@ -1169,6 +1189,12 @@ class ZroMainViewModel(
                         _isYouTubeConnecting.value = false
                         showYouTubeAuthError("YouTube authorization consent did not complete after multiple prompts.")
                     }
+                }
+                is YouTubeAccountManager.TokenOutcome.Cancelled -> {
+                    pendingAutoSetupAfterConsent = false
+                    pendingStartLiveOnReady = null
+                    _isYouTubeConnecting.value = false
+                    showMessage("YouTube permission prompt cancelled.")
                 }
                 is YouTubeAccountManager.TokenOutcome.Error -> {
                     pendingAutoSetupAfterConsent = false
@@ -3284,7 +3310,7 @@ class ZroMainViewModel(
         if (dualTelemetry.value.role == DualPhoneRole.PHONE2_STUDIO &&
             dualTelemetry.value.linkState == DualLinkState.CONNECTED
         ) {
-            dualEngine.sendRemoteCommand(DualRemoteCommand(DualPhoneProtocol.CMD_SWITCH_SCENE, stringArg = slot.name))
+            dualEngine.sendStateSync(slot)
         }
         showMessage("Switched to ${next.activeScene.name}")
     }
@@ -3390,7 +3416,8 @@ class ZroMainViewModel(
             showMessage("Scene is locked. Unlock scene to add new layers.")
             return
         }
-        val next = StudioWorkspaceReducer.addLayer(_studioState.value, layer)
+        val added = StudioWorkspaceReducer.addLayer(_studioState.value, layer)
+        val next = if (layer.type == LayerSourceType.CHAT_OVERLAY) added.copy(chatOverlayEnabled = true) else added
         commitStudioState(next)
         showMessage("Added '${layer.name}' to ${next.activeScene.name}")
     }
@@ -4375,6 +4402,11 @@ class ZroMainViewModel(
                 val slot = SceneSlot.fromName(cmd.stringArg)
                 val next = StudioWorkspaceReducer.switchScene(_studioState.value, slot)
                 commitStudioState(next, persist = shouldPersist, recordUndo = shouldPersist)
+                if (dualTelemetry.value.role == DualPhoneRole.PHONE2_STUDIO &&
+                    dualTelemetry.value.linkState == DualLinkState.CONNECTED
+                ) {
+                    dualEngine.sendStateSync(next.activeSceneSlot)
+                }
                 showMessage("${prefix}Scene -> ${next.activeScene.name}")
             }
             DualPhoneProtocol.CMD_TOGGLE_OVERLAYS -> {

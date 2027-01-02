@@ -53,6 +53,7 @@ object DualPhoneProtocol {
     const val MSG_REQUEST_KEYFRAME = "REQ_IDR"
     const val MSG_SCREEN_PERMISSION_GRANTED = "SCREEN_PERMISSION_GRANTED"
     const val MSG_SCREEN_PERMISSION_DENIED = "SCREEN_PERMISSION_DENIED"
+    const val MSG_STATE_SYNC = "STATE_SYNC"
 
     // Remote command actions
     const val CMD_START_LIVE = "START_LIVE"
@@ -227,4 +228,24 @@ object DualPhoneProtocol {
             put("kbps", uploadKbps)
             put("loss", packetLossPercent.toDouble())
         }.toString()
+
+    fun encodeStateSync(activeSceneOrdinal: Int, activeSceneName: String = ""): String =
+        JSONObject().apply {
+            put("type", MSG_STATE_SYNC)
+            put("activeScene", activeSceneOrdinal)
+            if (activeSceneName.isNotBlank()) {
+                put("sceneSlot", activeSceneName)
+            }
+        }.toString()
+
+    fun decodeStateSyncSceneSlotName(obj: JSONObject): String? {
+        val bySlot = obj.optString("sceneSlot", "").trim()
+        if (bySlot.isNotBlank()) return bySlot
+        val raw = obj.opt("activeScene") ?: return null
+        return when (raw) {
+            is Number -> com.example.studio.SceneSlot.entries.getOrNull(raw.toInt())?.name
+            is String -> raw.toIntOrNull()?.let { com.example.studio.SceneSlot.entries.getOrNull(it)?.name } ?: raw.trim().takeIf { it.isNotBlank() }
+            else -> null
+        }
+    }
 }

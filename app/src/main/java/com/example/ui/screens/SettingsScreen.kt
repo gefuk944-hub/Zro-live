@@ -57,14 +57,19 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.compose.foundation.Image
@@ -169,30 +174,42 @@ fun SettingsScreen(
                     backTestTag = "settings_back_button"
                 )
             }
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(SettingsCategory.entries, key = { it.name }) { cat ->
-                    val selected = cat == activeCategory
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (selected) ZroCobalt.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
-                        border = BorderStroke(
-                            1.dp,
-                            if (selected) ZroCobalt else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
-                        ),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { activeCategory = cat }
-                            .testTag("settings_cat_${cat.name.lowercase()}")
-                    ) {
-                        Text(
-                            text = cat.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
-                        )
+            val baseDensity = LocalDensity.current
+            val compactDensity = remember(baseDensity) {
+                Density(
+                    density = baseDensity.density,
+                    fontScale = baseDensity.fontScale.coerceIn(0.85f, 1.15f)
+                )
+            }
+            CompositionLocalProvider(LocalDensity provides compactDensity) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(SettingsCategory.entries, key = { it.name }) { cat ->
+                        val selected = cat == activeCategory
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = if (selected) ZroCobalt.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(
+                                1.dp,
+                                if (selected) ZroCobalt else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { activeCategory = cat }
+                                .testTag("settings_cat_${cat.name.lowercase()}")
+                        ) {
+                            Text(
+                                text = cat.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -843,7 +860,9 @@ fun SettingsScreen(
                                             .weight(1f)
                                             .testTag("settings_open_profile_btn")
                                     ) {
-                                        Text("Open Profile", maxLines = 1)
+                                        CompositionLocalProvider(LocalDensity provides compactDensity) {
+                                            Text("Open Profile", maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                                        }
                                     }
                                     if (isGuest) {
                                         OutlinedButton(
@@ -856,7 +875,9 @@ fun SettingsScreen(
                                         ) {
                                             Icon(Icons.Rounded.Login, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Backup Login", maxLines = 1)
+                                            CompositionLocalProvider(LocalDensity provides compactDensity) {
+                                                Text("Backup Login", maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                                            }
                                         }
                                     } else {
                                         OutlinedButton(
@@ -869,7 +890,9 @@ fun SettingsScreen(
                                         ) {
                                             Icon(Icons.AutoMirrored.Rounded.Logout, contentDescription = null, modifier = Modifier.size(16.dp))
                                             Spacer(modifier = Modifier.width(6.dp))
-                                            Text("Sign Out", maxLines = 1)
+                                            CompositionLocalProvider(LocalDensity provides compactDensity) {
+                                                Text("Sign Out", maxLines = 2, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center)
+                                            }
                                         }
                                     }
                                 }
@@ -880,13 +903,38 @@ fun SettingsScreen(
                             GlassCard(modifier = Modifier.fillMaxWidth()) {
                                 SectionHeader(title = "Appearance & Theme")
                                 Spacer(modifier = Modifier.height(8.dp))
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    ZroThemeStyle.entries.forEach { style ->
-                                        FilterChip(
-                                            selected = settings.general.themeStyle == style,
-                                            onClick = { onUpdateGeneral(settings.general.copy(themeStyle = style)) },
-                                            label = { Text(style.label) }
-                                        )
+                                CompositionLocalProvider(LocalDensity provides compactDensity) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        ZroThemeStyle.entries.forEach { style ->
+                                            val selected = settings.general.themeStyle == style
+                                            Surface(
+                                                onClick = { onUpdateGeneral(settings.general.copy(themeStyle = style)) },
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = if (selected) ZroCobalt.copy(alpha = 0.22f) else MaterialTheme.colorScheme.surfaceContainer,
+                                                border = BorderStroke(
+                                                    1.dp,
+                                                    if (selected) ZroCobalt else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+                                                ),
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .testTag("theme_style_${style.name.lowercase()}")
+                                            ) {
+                                                Text(
+                                                    text = style.label,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    textAlign = TextAlign.Center,
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(horizontal = 8.dp, vertical = 10.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

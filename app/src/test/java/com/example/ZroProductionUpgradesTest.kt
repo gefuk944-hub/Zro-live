@@ -366,6 +366,13 @@ class ZroProductionUpgradesTest {
         assertTrue(formatted.contains("10"))
         assertTrue(formatted.contains("DEVELOPER_ERROR"))
 
+        val cancelledErr = com.google.android.gms.common.api.ApiException(
+            com.google.android.gms.common.api.Status(12501)
+        )
+        val formattedCancel = com.example.youtube.YouTubeAccountManager.formatApiExceptionMessage("Sign-In cancelled", cancelledErr)
+        assertTrue(formattedCancel.contains("12501"))
+        assertTrue(formattedCancel.contains("SIGN_IN_CANCELLED"))
+
         val store = SettingsStore(context)
         store.saveYouTubeChannelToken("UC_BRAND_1", "ya29.local_secret_token_abc")
         assertEquals("ya29.local_secret_token_abc", store.getYouTubeChannelToken("UC_BRAND_1"))

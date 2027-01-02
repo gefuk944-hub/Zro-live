@@ -78,7 +78,8 @@ data class DualPhoneTelemetry(
     val lastScreenshotPath: String? = null,
     val lastError: String? = null,
     val lastFrameEpochMs: Long = 0L,
-    val screenPermissionState: ScreenMirrorPermissionState = ScreenMirrorPermissionState.WAITING
+    val screenPermissionState: ScreenMirrorPermissionState = ScreenMirrorPermissionState.WAITING,
+    val remoteActiveSceneSlot: SceneSlot? = null
 )
 
 // --- OBS-STYLE CANVAS GRID, RESIZE CORNERS, FACECAM & 4-SCENE MODELS ---

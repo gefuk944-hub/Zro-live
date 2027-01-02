@@ -358,6 +358,20 @@ fun ObsSceneStudioScreen(
                                     height = 0.10f
                                 )
                             )
+                        },
+                        "Live Chat Overlay" to {
+                            onAddLayerSource(
+                                SceneLayer(
+                                    name = "Live Chat Overlay",
+                                    type = LayerSourceType.CHAT_OVERLAY,
+                                    x = 0.03f,
+                                    y = 0.42f,
+                                    width = 0.34f,
+                                    height = 0.42f,
+                                    borderWidthDp = 1f,
+                                    borderColorHex = 0x33FFFFFFL
+                                )
+                            )
                         }
                     )
                     quickSources.forEach { (title, action) ->

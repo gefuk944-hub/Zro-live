@@ -916,6 +916,36 @@ class GlLiveStreamCompositor(
             return
         }
 
+        // 1b. Phone 1 (Gameplay Sender) mirror mode: output clean raw gameplay ONLY (zero Phone 2 overlays)
+        if (com.example.dualphone.DualPhoneEngine.shared.telemetry.value.role == com.example.studio.DualPhoneRole.PHONE1_GAMEPLAY) {
+            val useFit = shouldUseAspectFitForGameplay(
+                srcWidth = sourceWidth.get(),
+                srcHeight = sourceHeight.get(),
+                dstWidth = targetWidth,
+                dstHeight = targetHeight,
+                scaleMode = LayerScaleMode.STRETCH
+            )
+            computeAspectLockMatrix(
+                srcWidth = sourceWidth.get(),
+                srcHeight = sourceHeight.get(),
+                dstWidth = targetWidth,
+                dstHeight = targetHeight,
+                fillMode = !useFit,
+                outMatrix = mvpMatrix
+            )
+            drawOesQuad(
+                mvp = mvpMatrix,
+                texMat = if (isValidTransformMatrix(stMatrix)) stMatrix else identityMatrix,
+                cropLeft = 0f,
+                cropTop = 0f,
+                cropRight = 0f,
+                cropBottom = 0f,
+                alpha = 1f,
+                forceBypassSharpen = bypassSharpen
+            )
+            return
+        }
+
         // 2. Non-Gameplay Scenes (Screen 2 • Start, Screen 3 • BRB, Screen 4 • End) or BRB mode:
         if (workspace.activeSceneSlot != SceneSlot.GAMEPLAY_LIVE || workspace.brbActive) {
             val sceneLayers = workspace.activeScene.layers

@@ -14,8 +14,8 @@ import com.google.android.gms.auth.GoogleAuthUtil
 import com.google.android.gms.auth.UserRecoverableAuthException
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInOptions
+import com.google.android.gms.auth.api.signin.GoogleSignInStatusCodes
 import com.google.android.gms.common.api.ApiException
-import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +46,7 @@ class YouTubeAccountManager(context: Context) {
     sealed interface TokenOutcome {
         data class Authorized(val accessToken: String) : TokenOutcome
         data class NeedsConsent(val intent: Intent) : TokenOutcome
+        data object Cancelled : TokenOutcome
         data class Error(
             val message: String,
             val statusCode: Int? = null
@@ -115,7 +116,11 @@ class YouTubeAccountManager(context: Context) {
         data: Intent?
     ): TokenOutcome {
         if (data == null) {
-            val msg = "YouTube Sign-In returned resultCode=$resultCode with no intent data (Play Services error or user closed picker)."
+            if (resultCode == Activity.RESULT_CANCELED) {
+                Log.i(TAG, "YouTube Sign-In cancelled by user (resultCode=RESULT_CANCELED, no intent data).")
+                return TokenOutcome.Cancelled
+            }
+            val msg = "YouTube Sign-In returned resultCode=$resultCode with no intent data."
             Log.e(TAG, msg)
             return TokenOutcome.Error(msg)
         }
@@ -123,6 +128,10 @@ class YouTubeAccountManager(context: Context) {
         val signInAccount = try {
             GoogleSignIn.getSignedInAccountFromIntent(data).getResult(ApiException::class.java)
         } catch (e: ApiException) {
+            if (e.statusCode == GoogleSignInStatusCodes.SIGN_IN_CANCELLED) {
+                Log.i(TAG, "YouTube Sign-In cancelled in Google picker (12501 SIGN_IN_CANCELLED).")
+                return TokenOutcome.Cancelled
+            }
             val msg = formatApiExceptionMessage("YouTube Sign-In failed", e)
             Log.e(TAG, msg, e)
             return TokenOutcome.Error(msg, e.statusCode)
@@ -161,10 +170,18 @@ class YouTubeAccountManager(context: Context) {
                     null
                 }.exceptionOrNull()
                 if (apiErr is ApiException) {
+                    if (apiErr.statusCode == GoogleSignInStatusCodes.SIGN_IN_CANCELLED) {
+                        Log.i(TAG, "YouTube consent screen cancelled by user (12501 SIGN_IN_CANCELLED).")
+                        return TokenOutcome.Cancelled
+                    }
                     val msg = formatApiExceptionMessage("YouTube consent screen failed", apiErr)
                     Log.e(TAG, msg, apiErr)
                     return TokenOutcome.Error(msg, apiErr.statusCode)
                 }
+            }
+            if (resultCode == Activity.RESULT_CANCELED) {
+                Log.i(TAG, "YouTube consent screen dismissed by user (resultCode=RESULT_CANCELED).")
+                return TokenOutcome.Cancelled
             }
             val msg = "Google consent screen did not complete (resultCode=$resultCode). Tap 'Continue' and allow YouTube permissions."
             Log.w(TAG, msg)
@@ -290,11 +307,16 @@ class YouTubeAccountManager(context: Context) {
 
         fun formatApiExceptionMessage(prefix: String, e: ApiException): String {
             val code = e.statusCode
-            val codeName = CommonStatusCodes.getStatusCodeString(code)
+            val codeName = when (code) {
+                12500 -> "SIGN_IN_FAILED"
+                12501 -> "SIGN_IN_CANCELLED"
+                12502 -> "SIGN_IN_CURRENTLY_IN_PROGRESS"
+                else -> GoogleSignInStatusCodes.getStatusCodeString(code)
+            }
             val detailHint = when (code) {
                 10 -> "Developer error — verify installed APK SHA-1 (36:72:5F:61:...) & package com.zrolive.app in Google Cloud Console"
                 12500 -> "Sign-in failed — verify OAuth consent Test Users, Google Cloud project & Play Services"
-                12501 -> "Sign-in aborted in Google picker"
+                12501 -> "Sign-in cancelled in Google picker"
                 12502 -> "Sign-in already in progress"
                 7 -> "Network connection error"
                 else -> e.localizedMessage ?: e.message ?: "No extra detail"

@@ -1350,7 +1350,7 @@ class ZroLiveUpgradeVerificationTest {
         assertFalse("Duplicate localCaptureVirtualDisplay must not exist", svcSrc.contains("localCaptureVirtualDisplay"))
         assertFalse("Duplicate mirrorVirtualDisplay must not exist", svcSrc.contains("mirrorVirtualDisplay"))
         assertTrue("Service must track projectionStopped state", svcSrc.contains("projectionStopped"))
-        assertTrue("Service must keep GL preview/drain running when congested or offline", svcSrc.contains("submitNow = liveNow && !congested && compositor.hasEncoderSurface") && svcSrc.contains("submitToEncoder = submitNow"))
+        assertTrue("Service must keep GL preview/drain running when congested or offline", svcSrc.contains("submitNow = ((liveNow && !congested) || isMirrorEncoding) && compositor.hasEncoderSurface") && svcSrc.contains("submitToEncoder = submitNow"))
 
         val glSrc = File(srcRoot, "streaming/GlLiveStreamCompositor.kt").readText()
         assertTrue("Compositor must unify rendering via renderSceneContent", glSrc.contains("private fun renderSceneContent("))

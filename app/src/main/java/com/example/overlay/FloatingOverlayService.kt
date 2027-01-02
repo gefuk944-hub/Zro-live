@@ -1129,6 +1129,11 @@ class FloatingOverlayService : Service() {
             }
         }
         scope.launch {
+            DualPhoneEngine.shared.telemetry.collectLatest {
+                refreshControlsText()
+            }
+        }
+        scope.launch {
             ZroStreamCoordinator.deviceTemperatureLabel.collectLatest {
                 refreshControlsText()
             }
@@ -2119,12 +2124,25 @@ class FloatingOverlayService : Service() {
 
         drawerLiveStatsText?.text = buildLiveStatsBadgeText(ZroStreamCoordinator.liveStreamStats.value)
 
+        val dual = DualPhoneEngine.shared.telemetry.value
+        val isPairedPhone1 = dual.role == DualPhoneRole.PHONE1_GAMEPLAY && dual.linkState == DualLinkState.CONNECTED
+        val effectiveActiveSlot = if (isPairedPhone1) {
+            dual.remoteActiveSceneSlot ?: workspace.activeSceneSlot
+        } else {
+            workspace.activeSceneSlot
+        }
+        val effectiveSceneLabel = if (isPairedPhone1 && dual.remoteActiveSceneSlot != null) {
+            workspace.scenes[dual.remoteActiveSceneSlot]?.name ?: dual.remoteActiveSceneSlot.name
+        } else {
+            workspace.activeScene.name
+        }
+
         val actualMbps = String.format(Locale.US, "%.1f", tel.actualBitrateKbps / 1000f)
         val targetMbps = String.format(Locale.US, "%.1f", (tel.selectedBitrateKbps.takeIf { it > 0 } ?: tel.targetBitrateKbps) / 1000f)
         drawerMetaText?.text = if (isActive) {
-            "Temp: $tempLabel • $actualMbps/$targetMbps Mbps • ${workspace.activeScene.name}"
+            "Temp: $tempLabel • $actualMbps/$targetMbps Mbps • $effectiveSceneLabel"
         } else {
-            "Temp: $tempLabel • ${workspace.activeScene.name}"
+            "Temp: $tempLabel • $effectiveSceneLabel"
         }
 
         drawerStreamBtn?.text = if (isActive) "Stop Live ($timerStr)" else "Start Live"
@@ -2142,7 +2160,7 @@ class FloatingOverlayService : Service() {
         drawerBitrateLabel?.text = "Target $targetMbps M"
 
         sceneButtons.forEach { (slot, btn) ->
-            val selected = workspace.activeSceneSlot == slot
+            val selected = effectiveActiveSlot == slot
             (btn.background as? GradientDrawable)?.setColor(
                 Color.parseColor(if (selected) "#2563EB" else "#14171D")
             )
